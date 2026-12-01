@@ -42,3 +42,12 @@ No `src/test` in any module, and surefire is hardcoded `<skipTests>true</skipTes
 ## Conventions
 
 - Default branch is `main` (`master` is legacy). Commit messages are short lowercase sentences ("fix ssh bug"), not conventional commits.
+
+## Cloud Provider Adaptor (sub-project in progress)
+
+Any feature or bug fix on `cloud-provider-adaptor` (new module) or on the cachecloud-web integration code starts here:
+
+1. `docs/ai-workflow/README.md`, then `docs/ai-workflow/constitution.md` — required before touching that code (stage model, Agent 1 / Agent 2 roles, TDD rules, hard constraints).
+2. `docs/plans/2026-12-01-milestones.md` — what to build next (local dev model first, M0 → M3), each task with design references and its verification.
+3. Source of truth, in order: design docs `docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md` and `docs/design/2026-12-01-cachecloud-cloud-vm-integration-detailed-design.md` → plan `docs/plans/2026-12-01-cloud-provider-adaptor-plan.md` → milestone tasks → `docs/work/<slug>/` task cards → code. Code never silently contradicts the design; change the design first.
+4. Features follow `docs/ai-workflow/feature-workflow.md`, bugs `docs/ai-workflow/bugfix-workflow.md`; every stage leaves an artifact under `docs/work/<slug>/`. Tests are TDD (JUnit 4 + Mockito), enabled only in the new module (`docs/ai-workflow/tdd-conventions.md`). The module does not exist yet — milestone M0 scaffolds it.
