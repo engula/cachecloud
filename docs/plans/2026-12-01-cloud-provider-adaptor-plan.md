@@ -8,7 +8,7 @@
 
 **Architecture:** New Maven module (`jar`, parent `cachecloud-parent`, Java 8 / Spring Boot 2.2.9 / MyBatis, same as `cachecloud-web`). A provider-neutral `CloudProvider` SPI hides the two official SDKs; a `cloud_operation` table + background poller turns asynchronous cloud calls into pollable operations; credentials are AES-256-GCM encrypted at rest; every request is authenticated with an HMAC-SHA256 signature. `cachecloud-web` (phase 10) gets a thin Java client and a host-pool service that registers provisioned VMs via the existing `MachineDeployCenter.addMachine`.
 
-**Tech stack:** Java 8, Spring Boot 2.2.9.RELEASE (web, validation, jdbc, actuator), MyBatis 1.3.1 + HikariCP 3.3.1 + MySQL 8 driver (all already version-managed in the root pom), Lombok 1.18.30, Guava (caches), springfox 2.9.2 (API docs), JUnit 4 + Mockito (unit tests, this module only). Cloud SDKs: Alibaba Cloud OpenAPI SDK (`com.aliyun:ecs20140526`, `com.aliyun:vpc20160428`, `com.aliyun:credentials-java`) and AWS SDK for Java 2.x (`software.amazon.awssdk:ec2`, `sts`, `url-connection-client`).
+**Tech stack:** Java 8, Spring Boot 2.2.9.RELEASE (web, validation, jdbc, actuator), MyBatis (`mybatis-spring-boot-starter` 2.1.4 pinned in this module for Boot 2.2 autoconfig compatibility; root manages 1.3.1) + HikariCP 3.3.1 + MySQL 8 driver, Lombok 1.18.30, Guava (caches), springfox 2.9.2 (API docs), JUnit 4 + Mockito (unit tests, this module only, surefire 2.22.2). Cloud SDKs: Alibaba Cloud OpenAPI SDK (`com.aliyun:ecs20140526`, `com.aliyun:vpc20160428`, `com.aliyun:credentials-java`) and AWS SDK for Java 2.x (`software.amazon.awssdk:ec2`, `sts`, `url-connection-client`).
 
 ---
 
@@ -50,7 +50,7 @@
 
 - Host pool = `machine_info` + `machine_room` tables (`cachecloud-web/sql/3.3.sql:1186`, `:1239`). Hosts are added by hand: `MachineManageController.doAdd` (`cachecloud-web/src/main/java/com/sohu/cache/web/controller/MachineManageController.java:181`) builds a `MachineInfo` and calls `MachineDeployCenter.addMachine` → `machineDao.saveMachineInfo`, which is an **upsert on `ip`** (`cachecloud-web/src/main/resources/mapper/MachineDao.xml:158`).
 - `machine_info.room` stores the **`machine_room.name`** string, not an id (`templates/manage/machine/addMachine.html:48`). `machine_room` has no unique key on `name`; `MachineRoomDao.getEffectiveRoom()` lists valid rooms, so "find by name, else create" is done in Java.
-- SSH credentials used by CacheCloud are **global**, from `system_config` (`cachecloud.machine.ssh.name/password`, `cachecloud.public.user.name`, `cachecloud.public.key.pem`, `cachecloud.ssh.auth.type`, default = public key) and are loaded into `ConstUtils` statics by `ConfigServiceImpl` (`cachecloud-web/src/main/java/com/sohu/cache/web/service/impl/ConfigServiceImpl.java:67`). Per-machine `ssh_user/ssh_passwd` columns exist but `PortGenerator` ignores them (`machine/package-readme.md:27`). ⇒ VMs must be bootstrapped with *that* user/key.
+- SSH credentials used by CacheCloud are **global**, from `system_config` (`cachecloud.machine.ssh.name/password`, `cachecloud.public.user.name`, `cachecloud.public.key.pem`, `cachecloud.ssh.auth.type` — Java fallback in `ConstUtils` is public key `2`, while `3.3.sql` seeds `1` = password) and are loaded into `ConstUtils` statics by `ConfigServiceImpl` (`cachecloud-web/src/main/java/com/sohu/cache/web/service/impl/ConfigServiceImpl.java:67`). Per-machine `ssh_user/ssh_passwd` columns exist but `PortGenerator` ignores them (`machine/package-readme.md:27`). ⇒ VMs must be bootstrapped with *that* user/key.
 - `machine_info.groupId` ("非0表示外部提供的资源", schema comment) is written but never read for machines (only `InstanceInfo.groupId` is used, in `BaseController`). Safe to use as an informational marker.
 - `machine_info.ip` is `varchar(16)` — IPv4 only.
 - Admin endpoints under `/manage/**` are protected by enumerating single-segment paths in `spring/spring-mvc.xml` (`<mvc:mapping path="/manage/<segment>/*"/>`); a new controller needs its own mapping line.
@@ -101,7 +101,7 @@ Decision: **A**. If the provider count grows past ~3 or SDK dependency conflicts
 ### 3.3 Lifecycle of an asynchronous call (create VM)
 
 1. `POST /v1/vms` → `HmacAuthFilter` verifies the signature → `VmController` validates → `VmService.create()`:
-   inserts `cloud_operation` (`PENDING`, `action=CREATE_VM`, `target_status=RUNNING`) and one `cloud_vm` row per requested instance (`PENDING`, `instance_id` empty), calls `CloudProvider.runInstances()` with `clientToken = operation id`, back-fills `instance_id`s, sets the operation `RUNNING`, returns **202** with the operation.
+   inserts `cloud_operation` (`PENDING`, `action=CREATE_VM`, `target_status=RUNNING`) and one `cloud_vm` row per requested instance (`PENDING`, `instance_id = NULL`, `create_operation_id = op.id`), calls `CloudProvider.runInstances()` with `clientToken = cpa-op-<opId>-<zone>`, back-fills `instance_id`s, sets the operation `RUNNING`, returns **202** with the operation.
 2. `OperationPoller` (every 10 s) loads `RUNNING` operations grouped by (credential, region), calls `listInstances(ids)`, updates `cloud_vm.status`, and when `status == target_status` runs the SSH probe (port 22 open) before marking `SUCCESS`. After 30 min → `FAILED(TIMEOUT)`.
 3. Caller polls `GET /v1/operations/{id}` until terminal, then `GET /v1/vms/{id}` for IPs and specs.
 4. (phase 10) `cachecloud-web` registers the VM into `machine_info` and calls `PUT /v1/vms/{id}/host-pool {status: REGISTERED}`.
@@ -110,16 +110,16 @@ Decision: **A**. If the provider count grows past ~3 or SDK dependency conflicts
 
 **Path:** `cloud-provider-adaptor/` at repo root. **Coordinates:** `com.sohu.tv:cloud-provider-adaptor:1.0-SNAPSHOT`, `packaging jar`, parent `com.sohu.tv:cachecloud-parent:1.0-SNAPSHOT`. Add `<module>cloud-provider-adaptor</module>` to the root `pom.xml`.
 
-**Root package:** `com.sohu.cache.cloud`. Main class: `com.sohu.cache.cloud.CloudProviderAdaptorApplication` (`@SpringBootApplication @MapperScan(".com.sohu.cache.cloud.*.dao") @EnableScheduling`).
+**Root package:** `com.sohu.cache.cloud`. Main class: `com.sohu.cache.cloud.CloudProviderAdaptorApplication` (`@SpringBootApplication @MapperScan("com.sohu.cache.cloud.*.dao") @EnableScheduling`).
 
 **pom highlights**
 - Parent + Boot/Spring Cloud BOM imports exactly like `cachecloud-custom/pom.xml:15-33` (each module re-imports them today; keep the pattern).
-- Dependencies: `spring-boot-starter-web`, `-validation`, `-jdbc`, `-actuator`, `-test` (test), `mybatis-spring-boot-starter`, `HikariCP` 3.3.1, `mysql-connector-java` (managed), `lombok` 1.18.30 (provided), `guava` (managed), `springfox-swagger2` + `springfox-swagger-ui` (managed), `junit` 4.13.1 (managed). Exclude `log4j-api` from logging like `cachecloud-web/pom.xml:55-61`.
+- Dependencies: `spring-boot-starter-web`, `-validation`, `-jdbc`, `-actuator`, `-test` (test), `mybatis-spring-boot-starter` **2.1.4** (explicitly pinned here for Spring Boot 2.2 + Java 8 autoconfig compatibility — root pom's 1.3.1 is Boot 1.5 era and has `SpringBootVFS` fat-jar alias-scanning bugs), `HikariCP` 3.3.1, `mysql-connector-java` (managed), `lombok` 1.18.30 (provided), `guava` (managed), `springfox-swagger2` + `springfox-swagger-ui` (managed), `junit` 4.13.1 (managed). Exclude `log4j-api` from logging like `cachecloud-web/pom.xml:55-61`.
 - New version properties — pin at implementation time to the latest versions that still support Java 8 (numbers below are what Maven Central showed while writing; re-check):
   - `<aliyun.sdk.version>` for `com.aliyun:ecs20140526` and `com.aliyun:vpc20160428` (~8.x). Brings okhttp 4 + kotlin-stdlib transitively; run `mvn dependency:tree` and document. Declare `com.aliyun:credentials-java` explicitly (JDK 8+, the credential-provider library behind all four auth types; version aligned with the one `tea-openapi` pulls in).
   - `<aws.sdk.version>` for the imported `software.amazon.awssdk:bom` (~2.59.x); artifacts `ec2`, `sts` (for `StsClient`, `GetCallerIdentity` and `StsAssumeRoleCredentialsProvider`), `url-connection-client`. Do not use AWS SDK v1 (end of support).
 - `spring-boot-maven-plugin` (`${spring.boot.version}`) with `mainClass`, `<executable>true</executable>`, goal `repackage` → `cloud-provider-adaptor/target/cloud-provider-adaptor.jar`.
-- `maven-surefire-plugin` with `<skipTests>false</skipTests>` (overrides the parent's `true` for this module only).
+- `maven-surefire-plugin` **2.22.2** with `<skipTests>false</skipTests>` (overrides the parent's `2.16` and `true` for this module only, ensuring clean JUnit 4 runs on both JDK 8 and JDK 11).
 - **No** `<resources><filtering>` block. `maven-deploy-plugin` `<skip>true</skip>` like the other modules.
 
 **Commands**
@@ -153,6 +153,7 @@ spring:
   jackson.time-zone: Asia/Shanghai
 server:
   port: 8081
+  address: 127.0.0.1                  # online: loopback only (co-located cachecloud-web); local overrides to 0.0.0.0
 management:
   server.port: 8889
   endpoints.web.exposure.include: health,info,metrics,prometheus
@@ -200,6 +201,7 @@ cpa:
     network: cpa-devnet
     subnet-cidr: 172.28.0.0/24
     ip-start: 172.28.0.11
+    zones: devnet-1,devnet-2           # logical multi-AZ zones (subnets subnet-devnet-1, subnet-devnet-2) for local primary/replica affinity tests
     images: cpa-dev-vm:ubuntu-22.04(ubuntu),cpa-dev-vm:debian-12(debian)
     instance-specs: dev-1vcpu-2gb(1,2048,x86_64),dev-2vcpu-4gb(2,4096,x86_64),dev-4vcpu-8gb(4,8192,x86_64),dev-8vcpu-16gb(8,16384,x86_64),dev-2vcpu-4gb-arm(2,4096,arm64)   # name(cpu,memoryMb,arch); first is below the floor, last exercises the arch guard
     disk-gb: 40
@@ -209,7 +211,8 @@ cpa:
   vm:                                 # instance type rules (design §3.7, ported from cloud-redis-manager)
     min-vcpu: 2                       # launch_min_vcpu counterpart; specs below are ineligible (BELOW_FLOOR)
     allow-arm64: false                # CacheCloud installs x86_64 Redis builds
-    default-instance-type: { aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb }
+    allowed-families: { aliyun: [], aws: [], docker: [] }   # optional family allowlist (e.g. r7,g7 / r6i,m6i); empty = allow all; others → FAMILY_NOT_ALLOWED
+    default-instance-type: { aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb }   # YAML fallback when no cloud_launch_setting row exists
     min-disk-gb: 10
     max-disk-gb: 2048
   price-table-file: classpath:price-table.json   # optional; "aliyun:cn-hangzhou": { "ecs.g7.large": 0.7 } hourly; unknown → null
@@ -218,12 +221,10 @@ cpa:
     home: { provider-code: aliyun, region-id: cn-hangzhou, vpc-id: vpc-bp1xxxx, private-ip: 172.16.0.10, subnet-id: vsw-bp1yyyy }
     allowed-vpcs: []                  # explicitly peered VPCs
     metadata-timeout-ms: 1000
-server:
-  address: 127.0.0.1                  # online: loopback only (co-located cachecloud-web); local: 0.0.0.0
 ```
 
 ```yaml
-# application-local.yml (docker mode defaults)
+# application-local.yml (docker mode + local DB defaults)
 cpa:
   docker.enabled: true
   operation.poll-interval-ms: 2000
@@ -231,9 +232,6 @@ cpa:
   network.enforce-mode: off                    # local "home" is vpc-local / cpa-devnet by construction
 server:
   address: 0.0.0.0                             # cachecloud-web may run in a container on cpa-devnet
-
-```yaml
-# application-local.yml
 spring:
   datasource:
     url: jdbc:mysql://127.0.0.1:3306/cloud_provider_adaptor?useUnicode=true&characterEncoding=UTF8&autoReconnect=true&serverTimezone=Asia/Shanghai
@@ -268,7 +266,7 @@ CREATE TABLE `cloud_credential` (
   `role_session_duration_seconds` int DEFAULT NULL COMMENT 'ASSUME_ROLE会话时长, 默认取cpa.credential.default-role-duration-seconds',
   `session_policy_json` varchar(2048) DEFAULT NULL COMMENT 'ASSUME_ROLE内联会话策略(JSON明文, 非密钥)',
   `base_source`      varchar(16) NOT NULL DEFAULT 'STORED' COMMENT 'ASSUME_ROLE的基础身份来源: STORED=本记录ak/sk, RUNTIME=适配器自身运行时身份',
-  `secret_fingerprint` varchar(64) DEFAULT NULL COMMENT 'HMAC-SHA256(主密钥, provider|authType|accessKeyId) 用于重复检测, 不可逆',
+  `secret_fingerprint` varchar(64) DEFAULT NULL COMMENT 'HMAC-SHA256(主密钥, provider|authType|discriminator): AK_SK/STS_TOKEN用ak, ASSUME_ROLE用roleArn, RUNTIME_IDENTITY用runtime; 不可逆',
   `account_alias`    varchar(128) DEFAULT NULL COMMENT '云账号别名/主账号ID',
   `identity_arn`     varchar(512) DEFAULT NULL COMMENT '最近一次verify解析到的调用者身份ARN(GetCallerIdentity)',
   `extra_json`       varchar(2048) DEFAULT NULL COMMENT '扩展参数JSON',
@@ -336,7 +334,8 @@ CREATE TABLE `cloud_vm` (
   `provider_code` varchar(32) NOT NULL,
   `region_id`     varchar(64) NOT NULL,
   `zone_id`       varchar(64) NOT NULL,
-  `instance_id`   varchar(64) NOT NULL DEFAULT '' COMMENT '云上实例ID(i-bp1… / i-0…), 创建后回填',
+  `instance_id`   varchar(64) DEFAULT NULL COMMENT '云上实例ID(i-bp1… / i-0…), 创建前为NULL以支持批量PENDING行, 创建后回填',
+  `create_operation_id` bigint unsigned DEFAULT NULL COMMENT '创建该虚机的操作ID(支持批量CREATE_VM轮询)',
   `instance_name` varchar(128) DEFAULT NULL,
   `instance_type` varchar(64) DEFAULT NULL,
   `image_id`      varchar(128) DEFAULT NULL,
@@ -351,14 +350,35 @@ CREATE TABLE `cloud_vm` (
   `memory_gb`     int DEFAULT NULL,
   `disk_gb`       int DEFAULT NULL COMMENT '系统盘+数据盘',
   `os_type`       varchar(32) DEFAULT NULL COMMENT 'centos / ubuntu / amazon-linux …',
+  `placement_role` varchar(16) NOT NULL DEFAULT 'ANY' COMMENT '部署角色亲和标签: PRIMARY / REPLICA / SENTINEL / ANY',
   `host_pool_status` varchar(32) NOT NULL DEFAULT 'NOT_REGISTERED' COMMENT 'NOT_REGISTERED/REGISTERED/REMOVED(cachecloud-web回写)',
   `managed`       tinyint NOT NULL DEFAULT 1,
   `extra_json`    varchar(4096) DEFAULT NULL,
   `create_time`   datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `update_time`   datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`), UNIQUE KEY `uk_instance` (`provider_code`,`region_id`,`instance_id`),
-  KEY `idx_private_ip` (`private_ip`), KEY `idx_status` (`status`)
+  KEY `idx_private_ip` (`private_ip`), KEY `idx_status` (`status`), KEY `idx_create_op` (`create_operation_id`),
+  KEY `idx_zone_role` (`zone_id`,`placement_role`)
 ) ENGINE=InnoDB COMMENT='云主机';
+
+CREATE TABLE `cloud_launch_setting` (
+  `id`             bigint unsigned NOT NULL AUTO_INCREMENT,
+  `credential_id`  bigint unsigned NOT NULL,
+  `provider_code`  varchar(32) NOT NULL,
+  `region_id`      varchar(64) NOT NULL,
+  `role_scope`     varchar(16) NOT NULL DEFAULT 'DEFAULT' COMMENT '作用角色: DEFAULT / DATA(主从数据节点) / SENTINEL(哨兵)',
+  `instance_type`  varchar(64) DEFAULT NULL COMMENT '默认实例规格(保存时按云上目录+VmRules校验)',
+  `image_id`       varchar(128) DEFAULT NULL COMMENT '默认镜像ID或名称',
+  `zone_id`        varchar(64) DEFAULT NULL COMMENT '默认可用区',
+  `subnet_id`      varchar(64) DEFAULT NULL COMMENT '默认子网ID',
+  `zone_plan_json` varchar(2048) DEFAULT NULL COMMENT '可选默认主从可用区方案JSON(ZonePlan)',
+  `system_disk_gb` int DEFAULT NULL,
+  `data_disk_gb`   int DEFAULT NULL,
+  `updated_by`     varchar(64) DEFAULT NULL COMMENT '最后修改的调用方access-key',
+  `create_time`    datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `update_time`    datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`), UNIQUE KEY `uk_launch_setting` (`credential_id`,`region_id`,`role_scope`)
+) ENGINE=InnoDB COMMENT='运行期可配置的默认启动/机型参数(按凭证+区域+角色)';
 
 CREATE TABLE `cloud_operation` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -366,7 +386,7 @@ CREATE TABLE `cloud_operation` (
   `provider_code` varchar(32) NOT NULL,
   `region_id`     varchar(64) NOT NULL,
   `resource_type` varchar(32) NOT NULL COMMENT 'VM/VPC/SUBNET',
-  `resource_id`   varchar(64) DEFAULT NULL COMMENT '云上资源ID(创建后回填)',
+  `resource_id`   varchar(64) DEFAULT NULL COMMENT '云上资源ID(单资源操作回填; 批量CREATE_VM为NULL, 由cloud_vm.create_operation_id关联)',
   `action`        varchar(32) NOT NULL COMMENT 'CREATE_VM/START_VM/STOP_VM/REBOOT_VM/DELETE_VM/CREATE_VPC/DELETE_VPC/CREATE_SUBNET/DELETE_SUBNET',
   `status`        varchar(16) NOT NULL COMMENT 'PENDING/RUNNING/SUCCESS/FAILED',
   `target_status` varchar(32) DEFAULT NULL COMMENT '资源需达到的归一化状态',
@@ -408,6 +428,7 @@ public interface CloudProvider {
     String createSubnet(CloudCredential c, String regionId, String zoneId, String vpcId, String name, String cidr);
     void deleteSubnet(CloudCredential c, String regionId, String subnetId);
     String ensureSecurityGroup(CloudCredential c, String regionId, String vpcId, SecurityGroupSpec spec); // 幂等
+    SshKeyPairRef ensureSshKeyPair(CloudCredential c, String regionId, String keyPairName, String publicKeyBody); // 幂等导入公钥
 
     // ---- 虚机 ----
     List<VmInstance> listInstances(CloudCredential c, String regionId, VmFilter filter); // ids / privateIps / vpcId / subnetId
@@ -421,7 +442,7 @@ public interface CloudProvider {
 ```
 
 - `CloudCredential` is a **decrypted in-memory DTO** (`id, providerCode, authType, accessKeyId, accessKeySecret, securityToken, tokenExpiration, roleArn, roleSessionName, externalId, roleSessionDurationSeconds, sessionPolicyJson, baseSource, extra Map`), never an entity, never logged (`toString` masks every secret).
-- `CloudProviderRegistry` collects all `CloudProvider` beans into `Map<code, provider>`; unknown code → `PROVIDER_NOT_SUPPORTED`.
+- `CloudProviderRegistry` collects all `CloudProvider` beans into `Map<code, provider>`; unknown code → `400 INVALID_PARAM` ("不支持的云厂商").
 - `ProviderException extends RuntimeException` carries `providerCode`, provider error code/message → mapped to `422 PROVIDER_ERROR` (§8.1).
 - Each real provider has a **client factory** (`AliyunClientFactory`, `AwsClientFactory`) that (a) maps `authType` to an SDK credential provider (§7.1) and (b) caches SDK clients per credential (and per region for AWS, whose clients are region-scoped), keyed by `credentialId + SHA-256(authType|ak|sk|token|roleArn|externalId|…)`, so any rotation evicts the cache automatically. A shared `CredentialClientRegistry` (pattern of `AwsCaller.getCallerByCredentialId` in the reference project) owns the cache, exposes `evict(credentialId)` and closes SDK providers (`StsCredentialsProvider.close()`) on evict and on context shutdown. Aliyun `teaopenapi.models.Config` uses `setCredential(credentials-java Client)` + `regionId` with the SDK's endpoint-rule resolution (`endpoint` unset) — verify against SDK docs.
 
@@ -442,14 +463,14 @@ AWS STS is the *service* that issues **temporary security credentials** = access
 Rules enforced by `CredentialService` on create/update (400 `INVALID_PARAM` otherwise):
 - `AK_SK` → `accessKeyId` + `accessKeySecret` required. `STS_TOKEN` → those plus `securityToken` and `tokenExpiration` (ISO-8601, in the future). `ASSUME_ROLE` → `roleArn` (format checked per provider: `^arn:aws(-[a-z0-9]+)?:iam::\d{12}:role/.+` / `^acs:ram::\d+:role/.+`), `accessKeyId/Secret` **required when `baseSource=STORED`**, forbidden when `RUNTIME`; `externalId` defaults to a random 16-char value generated by the adaptor and returned once; `roleSessionName` defaults to `cachecloud-provider-adaptor`; `roleSessionDurationSeconds` defaults from config (AWS: 900–43200 and must not exceed the role's max session duration; Aliyun: 900–43200 for RAM roles — confirm in the real-account smoke test). `RUNTIME_IDENTITY` → no secret fields allowed.
 - Every create/update is **verified against the cloud by default** (`verify=true`): the adaptor calls `GetCallerIdentity` (AWS `sts:GetCallerIdentity`; Alibaba Cloud STS `GetCallerIdentity` — fall back to `DescribeRegions` if unavailable) and stores the returned `identity_arn`; a failing call rejects the request with `422 PROVIDER_ERROR` and nothing is persisted (pattern of `CredentialCtrl.add` → `describeRegions()` in the reference project).
-- Duplicate detection uses `secret_fingerprint = hex(HMAC-SHA256(masterKey, providerCode|authType|accessKeyId))` (or `|roleArn` when there is no access key), so duplicates are rejected (409) without ever decrypt-comparing.
+- Duplicate detection uses `secret_fingerprint = hex(HMAC-SHA256(masterKey, providerCode|authType|discriminator))`, where `discriminator` is `accessKeyId` for `AK_SK`/`STS_TOKEN`, `roleArn` for `ASSUME_ROLE` (so multiple roles sharing one base AK do not collide), and `"runtime"` for `RUNTIME_IDENTITY`, rejecting duplicates (409) without ever decrypt-comparing.
 - `CallerIdentity { accountId, userId, arn }` is returned by `verify` so an operator can see *which principal* a credential resolves to (for `ASSUME_ROLE` this is the assumed-role ARN `arn:aws:sts::<acct>:assumed-role/<role>/<session>`).
 
 **Borrowed from the reference project** (`~/ws/engula_serverless_controller`): per-credential caller cache + explicit evict endpoint (`src/aws/AwsCaller.groovy:36-63`, `src/ctrl/byoc/CredentialCtrl.groovy:22-35`); verify-on-create (`CredentialCtrl.groovy:148-156`); masking (`***` + last 4 of AK, ARN account id masked, `CredentialCtrl.groovy:98-110`); `ExternalId` for cross-account roles (`AwsCaller.groovy:166-174`); a trust-policy template endpoint (`CredentialCtrl.groovy:306-323`); audit events on credential view/create. **Not** borrowed: the reversible char-shift "encode" for secrets (`src/model/json/ByocCredential.groovy:18-36`) → AES-256-GCM instead; writing `~/.aws/credentials` or shelling out to the `aws` CLI → SDK calls only.
 
 **Normalized models** (`@Data`, in `provider.model`): `Region(regionId, regionName)`, `Zone(zoneId, zoneName, regionId)`, `InstanceSpec(instanceType, cpu, memoryMb, memoryGb=ceil(mb/1024), arch, family, category, availableInZone, eligible, ineligibleReason, hourlyPrice, monthlyEstimate)`, `Image(imageId, imageName, osType, osVersion, arch)`, `Vpc(vpcId, name, cidrBlock, isDefault, status)`, `Subnet(subnetId, vpcId, zoneId, name, cidrBlock, availableIpCount)`, `VmInstance(instanceId, name, type, imageId, vpcId, subnetId, zoneId, privateIp, publicIp, status: VmStatus, cpu, memoryGb, osType, chargeType)`, `RunVmRequest` (`zoneIds`, `instanceType` nullable), `VmFilter`, `SecurityGroupSpec(name, sshCidrs, redisCidrs, intraCidr)`, `VmStatus` enum with `isTerminal()` / `isInProgress()`.
 
-**Instance type rules — ported from `~/ws/cloud-redis-manager`** (design §3.7; reference code `center/lib/hosts/adapters/types.ts`, `launchdefaults.ts`, `redis/placement.ts`, `cost.ts`, `launch.ts`): per-zone catalog with availability and arch (`InstanceCatalogService`); vCPU floor `cpa.vm.min-vcpu` (default 2, the reference's `launch_min_vcpu`) marking specs `BELOW_FLOOR`; CacheCloud-specific `cpa.vm.allow-arm64=false` because the Redis builds CacheCloud installs are x86_64 (`ARCH_NOT_ALLOWED`); resolution chain `requested → caller default → cpa.vm.default-instance-type.<provider> → first eligible` (`InstanceSpecSelector`, pure); `LaunchRequestValidator` reporting **every** problem in one 400 (image by id or name, image/spec arch match, zone validity, disk bounds); zone round-robin (`ZonePlanner`); static price table `cpa.price-table-file` with "unknown → null, never a wrong number" (`PriceTable`, `POST /v1/vms/estimate`, `POST /v1/prices/reload`). Caller-side defaults (`project_launch_setting` counterpart) live in `cachecloud-web` (`cachecloud.cloud.adaptor.defaults`). Not ported: volume types, SSH keypair import (user-data bootstrap instead).
+**Instance type & zone placement rules — ported from `~/ws/cloud-redis-manager`** (design §3.7; reference code `center/lib/hosts/adapters/types.ts`, `launchdefaults.ts`, `redis/{placement,nodes,service,cluster}.ts`, `cost.ts`, `launch.ts`): per-zone catalog with availability and arch (`InstanceCatalogService`); vCPU floor `cpa.vm.min-vcpu` (default 2, the reference's `launch_min_vcpu`) marking specs `BELOW_FLOOR`; CacheCloud-specific `cpa.vm.allow-arm64=false` because the Redis builds CacheCloud installs are x86_64 (`ARCH_NOT_ALLOWED`); resolution chain `requested → caller default → cpa.vm.default-instance-type.<provider> → first eligible` (`InstanceSpecSelector`, pure); `LaunchRequestValidator` reporting **every** problem in one 400 (image by id or name, image/spec arch match, zone validity, per-zone subnet match `subnet.zoneId == slot.zoneId`, `zonePlan` anti-affinity, disk bounds); **per-role zone/subnet placement (`ZonePlanner` + `ZonePlan`: `primaryZoneId`/`primarySubnetId`, `replicaZoneIds[]`/`replicaSubnetIds[]`, `replicasPerPrimary`, `affinityMode`, tagging VMs with `cpa:zone`, `cpa:role`, persisting `cloud_vm.placement_role`, plus `zoneSubnets[]` round-robin fallback)**; static price table `cpa.price-table-file` with "unknown → null, never a wrong number" (`PriceTable`, `POST /v1/vms/estimate`, `POST /v1/prices/reload`). Caller-side defaults (`project_launch_setting` counterpart) live in `cachecloud-web` (`cachecloud.cloud.adaptor.defaults`). Not ported: volume types, per-project SSH keypair import (we import one global CacheCloud key instead, §10).
 
 **Status mapping**
 
@@ -514,8 +535,9 @@ AWS `pending` / `shutting-down` are ambiguous between start/create and terminate
 | `GET /v1/credentials/{id}/assume-role-template` | `ASSUME_ROLE` only: cloud-side documents to hand to the account owner — AWS: IAM trust policy with `sts:ExternalId` condition + least-privilege EC2/VPC policy + CLI commands; Alibaba Cloud: RAM trust policy (trusting the adaptor's account UID) + authorization policy | sync |
 | `GET /v1/credentials/{id}/regions` | regions | sync (TTL cache) |
 | `GET /v1/credentials/{id}/regions/{regionId}/zones` | zones | sync (TTL cache) |
-| `GET /v1/credentials/{id}/regions/{regionId}/specs?zoneId=` | instance types **available in the zone** with `arch`, `eligible`, `ineligibleReason`, price fields; sorted by cpu/memory/name | sync (TTL cache) |
-| `POST /v1/vms/estimate {credentialId, regionId, zoneId, instanceType?, count}` | selected spec + zone assignments + `projectedMonthlyCost` (null when unknown); no side effects | sync |
+| `GET /v1/credentials/{id}/regions/{regionId}/specs?zoneId=` | instance types **available in the zone** with `arch`, `eligible`, `ineligibleReason` (`BELOW_FLOOR`/`ARCH_NOT_ALLOWED`/`FAMILY_NOT_ALLOWED`), price fields; sorted by cpu/memory/name | sync (TTL cache) |
+| `GET /v1/launch-settings?credentialId&regionId&roleScope` · `PUT /v1/launch-settings` | read / save runtime launch & instance-type defaults per `(credentialId, regionId, roleScope=DEFAULT\|DATA\|SENTINEL)`; `PUT` validates every field against the live catalog + `VmRules` and audits | sync |
+| `POST /v1/vms/estimate` (`CreateVmRequest` body, incl. `vpcId`, `subnetId`, `imageId`, `zoneIds`, disk sizes) | selected spec + zone assignments + `projectedMonthlyCost` (null when unknown); runs `NetworkGuard` + `LaunchRequestValidator`; no side effects | sync |
 | `POST /v1/prices/reload` | re-read `cpa.price-table-file` | sync |
 | `GET /v1/credentials/{id}/regions/{regionId}/images?osType=centos\|ubuntu` | Linux images for cachecloud-supported OS | sync (TTL cache) |
 | `GET /v1/vpcs?credentialId&regionId&vpcId` | list VPCs (DB rows) | sync |
@@ -526,7 +548,7 @@ AWS `pending` / `shutting-down` are ambiguous between start/create and terminate
 | `POST /v1/subnets/sync {credentialId, regionId, vpcId?}` | adopt existing subnets | sync |
 | `POST /v1/subnets {credentialId, regionId, zoneId, vpcId, name, cidrBlock}` | create subnet | **202** |
 | `DELETE /v1/subnets/{id}` | delete | **202** |
-| `GET /v1/vms?credentialId&regionId&status&ip&page&size` | list VMs (DB rows) | sync |
+| `GET /v1/vms?credentialId&regionId&zoneId&placementRole&status&ip&hostPoolStatus&page&size` | list VMs (DB rows; filterable by zone & placement role) | sync |
 | `GET /v1/vms/by-ip/{ip}` | find by private IP | sync |
 | `GET /v1/vms/{id}?refresh=true` | get; `refresh` fetches live status and updates the row | sync |
 | `POST /v1/vms/sync {credentialId, regionId}` | import / refresh VMs from the cloud (`managed=0` for unknown ones) | sync |
@@ -563,19 +585,23 @@ AWS `pending` / `shutting-down` are ambiguous between start/create and terminate
 ```
 Response of `GET /v1/credentials` (masked): `{ id, name, providerCode, authType, accessKeyIdMasked:"LTAI****abcd", roleArnMasked:"arn:aws:iam::***4466:role/cachecloud-provider", externalIdMasked:"****4e6f", baseSource, tokenExpiration, expiresSoon:false, identityArn:"arn:aws:sts::112233445566:assumed-role/cachecloud-provider/cachecloud-provider-adaptor", lastVerifyTime, lastVerifyOk, lastVerifyMessage, status }`.
 
-**Create-VM request**
+**Create-VM request** (single-zone or multi-zone `zonePlan` for primary/replica affinity)
 ```json
 {
-  "credentialId": 1, "regionId": "cn-hangzhou", "zoneId": "cn-hangzhou-i",
+  "credentialId": 1, "regionId": "cn-hangzhou",
+  "zonePlan": {
+    "primaryZoneId": "cn-hangzhou-i", "primarySubnetId": "vsw-bp1aaa",
+    "replicaZoneIds": ["cn-hangzhou-j"], "replicaSubnetIds": ["vsw-bp1bbb"],
+    "replicasPerPrimary": 1, "affinityMode": "STRICT_ROLE_ZONE"
+  },
   "instanceType": "ecs.g7.large", "imageId": "centos_7_9_x64_20G_alibase_20231220",
-  "vpcId": "vpc-bp1xxxx", "subnetId": "vsw-bp1xxxx",
-  "securityGroupId": null,
+  "vpcId": "vpc-bp1xxxx", "securityGroupId": null,
   "count": 2, "namePrefix": "redis-cachecloud-", "chargeType": "PostPaid",
   "systemDiskGb": 40, "dataDiskGb": 200, "assignPublicIp": false,
   "sshMode": "password", "osType": "centos", "tags": {"owner": "cachecloud"}
 }
 ```
-Validation: `count` 1–10; `chargeType` must be `PostPaid` (400 otherwise); the subnet must belong to `vpcId` (checked against `cloud_subnet`, live when absent); `securityGroupId == null` ⇒ `VmBootstrapService` ensures the default cachecloud security group on that VPC. Response `202`:
+Validation: `count` 1–10; `chargeType` must be `PostPaid` (400 otherwise); either `(zoneId, subnetId)`, `zoneSubnets[]`, or `zonePlan` is supplied, and every planned subnet must belong to `vpcId` **and** match its slot's `zoneId` (checked against `cloud_subnet`, live when absent); `securityGroupId == null` ⇒ `VmBootstrapService` ensures the default cachecloud security group on that VPC. Response `202`:
 ```json
 { "success": true, "code": "OK", "message": null, "requestId": "…",
   "data": { "id": 42, "action": "CREATE_VM", "status": "RUNNING", "resourceType": "VM",
@@ -584,7 +610,7 @@ Validation: `count` 1–10; `chargeType` must be `PostPaid` (400 otherwise); the
 
 **Operation object**: `{ id, credentialId, providerCode, regionId, resourceType, resourceId, action, status, targetStatus, vmIds?, providerRequestId, providerTaskId, errorCode, errorMessage, createdBy, createTime, updateTime, finishTime }`.
 
-**VM object**: `{ id, credentialId, providerCode, regionId, zoneId, instanceId, instanceName, instanceType, imageId, vpcId, subnetId, privateIp, publicIp, status, targetStatus, chargeType, cpu, memoryGb, diskGb, osType, hostPoolStatus, managed, createTime, updateTime }`.
+**VM object**: `{ id, credentialId, providerCode, regionId, zoneId, instanceId, instanceName, instanceType, imageId, vpcId, subnetId, privateIp, publicIp, status, targetStatus, chargeType, cpu, memoryGb, diskGb, osType, placementRole, hostPoolStatus, managed, createTime, updateTime }`.
 
 ## 9. Credential security
 - `crypto/CredentialCipher`: AES-256-GCM, fresh random 12-byte IV per encryption, 128-bit tag; stored as `v1:` + Base64(iv ‖ ciphertext‖tag). Key = Base64-decoded `cpa.credential.encrypt-key` (32 bytes). Interface `CredentialCipher { String encrypt(String plain); String decrypt(String stored); }` so a KMS/Vault-backed implementation can replace it later.
@@ -604,36 +630,39 @@ CacheCloud reaches hosts with **one global SSH identity** (§2). Every VM create
 
 ```yaml
 #cloud-config
+# password mode only: ssh_pwauth: true
 ssh_pwauth: true
+groups:
+  - {{SSH_USER}}
 users:
   - name: {{SSH_USER}}
     uid: "{{SSH_UID}}"
-    group: {gid: "{{SSH_UID}}"}
+    primary_group: {{SSH_USER}}
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-    lock_passwd: false
+    lock_passwd: false            # password mode only; keypair mode sets true (or omits)
     ssh_authorized_keys:          # keypair mode only; password mode omits this key
       - {{SSH_PUBLIC_KEY}}
-chpasswd:                         # password mode only
+chpasswd:                         # password mode only (list format works on CentOS 7.9 cloud-init 19.x and Ubuntu 22.04+)
   expire: false
-  users:
-    - name: {{SSH_USER}}
-      password: {{SSH_PASSWORD}}
-      type: text
+  list: |
+    {{SSH_USER}}:{{SSH_PASSWORD}}
 runcmd:
-  - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
-  - systemctl restart sshd 2>/dev/null || service sshd restart
+  # password mode only (next two lines omitted in keypair mode):
+  - mkdir -p /etc/ssh/sshd_config.d && echo 'PasswordAuthentication yes' > /etc/ssh/sshd_config.d/99-cachecloud.conf && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+  - systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || service sshd restart
+  - groupmod -g {{SSH_UID}} {{SSH_USER}} 2>/dev/null || true
   - sysctl -w vm.overcommit_memory=1 && echo 'vm.overcommit_memory = 1' >> /etc/sysctl.conf
   - echo never > /sys/kernel/mm/transparent_hugepage/enabled
-  - mkdir -p /opt/cachecloud/conf /opt/cachecloud/data /opt/cachecloud/logs /data/redis && chown -R {{SSH_USER}}:{{SSH_USER}} /opt/cachecloud
+  - mkdir -p /opt/cachecloud/conf /opt/cachecloud/data /opt/cachecloud/logs /tmp/cachecloud /data/redis && chown -R {{SSH_USER}}:{{SSH_USER}} /opt/cachecloud /tmp/cachecloud /data/redis
 ```
-   The exact cloud-init `users:` schema (uid/group keys) is verified in phase 6 against a real image. Full host initialization (`redis-ecs/script/cachecloud-init.sh`, Redis install, version management) remains a manual/after step, exactly as today — the adaptor only guarantees SSH reachability with the global identity.
+   The exact cloud-init `users:`/`groups:` schema is verified in phase 6 against a real image. Full host initialization (`redis-ecs/script/cachecloud-init.sh`, Redis install, version management) remains a manual/after step, exactly as today — the adaptor only guarantees SSH reachability with the global identity.
 2. **Security group** `cachecloud-redis-sg` per VPC, created idempotently by `ensureSecurityGroup`: ingress tcp/22 from `cpa.bootstrap.allow-ssh-cidrs` (cachecloud-web nodes, plus the adaptor when SSH probing is enabled); ingress tcp/6379–65535 from `cpa.bootstrap.allow-redis-cidrs` (cachecloud-web nodes and application CIDRs — Redis servers, sentinels, cluster bus, migrations); ingress all protocols from the subnet CIDR; egress all.
 3. **SSH readiness probe**: after the VM reports `RUNNING`, the poller tries `Socket.connect(privateIp:22, 3 s)` each tick until open (≤ `ssh-probe-timeout-minutes`); only then `CREATE_VM` becomes `SUCCESS`, so phase 10 can register the host immediately.
 
-On Alibaba Cloud the `RunInstances.Password` parameter is deliberately **not** used for the CacheCloud user (per-image complexity rules); user-data is the single mechanism that creates `cachecloud-open`. On AWS, Linux AMIs ship with password SSH disabled, which `ssh_pwauth: true` + `chpasswd` re-enables.
+On Alibaba Cloud the `RunInstances.Password` parameter is deliberately **not** used for the CacheCloud user (per-image complexity rules); user-data is the single mechanism that creates `cachecloud-open`. On AWS, Linux AMIs ship with password SSH disabled, which `ssh_pwauth: true` + `chpasswd` re-enables (in password mode only).
 
-4. **SSH key pair strategy** (design §3.17). CacheCloud keeps its **global** key pair: private key `/opt/ssh/id_rsa` on the cachecloud-web host (`cachecloud.ssh.auth.type=2`), public key (`id_rsa.pub`) handed to the adaptor as `cpa.bootstrap.ssh-public-key`. The adaptor never sees a private key: it **imports** the public key into each region as the provider key pair `cachecloud-web` (AWS `describeKeyPairs`/`importKeyPair`, Alibaba Cloud `DescribeKeyPairs`/`ImportKeyPairs`; idempotent by fingerprint; a taken name → `cachecloud-web-<fp8>`, never overwritten) via `SshKeyPairService` → `CloudProvider.ensureSshKeyPair(...)`, binds it at launch (`KeyName` / `KeyPairName`), and the user-data writes the same key into `~cachecloud-open/.ssh/authorized_keys`. `cachecloud-web` logs in with its existing key — no change to its SSH layer. Key pairs *created* by the cloud (`createKeyPair`) are not used: per-host private keys would require per-host key storage and a redesign of `SSHTemplate`/pool/`PortGenerator` (single-identity today). Password mode: the pair is still imported/bound when a public key is configured; without one, Alibaba Cloud's "explicit credential" rule is satisfied with a generated, discarded `Password` (verify). Rotation = CacheCloud-side (`ssh-keygen -t rsa -b 4096` new pair — RSA only, cachecloud-web cannot load ed25519 → new env → append the new public key over SSH to existing VMs → swap private key).
+4. **SSH key pair strategy** (design §3.17). CacheCloud keeps its **global** key pair: private key `/opt/ssh/id_rsa` on the cachecloud-web host (`cachecloud.ssh.auth.type=2`), public key (`id_rsa.pub`) handed to the adaptor as `cpa.bootstrap.ssh-public-key`. The adaptor never sees a private key: it **imports** the public key into each region as the provider key pair `cachecloud-web` (AWS `describeKeyPairs`/`importKeyPair`, Alibaba Cloud `DescribeKeyPairs`/`ImportKeyPair`; idempotent by fingerprint; a taken name → `cachecloud-web-<fp8>`, never overwritten) via `SshKeyPairService` → `CloudProvider.ensureSshKeyPair(...)`, binds it at launch (`KeyName` / `KeyPairName`), and the user-data writes the same key into `~cachecloud-open/.ssh/authorized_keys`. `cachecloud-web` logs in with its existing key — no change to its SSH layer. Key pairs *created* by the cloud (`createKeyPair`) are not used: per-host private keys would require per-host key storage and a redesign of `SSHTemplate`/pool/`PortGenerator` (single-identity today). Password mode: the pair is still imported/bound when a public key is configured; without one, Alibaba Cloud's "explicit credential" rule is satisfied with a generated, discarded `Password` (verify). Rotation = CacheCloud-side (`ssh-keygen -t rsa -b 4096` new pair — RSA only, cachecloud-web cannot load ed25519 → new env → append the new public key over SSH to existing VMs → swap private key).
 
 ## 11. Provider implementations — API mapping
 
@@ -664,8 +693,8 @@ Error handling: SDK exceptions (`com.aliyun.tea.TeaException`, `software.amazon.
 - Every mutating cloud call goes through `OperationService.submit(action, …)`: checks no other `RUNNING` operation exists for the resource (409), inserts the operation (`PENDING`), runs the synchronous part (`ProviderException` → operation `FAILED`; for create-type actions nothing was created, so the caller gets 422), back-fills `resource_id`, sets `RUNNING`, returns the operation (202).
 - `OperationPoller` — `@Scheduled(fixedDelayString="${cpa.operation.poll-interval-ms:10000}")`:
   1. load ≤ 50 `RUNNING` operations ordered by `update_time`; operations whose credential is `STS_TOKEN` and already expired are marked `FAILED(CREDENTIAL_EXPIRED)` without a cloud call; group the rest by `(credentialId, regionId)`;
-  2. one `listInstances(ids)` per group; update `cloud_vm.status`, `cpu`, `memory_gb`, `disk_gb`;
-  3. per operation: `status == target_status` (+ SSH probe for `CREATE_VM`) ⇒ `SUCCESS`; `TERMINATED`/gone on delete ⇒ `SUCCESS`; `update_time` older than `timeout-minutes` ⇒ `FAILED(TIMEOUT)`; `reboot` ⇒ `SUCCESS` on API acceptance (set by `submit`, never polled);
+  2. one `listInstances(ids)` per group (for batch `CREATE_VM`, load all VMs by `cloud_vm.create_operation_id = op.id`); update `cloud_vm.status`, `private_ip`, `cpu`, `memory_gb`, `disk_gb`;
+  3. per operation: `CREATE_VM` succeeds only when **every** VM in the batch reaches `RUNNING` (+ SSH probe unless disabled); single-VM ops complete when `status == target_status`; `TERMINATED`/gone on delete ⇒ `SUCCESS`; `create_time` older than `timeout-minutes` ⇒ `FAILED(TIMEOUT)` (never `update_time`, which `touch` refreshes each tick); `reboot` ⇒ `SUCCESS` on API acceptance (set by `submit`, never polled);
   4. VPC/subnet operations poll `listVpcs`/`listSubnets` until `Available` (create) or gone (delete);
    5. on completion clear `cloud_vm.target_status`;
    6. every terminal transition calls `OperationWaitRegistry.complete(id, op)` → long-polling callers return immediately (`DeferredResult`, register-then-recheck to avoid lost wake-ups; max wait `cpa.operation.wait-max-seconds`).
@@ -674,7 +703,7 @@ Error handling: SDK exceptions (`com.aliyun.tea.TeaException`, `software.amazon.
 
 ## 13. `cachecloud-web` integration (phase 10)
 
-**Configuration** (`application-{profile}.yml`, bound by `@ConfigurationProperties(prefix="cachecloud.cloud.adaptor")` in `configuration/CloudAdaptorConfig.java`):
+**Configuration** (`application-{local,test,online,open}.yml`, bound by `@ConfigurationProperties(prefix="cachecloud.cloud.adaptor")` in `configuration/CloudAdaptorConfig.java`):
 
 ```yaml
 cachecloud:
@@ -696,33 +725,34 @@ cachecloud:
 **Deployment topology (production)**: `cachecloud-web` and the adaptor are two `systemd` units on **one VM inside the home VPC**; the adaptor binds `127.0.0.1:8081/8889`; `enforce-mode=strict` makes the adaptor refuse any VM in another VPC/region (`VPC_MISMATCH`) and verify its own host identity against the cloud instance metadata at startup (integration design §3.5, adaptor design §3.16).
 `cachecloud-web` *is* resource-filtered, but `${CPA_CLIENT_CACHECLOUD_WEB_SECRET}` has no matching Maven/system property, so it survives; double-check with `unzip -p target/cachecloud-web.war WEB-INF/classes/application-local.yml` after the build.
 
-**Client** — `web/util/HmacSigner.java` (same algorithm/constants as the adaptor; a deliberate ~60-line duplication, noted in both readmes) and `web/service/impl/CloudProviderAdaptorClient.java` (`RestTemplate` + `HttpComponentsClientRequestFactory` + `ClientHttpRequestInterceptor` that adds the four headers; typed methods for the endpoints used; non-2xx → `CloudAdaptorException(code, message)`; DTOs in `web/vo/cloud/`).
+**Client** — `web/util/HmacSigner.java` (same algorithm/constants as the adaptor; a deliberate ~60-line duplication, noted in both readmes) and `web/service/impl/CloudProviderAdaptorClient.java` (`RestTemplate` + `HttpComponentsClientRequestFactory` + `ClientHttpRequestInterceptor` signing `request.getURI().getRawPath()` and adding the four headers + no-throw `ResponseErrorHandler` so 4xx/5xx JSON envelopes are deserialized into `CloudAdaptorException(httpStatus, code, message, data)`; typed methods for the endpoints used; DTOs in `web/vo/cloud/`).
 
 **Host-pool mapping** (`web/service/CloudVmService.java` / `impl/CloudVmServiceImpl.java`):
 
 | `machine_room` / `machine_info` field | Source |
 |---|---|
-| `machine_room.name` (looked up among `machineRoomDao.getEffectiveRoom()` by name; created via `machineDeployCenter.addMachineRoom` if missing) | `"<regionName>-<zoneId>"`, e.g. `华东1(杭州)-cn-hangzhou-i` |
-| `machine_room.operator` / `ip_network` / `status` / `desc` | provider label (`阿里云` / `AWS`) / subnet CIDR / `1` / `auto-created by cloud-provider-adaptor` |
+| `machine_room.name` (looked up among `machineRoomDao.getEffectiveRoom()` by name; created via `machineDeployCenter.addMachineRoom` if missing; **≤ 20 chars** because `machine_info.room` is `varchar(20)`) | `zoneId` for clouds (e.g. `cn-hangzhou-i`, `us-east-1a`), `docker-devnet-1` locally (`roomLevel=region` → `regionId`) |
+| `machine_room.operator` / `ip_network` (≤ 32 chars) / `status` / `desc` | provider label (`阿里云` / `AWS` / `本地Docker`) / subnet or primary VPC CIDR / `1` / `auto-created by cloud-provider-adaptor (<provider> <regionName> <zoneId>)` |
 | `MachineInfo.ip` / `room` | `privateIp` / room **name** |
 | `mem` / `cpu` / `disk` | `memoryGb` / `cpu` / `diskGb` |
 | `virtual` / `realIp` / `k8sType` | `1` / `""` / `0` |
 | `type` / `useType` / `collect` / `available` | `MachineInfoEnum.TypeEnum.REDIS_NODE` (0) / request (default 0 = Redis专用) / `1` / `1` |
 | `disType` | `0` centos, `1` ubuntu (from `osType`), default `0` |
-| `groupId` | adaptor `cloud_vm.id` (non-zero = external resource marker; informational only) |
-| `extraDesc` | `cloud-provider-adaptor vmId=<id> provider=<code> region=<r> zone=<z> instanceId=<id>` |
+| `groupId` | adaptor `cloud_vm.id` narrowed to `int` (`int(11)` column; `0` if > `Integer.MAX_VALUE`; informational only) |
+| `extraDesc` | `cloud-provider-adaptor vmId=<id> provider=<code> region=<r> zone=<z> role=<PRIMARY\|REPLICA\|SENTINEL\|ANY> instanceId=<id>` |
 | `sshUser` / `sshPasswd` / `serviceTime` / `modifyTime` / `warn` | `ConstUtils.USERNAME` / `ConstUtils.PASSWORD` / now / now / `1` — identical to `MachineManageController.doAdd` |
 
 **Orchestration** — two resumable task-flow jobs on the existing `task_queue`/`BaseTask` framework (new package `task/tasks/cloud/`, `app_id = -1`, `TaskService.addCloudVmProvisionTask/addCloudVmReleaseTask`, new `TaskConstants` keys/timeouts):
-- `CloudVmProvisionTask`: `init → submitProvision → waitOperation (poll every 10 s, ≤ 30 min) → checkSsh (real SSH login with CacheCloud's global identity, retries) → registerMachine (per VM, idempotent via registeredIps) → showResult`. Resume keys (`operationId`, `vmIds`, `registeredIps`) live in `paramMap`.
+- `CloudVmProvisionTask`: `init → submitProvision → waitOperation (long poll waitSeconds=30, ≤ 30 min) → checkSsh (real SSH login with CacheCloud's global identity, retries) → registerMachine (per VM, idempotent via registeredIps) → showResult`. Resume keys (`operationId`, `vmIds`, `registeredIps`) live in `paramMap`.
 - `CloudVmReleaseTask`: `init → checkNoInstances (never bypassed) → unregisterMachine → deleteVm → waitOperation → showResult`.
-- `CloudVmService.preview(req)`: same-VPC pre-check against `home-vpc-id`/`allowed-vpc-ids` (production) → fill preselections from `defaults.<provider>` → `POST /v1/vms/estimate` (authoritative eligibility + cost) → `ProvisionPreview`.
+- `CloudVmService.preview(req)`: same-VPC pre-check against `home-vpc-id`/`allowed-vpc-ids` (production) → fill preselections from `defaults.<provider>` → `POST /v1/vms/estimate` (authoritative eligibility, per-role zone/subnet slots + cost) → `ProvisionPreview`.
+- `CloudVmService.planDeploy(req)`: zone-labeled primary/replica/sentinel affinity placement (integration design §5.4) matching `machine_info.rack` (`zoneId`) and `extra_desc` `role=` labels, enforcing cross-AZ anti-affinity (`replica.rack != primary.rack`) and returning `DeployInfo` pairs + actionable per-`(zoneId, role)` `shortfalls[]`.
 - `CloudVmService.registerToHostPool(vmId, useType)`: VM must be `RUNNING` with a private IP → conflict check on an online `machine_info` row of another VM → SSH login check (`ls / | wc -l`) → ensure room → `machineDeployCenter.addMachine(info)` (upsert on ip) → adaptor `PUT /v1/vms/{id}/host-pool {REGISTERED}`.
 - `CloudVmService.unregisterFromHostPool(vmId)`: reject if `machineCenter.getMachineInstanceInfo(ip)` is non-empty → `machineDeployCenter.removeMachine` → write-back `REMOVED`.
 - Optional consistency hook: `MachineManageController.doDelete` calls `cloudVmService.notifyMachineRemoved(ip)` (write-back `REMOVED`, best effort).
-- Room naming: `roomLevel=zone` (default) → `<regionName>-<zoneId>`; `roomLevel=region` → `<regionName>`.
+- Room naming (≤ 20 chars): `roomLevel=zone` (default) → `zoneId` (locally `docker-devnet-1`); `roomLevel=region` → `regionId` (locally `docker-local`).
 
-**Controller** — `web/controller/CloudVmManageController.java`, `@RequestMapping("manage/cloudVm")`, extends `BaseController`, JSON via `sendMessage` using `GeneralResponse<T>`: `GET /providers`, `/credentials`, `/regions`, `/zones`, `/specs`, `/images`, `/vpcs`, `/subnets`, `/list`, `/detail`, `/operation`, `/task`; `POST /preview`, `/provision` (→ `{taskId}`), `/register` (sync), `/unregister`, `/release` (→ `{taskId}`). Add `<mvc:mapping path="/manage/cloudVm/*"/>` (and `/manage/cloudVm/**`) to the `ManageUserLoginInterceptor` block in `spring/spring-mvc.xml`. Full endpoint table, flows, connectivity matrix and failure handling: integration design doc §4, §6–§10.
+**Controller** — `web/controller/CloudVmManageController.java`, `@RequestMapping("manage/cloudVm")`, extends `BaseController`, JSON via `sendMessage` using `GeneralResponse<T>`: `GET /providers`, `/credentials`, `/regions`, `/zones`, `/specs`, `/images`, `/launchSettings`, `/vpcs`, `/subnets`, `/list`, `/detail`, `/operation`, `/task`; `POST /launchSettings`, `/preview`, `/provision` (→ `{taskId}`), `/planDeploy` (zone-labeled primary/replica placement), `/register` (sync), `/unregister`, `/release` (→ `{taskId}`). Add `<mvc:mapping path="/manage/cloudVm/*"/>` (and `/manage/cloudVm/**`) to the `ManageUserLoginInterceptor` block in `spring/spring-mvc.xml`. Full endpoint table, flows, connectivity matrix and failure handling: integration design doc §4, §5.4, §6–§10.
 
 No template/UI changes; `EnvUtil.isDev` is irrelevant because everything here is user-triggered, not scheduled.
 
@@ -739,7 +769,7 @@ No template/UI changes; `EnvUtil.isDev` is irrelevant because everything here is
 - `CredentialServiceTest`: masking, `null` secret on update keeps old ciphertext, delete guard → 409, duplicate fingerprint → 409, per-`authType` validation matrix (required / forbidden fields, ARN formats), `STS_TOKEN` expiry guard (`CREDENTIAL_EXPIRED`, `CREDENTIAL_EXPIRING`, `expiresSoon`), verify-on-create persists nothing when the cloud rejects.
 - `AwsClientFactoryTest` / `AliyunClientFactoryTest`: each `authType` yields the expected SDK provider type (`StaticCredentialsProvider` holding `AwsSessionCredentials` for `STS_TOKEN`, `StsAssumeRoleCredentialsProvider` for `ASSUME_ROLE`, `DefaultCredentialsProvider` for `RUNTIME_IDENTITY`; `credentials-java` `Config.type` values) — constructed without network calls; cache key changes when any secret field changes; `evict` closes providers.
 - `SecretFingerprintTest` / `AuditLogServiceTest` (Mockito): fingerprint is stable per `(provider, authType, accessKeyId)` and reveals nothing reversible; every credential action writes exactly one masked audit row.
-- `CloudProviderRegistryTest`: lookup by code, unknown → `PROVIDER_NOT_SUPPORTED`.
+- `CloudProviderRegistryTest`: lookup by code, unknown → `400 INVALID_PARAM`.
 
 **Manual verification** (each phase has a checklist in §17): local run with `MockCloudProvider` (`cpa.mock.enabled=true`) and the curl helper in the appendix; one real-account smoke test per provider in phase 6 / 7 (credential verify → regions → zones → specs → images → create VM → poll to `SUCCESS` → SSH into it as the bootstrap user → stop → start → delete).
 
@@ -809,11 +839,11 @@ Every task: create/modify the listed files, run the verification, commit (lowerc
 **Verify:** test green; with `cpa.mock.enabled=true`, `GET /v1/providers` returns `mock` with all four `authTypes`.
 
 ### Phase 2b — Docker provider (local dev mode; design §3.12, §12.2)
-**Files:** `provider/docker/DockerCloudProvider.java`, `DockerEngine.java` (interface), `DockerCliEngine.java` (`docker` CLI via `ProcessBuilder`, JSON `--format`, `cpa.docker.cli-timeout-ms`), `FakeDockerEngine.java` (test), `DockerModelMapper.java`, `DockerBootstrap.java` (env-based cloud-init equivalent), `IpAllocator.java`, `provider/docker/LocalController.java` (`GET /v1/local/status`, `POST /v1/local/reset`), `provider/docker/package-readme.md`; `docker/dev-vm/Dockerfile`, `docker/dev-vm/entrypoint.sh`, `docker/docker-compose.yml` (mysql, redis, `cpa-dev-repo` nginx; `cpa-devnet` external), `docker/README.md`; `config/StartupValidator.java` (refuse docker mode on non-local profiles); `credential` seeding of `local-docker`; tests `DockerModelMapperTest`, `IpAllocatorTest`, `DockerBootstrapTest`, `DockerCloudProviderTest`.
+**Files:** `provider/docker/DockerCloudProvider.java`, `DockerEngine.java` (interface), `DockerCliEngine.java` (`docker` CLI via `ProcessBuilder`, JSON `--format`, `cpa.docker.cli-timeout-ms`), `FakeDockerEngine.java` (test), `DockerModelMapper.java`, `DockerBootstrap.java` (env-based cloud-init equivalent), `IpAllocator.java`, `provider/docker/LocalController.java` (`GET /v1/local/status`, `POST /v1/local/reset`), `provider/docker/package-readme.md`; `docker/dev-vm/Dockerfile`, `docker/dev-vm/entrypoint.sh`, `docker/docker-compose.yml` (mysql, redis, `cpa-dev-repo` nginx; declares & creates bridge network `cpa-devnet` with `172.28.0.0/24`), `docker/README.md`; `config/StartupValidator.java` (refuse docker mode on non-local profiles); `credential` seeding of `local-docker`; tests `DockerModelMapperTest`, `IpAllocatorTest`, `DockerBootstrapTest`, `DockerCloudProviderTest`.
 **Verify:** unit tests green with `FakeDockerEngine`; on a Linux box with Docker: `docker build -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm` → start with `local` profile → `GET /v1/local/status` shows image + network + CLI version → `POST /v1/vms` (docker body in design §12.2) → `RUNNING` at `172.28.0.11` within one 2 s tick, SSH probe ok → `ssh cachecloud-open@172.28.0.11` works → `stop`/`start` keep the IP → `delete` removes the container → `POST /v1/local/reset` cleans up; starting with `--spring.profiles.active=online --cpa.docker.enabled=true` fails fast.
 
 ### Phase 3 — Credentials & metadata
-**Files:** `credential/entity/CloudCredential.java`, `credential/dao/CloudCredentialDao.java` + `resources/mapper/CloudCredentialDao.xml`, `credential/AuditLogDao.java` + `resources/mapper/AuditLogDao.xml` + `entity/CloudAuditLog.java`, `credential/CredentialService.java` (validation matrix per `authType`, encrypt/decrypt, masking, `SecretFingerprint`, expiry guard, verify-on-create, audit), `credential/AssumeRoleTemplateService.java` (AWS/Alibaba Cloud trust-policy + least-privilege policy JSON), `CredentialController.java`, DTOs in `credential/dto/`, `provider/MetadataService.java` (Guava TTL cache keyed by credential id + region) + `provider/MetadataController.java`, `provider/InstanceCatalogService.java` (per-zone availability + arch + eligibility + prices, design §3.7), `provider/PriceTable.java` + `resources/price-table.json`, `config/VmRules.java` (`cpa.vm.*`), `resources/mapper/CloudPrice*` n/a (prices live in the JSON file), package readmes; tests `CredentialServiceTest`, `SecretFingerprintTest`, `AuditLogServiceTest`, `InstanceCatalogServiceTest`, `PriceTableTest`.
+**Files:** `credential/entity/CloudCredential.java`, `credential/dao/CloudCredentialDao.java` + `resources/mapper/CloudCredentialDao.xml`, `credential/dao/CloudAuditLogDao.java` + `resources/mapper/CloudAuditLogDao.xml` + `entity/CloudAuditLog.java`, `credential/CredentialService.java` (validation matrix per `authType`, encrypt/decrypt, masking, `SecretFingerprint`, expiry guard, verify-on-create, audit), `credential/AssumeRoleTemplateService.java` (AWS/Alibaba Cloud trust-policy + least-privilege policy JSON), `CredentialController.java`, DTOs in `credential/dto/`, `provider/MetadataService.java` (Guava TTL cache keyed by credential id + region) + `provider/MetadataController.java`, `provider/InstanceCatalogService.java` (per-zone availability + arch + eligibility + prices, design §3.7), `provider/PriceTable.java` + `resources/price-table.json`, `config/VmRules.java` (`cpa.vm.*`), `resources/mapper/CloudPrice*` n/a (prices live in the JSON file), package readmes; tests `CredentialServiceTest`, `SecretFingerprintTest`, `AuditLogServiceTest`, `InstanceCatalogServiceTest`, `PriceTableTest`.
 **Verify:** tests green; via `cpa-curl.sh`: create one credential per `authType` (bodies in §8.3) → list shows masked values, `authType`, `expiresSoon` → `verify` returns a mock identity → `reset` and `assume-role-template` (AWS body contains `sts:ExternalId` with the credential's external id) → duplicate AK → 409 → `STS_TOKEN` with past `tokenExpiration` → 409 `CREDENTIAL_EXPIRED` → `regions`/`zones`/`specs`/`images` return mock data → delete an unreferenced credential succeeds; with mock VMs present → 409; `select action, detail from cloud_audit_log` shows masked entries only.
 
 ### Phase 4 — Network
@@ -842,25 +872,26 @@ Every task: create/modify the listed files, run the verification, commit (lowerc
 **Verify:** `mvn -B package` (JDK 11) builds the whole reactor; `mvn -pl cloud-provider-adaptor test` green; readmes reviewed against the code.
 
 ### Phase 10 — `cachecloud-web` integration (design: `docs/design/2026-12-01-cachecloud-cloud-vm-integration-detailed-design.md`)
-**Files:** Modify `cachecloud-web/src/main/resources/application.yml` + `application-{local,test,online}.yml` (§13 block); create `configuration/CloudAdaptorConfig.java` (+ `CloudAdaptorProperties`), `web/util/HmacSigner.java`, `web/service/impl/CloudProviderAdaptorClient.java`, `web/vo/cloud/*.java`, `web/service/CloudVmService.java`, `web/service/impl/CloudVmServiceImpl.java`, `task/tasks/cloud/CloudVmProvisionTask.java`, `task/tasks/cloud/CloudVmReleaseTask.java` (+ `package-readme.md`), `web/controller/CloudVmManageController.java`, `exception/CloudAdaptorException.java`; modify `task/TaskService.java` + `task/impl/TaskServiceImpl.java` (`addCloudVmProvisionTask`, `addCloudVmReleaseTask`), `task/constant/TaskConstants.java` (param keys, timeouts), `web/controller/MachineManageController.java` (optional `notifyMachineRemoved` hook in `doDelete`), `spring/spring-mvc.xml` (interceptor mappings `/manage/cloudVm/*`, `/manage/cloudVm/**`), `web/package-readme.md`, `web/controller/package-readme.md`, `web/service/package-readme.md`, `web/vo/package-readme.md`, `task/package-readme.md`, `task/tasks/package-readme.md`, `configuration/package-readme.md`, `AGENTS.md`.
-**Steps:** properties + `RestTemplate` bean with HMAC interceptor (read timeout 45 s for long polls) → `HmacSigner` (copy the adaptor's test vector into its Javadoc) → client + VOs (incl. `getOperation(id, waitSeconds)` and `waitOperations(ids, waitSeconds, waitFor)`) → `CloudVmService` (preview/provision/list-join/register/unregister/room mapping) → the two task classes (long-poll `waitOperation`; `waitFor=all` in the release task) + `TaskService` factories → controller → `spring-mvc.xml` → optional `doDelete` hook → readmes.
-**Verify:** `mvn -B package` → war; `unzip -p cachecloud-web/target/cachecloud-web.war WEB-INF/classes/application-local.yml | grep secret-key` shows the untouched placeholder; **primary loop — adaptor in docker mode** (integration design §12.1 checklist): login at `/manage/login`; `GET /manage/cloudVm/providers` → `docker`; `POST /manage/cloudVm/provision` (count 2) → `taskId`; `/manage/task/flow?taskId=` shows `submitProvision → waitOperation` (long poll) `SUCCESS`, `checkSsh` `SUCCESS` (real SSH into `172.28.0.11/12`), `registerMachine` creating room `本地Docker-devnet-1` and two `machine_info` rows (`select ip, room, mem, cpu, disk, virtual, type, use_type, dis_type, group_id, extra_desc from machine_info`); deploy a standalone Redis app on one VM (installed by `wget` from `cpa-dev-repo`); `release` with the instance running → task `ABORT`; after offlining → unregister (`available=0`, `REMOVED`) then delete `SUCCESS`, container gone; `POST /v1/local/reset` cleans up. **API-shape loop — in-memory mock**: `GET /manage/cloudVm/providers` → `mock`; `checkSsh` aborts on `192.0.2.x` with the config-mismatch hint; `waitSeconds>30` → 400 surfaced through the client.
+**Files:** Modify `cachecloud-web/src/main/resources/application.yml` + `application-{local,test,online,open}.yml` (§13 block); create `configuration/CloudAdaptorConfig.java` (+ `CloudAdaptorProperties`), `web/util/HmacSigner.java`, `web/service/impl/CloudProviderAdaptorClient.java`, `web/vo/cloud/*.java`, `web/service/CloudVmService.java`, `web/service/impl/CloudVmServiceImpl.java`, `task/tasks/cloud/CloudVmProvisionTask.java`, `task/tasks/cloud/CloudVmReleaseTask.java` (+ `package-readme.md`), `web/controller/CloudVmManageController.java`, `exception/CloudAdaptorException.java`; modify `task/TaskService.java` + `task/impl/TaskServiceImpl.java` (`addCloudVmProvisionTask`, `addCloudVmReleaseTask`), `task/constant/TaskConstants.java` (param keys, timeouts), `web/controller/MachineManageController.java` (optional `notifyMachineRemoved` hook in `doDelete`), `spring/spring-mvc.xml` (interceptor mappings `/manage/cloudVm/*`, `/manage/cloudVm/**`), `web/package-readme.md`, `web/controller/package-readme.md`, `web/service/package-readme.md`, `web/vo/package-readme.md`, `task/package-readme.md`, `task/tasks/package-readme.md`, `configuration/package-readme.md`, `AGENTS.md`.
+**Steps:** properties + `RestTemplate` bean with HMAC interceptor (read timeout 45 s for long polls, no-throw error handler) → `HmacSigner` (copy the adaptor's test vector into its Javadoc) → client + VOs (incl. `getOperation(id, waitSeconds)` and `waitOperations(ids, waitSeconds, waitFor)`) → `CloudVmService` (preview/provision/list-join/register/unregister/room mapping) → the two task classes (long-poll `waitOperation`; `waitFor=all` in the release task) + `TaskService` factories → controller → `spring-mvc.xml` → optional `doDelete` hook → readmes.
+**Verify:** `mvn -B package` → war; `unzip -p cachecloud-web/target/cachecloud-web.war WEB-INF/classes/application-local.yml | grep secret-key` shows the untouched placeholder; **primary loop — adaptor in docker mode** (integration design §12.1 checklist): login at `/manage/login`; `GET /manage/cloudVm/providers` → `docker`; `POST /manage/cloudVm/provision` (count 2) → `taskId`; `/manage/task/flow?taskId=` shows `submitProvision → waitOperation` (long poll) `SUCCESS`, `checkSsh` `SUCCESS` (real SSH into `172.28.0.11/12`), `registerMachine` creating room `docker-devnet-1` and two `machine_info` rows (`select ip, room, mem, cpu, disk, virtual, type, use_type, dis_type, group_id, extra_desc from machine_info`); deploy a standalone Redis app on one VM (installed by `wget` from `cpa-dev-repo`); `release` with the instance running → task `ABORT`; after offlining → unregister (`available=0`, `REMOVED`) then delete `SUCCESS`, container gone; `POST /v1/local/reset` cleans up. **API-shape loop — in-memory mock**: `GET /manage/cloudVm/providers` → `mock`; `checkSsh` aborts on `192.0.2.x` with the config-mismatch hint; `waitSeconds>30` → 400 surfaced through the client.
 
 ## Appendix — HMAC curl helper (`cloud-provider-adaptor/script/cpa-curl.sh`)
 
 ```bash
 #!/usr/bin/env bash
-# 用法: CPA_AK=... CPA_SK=... cpa-curl.sh METHOD PATH ['JSON_BODY'] [BASE_URL]
+# 用法: CPA_AK=... CPA_SK=... bash cpa-curl.sh METHOD PATH ['JSON_BODY'] [BASE_URL]
 set -euo pipefail
 METHOD="$1"; PATH_Q="$2"; BODY="${3:-}"; BASE="${4:-http://127.0.0.1:8081}"
-TS="$(date +%s)"; NONCE="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)"
+PATH_ONLY="${PATH_Q%%\?*}"   # 签名仅使用不含查询串的URI路径(§8.2)
+TS="$(date +%s)"; NONCE="${CPA_NONCE:-$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)}"
 BODY_HASH="$(printf '%s' "$BODY" | openssl dgst -sha256 -hex | awk '{print $NF}')"
-SIG="$(printf '%b' "$METHOD\n$PATH_Q\n$TS\n$NONCE\n$BODY_HASH" | openssl dgst -sha256 -hmac "$CPA_SK" -binary | base64)"
+SIG="$(printf '%s\n%s\n%s\n%s\n%s' "$METHOD" "$PATH_ONLY" "$TS" "$NONCE" "$BODY_HASH" | openssl dgst -sha256 -hmac "$CPA_SK" -binary | base64)"
 ARGS=(-X "$METHOD" "$BASE$PATH_Q" -H "X-CPA-Access-Key: $CPA_AK" -H "X-CPA-Timestamp: $TS" -H "X-CPA-Nonce: $NONCE" -H "X-CPA-Signature: $SIG")
 [ -n "$BODY" ] && ARGS+=(-H 'Content-Type: application/json' -d "$BODY")
 curl -s "${ARGS[@]}"; echo
 ```
-Examples: `CPA_AK=cachecloud-web CPA_SK=secret sh cpa-curl.sh GET /v1/providers`; `… sh cpa-curl.sh POST '/v1/credentials?verify=false' '{"name":"aliyun-prod","providerCode":"aliyun","authType":"AK_SK","accessKeyId":"LTAIabcd","accessKeySecret":"s3cret"}'`.
+Examples: `CPA_AK=cachecloud-web CPA_SK=secret bash cpa-curl.sh GET /v1/providers`; `… bash cpa-curl.sh POST '/v1/credentials?verify=false' '{"name":"aliyun-prod","providerCode":"aliyun","authType":"AK_SK","accessKeyId":"LTAIabcd","accessKeySecret":"s3cret"}'`.
 
 Environment variables summary: `CPA_CREDENTIAL_ENCRYPT_KEY` (`openssl rand -base64 32`), `CPA_CLIENT_CACHECLOUD_WEB_SECRET`, `CPA_BOOTSTRAP_SSH_PASSWORD` (password mode), `CPA_BOOTSTRAP_SSH_PUBLIC_KEY` (keypair mode); for `RUNTIME_IDENTITY` / `baseSource=RUNTIME` credentials the standard AWS (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, instance profile) and Alibaba Cloud (`ALIBABA_CLOUD_ACCESS_KEY_ID/SECRET`, `ALIBABA_CLOUD_SECURITY_TOKEN`, `ALIBABA_CLOUD_ECS_METADATA`, `~/.alibabacloud/credentials`) variables of the process hosting the adaptor.
 

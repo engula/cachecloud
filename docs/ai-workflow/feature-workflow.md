@@ -55,7 +55,7 @@ sequenceDiagram
 | F0.2 | Size it: **S** (one task, pure logic, no API/DDL/`cachecloud-web`), **M** (part of one plan phase, API or mapper change), **L** (cross-phase, DDL, new provider, `cachecloud-web` integration). Mark **security-relevant** if it touches credentials, encryption, HMAC, bootstrap user-data, request logging or SQL. | size + risk flags in brief |
 | F0.3 | Pick autonomy level (README §4): security-relevant or L → ≤ L1; S + non-security → L2 allowed. | level in brief |
 | F0.4 | Create the work dir from templates: `feature-brief.md`, `status.md` (task board with the stage checklist). | files exist |
-| F0.5 | Branch + worktree: `git worktree add .worktrees/<slug> -b feat/<slug> main` (verify `.worktrees` is git-ignored; if not, add it to `.gitignore` first). Never work on `main`. | `git worktree list` shows it |
+| F0.5 | Branch + worktree: `git worktree add .worktrees/<slug> -b feat/<slug> <base-branch>` (`<base-branch>` = `main`, or the active integration branch such as `feat/cloud-provider-vm-hosts` before it merges to `main`; `.worktrees/` is git-ignored). Never work directly on `main`. | `git worktree list` shows it |
 | F0.6 | If this executes a plan phase: copy the phase text and the referenced design sections into the brief (pre-approved spec); note which plan tasks are in scope. | brief lists plan task ids |
 | F0.7 | Fast lane? S-size → write the brief as ≤ 10 lines including one acceptance scenario and go to F3 (skip F1/F2). | decided |
 

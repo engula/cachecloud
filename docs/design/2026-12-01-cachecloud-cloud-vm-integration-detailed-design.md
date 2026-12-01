@@ -71,7 +71,7 @@ Measured against the module (571 Java files, ≈ 85 kLOC, 36 controllers): **≈
 | 1 | Private IPv4 reachable from the ops host | home VPC / subnet enforced by the adaptor (§3.5) |
 | 2 | SSH on port 22 as `cachecloud.machine.ssh.name`, with the global password or the public half of CacheCloud's key in `authorized_keys` | adaptor bootstrap — cloud-init user-data + imported key pair (adaptor design §3.17); must match §3.3 |
 | 3 | Security group: 22 from the ops host; Redis ports from the ops host and app CIDRs; intra-subnet all | adaptor `ensureSecurityGroup` (§7.2) |
-| 4 | `wget`, `tar`, `sh`, `ps`, `top`, `df`, `mount`, `mkdir`, `chown`; `/opt/cachecloud/{conf,data,logs}` owned by the SSH user | standard Linux images + user-data `runcmd` |
+| 4 | `wget`, `tar`, `sh`, `ps`, `top`, `df`, `mount`, `mkdir`, `chown`; `/opt/cachecloud/{conf,data,logs}`, `/tmp/cachecloud`, `/data/redis` owned by the SSH user | standard Linux images + user-data `runcmd` |
 | 5 | `vm.overcommit_memory=1`, THP disabled | user-data `runcmd` (not in docker dev mode) |
 | 6 | Network path from the VM to the Redis resource repository | deployment-specific; verify once per region (locally: `cpa-dev-repo`, §12.1) |
 | 7 | Correct `mem` / `cpu` / `disk` in `machine_info` | `CloudVmService` from `cloud_vm` (§5.1) |
@@ -160,7 +160,7 @@ A mismatch is caught at registration: `registerToHostPool` performs a real SSH l
 | Room granularity | one `machine_room` per **zone** (`roomLevel=zone`), configurable per region | a flat "cloud" room — loses the `room` filter app deployment uses (`MachineDao.xml:222`) |
 | Deleting cloud VMs from the old machine page | unchanged in v1 + optional consistency hook in `doDelete` (§9) | blocking the old delete for cloud VMs — special-casing the legacy page |
 | Local development | the adaptor's **docker mode** (adaptor design §3.12): containers on `cpa-devnet` act as VMs, so every cachecloud-web step — SSH check, registration, collection, Redis install via `wget`, release — runs for real without cloud credentials; cachecloud-web needs no dev-only code path | registering the developer's laptop as a host (cannot be released/recreated; hides bootstrap mismatches); the in-memory mock alone (cannot prove SSH/network/install) |
-| Instance types | the adaptor owns the catalog and rules (zone availability, vCPU floor, arch guard, prices — adaptor design §3.7); cachecloud-web only holds **preselection defaults** per provider, validated by the adaptor at `preview` | duplicating catalog logic in cachecloud-web |
+| Instance types & launch settings | the adaptor owns the catalog, rules (zone availability, vCPU floor, arch & optional family guard, prices — adaptor design §3.7) and **persisted per-role launch settings** (`cloud_launch_setting` via `/v1/launch-settings`, validated on save against the live catalog); `cachecloud-web` proxies `/manage/cloudVm/launchSettings` and keeps YAML **fallback preselections** per provider for zero-config startup | duplicating catalog or setting tables in `cachecloud-web` (would require `cachecloud_open` schema changes) |
 
 ### 3.5 Deployment topology and the same-VPC rule
 
@@ -201,22 +201,23 @@ flowchart LR
 ## 4. New components in `cachecloud-web`
 
 ### 4.1 `configuration/CloudAdaptorConfig` + `CloudAdaptorProperties`
-`@ConfigurationProperties(prefix = "cachecloud.cloud.adaptor")`: `baseUrl` (`http://127.0.0.1:8081`), `accessKey`, `secretKey`, `connectTimeoutMs` (3000), `readTimeoutMs` (45000 — above the long-poll wait), `roomLevel` (`zone` | `region`), `defaultUseType` (0), `homeVpcId` / `homeRegionId` / `allowedVpcIds` (caller-side mirror of the same-VPC rule), and **launch defaults per provider** (`defaults.<provider>.instanceType / imageId / zoneId / systemDiskGb / dataDiskGb` — preselections, never constraints; `preview` validates them against the adaptor's live catalog so a stale default is reported, never silently sent). Declares the `RestTemplate` bean `cloudAdaptorRestTemplate` (`HttpComponentsClientHttpRequestFactory`, Apache HttpClient 4.5.13 already on the classpath) with the `HmacRequestInterceptor`.
+`@ConfigurationProperties(prefix = "cachecloud.cloud.adaptor")`: `baseUrl` (`http://127.0.0.1:8081`), `accessKey`, `secretKey`, `connectTimeoutMs` (3000), `readTimeoutMs` (45000 — above the long-poll wait), `roomLevel` (`zone` | `region`), `defaultUseType` (0), `homeVpcId` / `homeRegionId` / `allowedVpcIds` (caller-side mirror of the same-VPC rule), and **launch defaults per provider** (`defaults.<provider>.instanceType / imageId / zoneId / systemDiskGb / dataDiskGb` — preselections, never constraints; `preview` validates them against the adaptor's live catalog so a stale default is reported, never silently sent). Declares the `RestTemplate` bean `cloudAdaptorRestTemplate` (`HttpComponentsClientHttpRequestFactory`, Apache HttpClient 4.5.13 already on the classpath) with the `HmacRequestInterceptor` (signing `request.getURI().getRawPath()` — path without query string — to match the adaptor) and a no-throw `ResponseErrorHandler` so 4xx/5xx JSON envelopes are deserialized by the client instead of being swallowed by `HttpStatusCodeException`.
 
 ### 4.2 `web/util/HmacSigner`
 Identical algorithm to the adaptor's `HmacSigner` (adaptor design §3.4, §5.2): `stringToSign = method\npath\ntimestamp\nnonce\nsha256hex(body)`, `signature = Base64(HMAC-SHA256(secret, stringToSign))`. A deliberate ~60-line duplication, documented in both package readmes, protected against drift by a shared test vector in the Javadoc.
 
 ### 4.3 `web/service/impl/CloudProviderAdaptorClient`
-`@Component` wrapping `cloudAdaptorRestTemplate`. Every call goes through `exchange(method, path, body, ParameterizedTypeReference<CloudAdaptorResponse<T>>)`; the interceptor adds the four `X-CPA-*` headers; non-2xx or `success=false` → `CloudAdaptorException(httpStatus, code, message)` (`exception/CloudAdaptorException`). VO/DTO classes live in `web/vo/cloud/`; the adaptor's envelope is unwrapped by the client.
+`@Component` wrapping `cloudAdaptorRestTemplate`. Every call goes through `exchange(method, path, body, ParameterizedTypeReference<CloudAdaptorResponse<T>>)`; the interceptor adds the four `X-CPA-*` headers; on non-2xx or `success=false`, the client reads the deserialized `CloudAdaptorResponse` envelope (falling back to raw body if non-JSON) and throws `CloudAdaptorException(httpStatus, code, message, data)` (`exception/CloudAdaptorException`) so codes like `VPC_MISMATCH` / `PROVIDER_ERROR` and validation problem lists are preserved. VO/DTO classes live in `web/vo/cloud/`; the adaptor's envelope is unwrapped by the client.
 
 | Method | Adaptor endpoint | Returns |
 |---|---|---|
 | `listProviders()` | `GET /v1/providers` | `List<CloudProviderVO>` |
 | `listCredentials(…)`, `getCredential(id)` | `GET /v1/credentials…` | `PageResult<CloudCredentialVO>` / `CloudCredentialVO` (masked) |
 | `listRegions`, `listZones`, `listInstanceSpecs`, `listImages` | metadata endpoints | lists of VOs (specs carry `eligible`, `ineligibleReason`, prices) |
+| `getLaunchSettings`, `saveLaunchSettings` | `GET /v1/launch-settings`, `PUT /v1/launch-settings` | `LaunchSettingsBundleVO` / `LaunchSettingVO` (validated on save by the adaptor) |
 | `listVpcs`, `listSubnets` | `/v1/vpcs`, `/v1/subnets` | pages |
 | `estimate(CreateCloudVmRequest)` | `POST /v1/vms/estimate` | `ProvisionPreview` parts: spec, zone assignments, `projectedMonthlyCost` |
-| `createVm(CreateCloudVmRequest)` | `POST /v1/vms` | `CreateVmResult{operationId, vmIds}` |
+| `createVm(CreateCloudVmRequest)` | `POST /v1/vms` | `CreateVmResult{operationId, vmIds}` (`@JsonProperty("id")` on `operationId`, matching the adaptor's `Operation` payload) |
 | `listVms`, `getVm(id, refresh)`, `getVmByIp`, `syncVms` | `/v1/vms…` | page / `CloudVmVO` / `SyncResultVO` |
 | `startVm`, `stopVm`, `rebootVm`, `deleteVm` | `POST /v1/vms/{id}/…` | `CloudOperationVO` |
 | `getOperation(id)`, `getOperation(id, waitSeconds)`, `waitOperations(ids, waitSeconds, waitFor)` | `GET /v1/operations…` | `CloudOperationVO` / `List<CloudOperationVO>` |
@@ -226,9 +227,11 @@ Identical algorithm to the adaptor's `HmacSigner` (adaptor design §3.4, §5.2):
 
 | Method | Responsibility |
 |---|---|
-| `ProvisionPreview preview(CreateCloudVmRequest)` | **same-VPC pre-check** (§3.5) → fill missing `instanceType` / `imageId` / `zoneId` / disk sizes from `defaults.<provider>` → `POST /v1/vms/estimate` (the adaptor is the authority: zone availability, vCPU floor, arch guard, image by id or name, disk bounds — **all** problems at once) → resolved spec, zone assignments, `projectedMonthlyCost` (null = unknown) |
-| `CreateVmResult provision(CreateCloudVmRequest)` | `preview` + `client.createVm`; the adaptor re-validates authoritatively at create |
-| `List<CloudVmRowVO> listVms(query)` | `client.listVms` (+ optional `syncVms`) joined with `machine_info` by private IP (`machineCenter.getMachineInfoByIp`, `getMachineInstanceCountMap`) → `registered`, `machineId`, `available`, `instanceCount` |
+| `ProvisionPreview preview(CreateCloudVmRequest)` | **same-VPC pre-check** (§3.5) → fill missing `instanceType` / `imageId` / `zoneId` / disk sizes from the adaptor's saved `launch-settings` (per role scope `DATA`/`SENTINEL`/`DEFAULT`, falling back to `defaults.<provider>` YAML) → `POST /v1/vms/estimate` (the adaptor is the authority: zone availability, vCPU floor, arch & family guard, per-zone subnet & `zonePlan` anti-affinity, image by id or name, disk bounds — **all** problems at once) → resolved spec, per-slot `zoneAssignments` (with `placementRole`), `projectedMonthlyCost` (null = unknown) |
+| `LaunchSettingsBundleVO getLaunchSettings(credentialId, regionId, roleScope)` / `LaunchSettingVO saveLaunchSettings(req)` | thin proxy to adaptor `GET/PUT /v1/launch-settings` (runtime-editable instance type / image / zone / disk defaults per role without restarting `cachecloud-web`) |
+| `CreateVmResult provision(CreateCloudVmRequest)` | `preview` + `client.createVm` (forwards `zonePlan` / `placementRole` / `affinityGroup`); the adaptor re-validates authoritatively at create |
+| `CloudDeployPlanVO planDeploy(CloudDeployPlanRequest)` | **zone-labeled primary/replica/sentinel host placement** (§5.4): selects registered `machine_info` hosts matching `zonePlan` (`rack == zoneId`, `extra_desc` `role=` affinity, cross-AZ primary/replica anti-affinity), outputs CacheCloud `List<DeployInfo>` + any per-`(zoneId, role)` capacity `shortfalls[]` |
+| `List<CloudVmRowVO> listVms(query)` | `client.listVms` (supports `zoneId`, `placementRole` filters + optional `syncVms`) joined with `machine_info` by private IP (`machineCenter.getMachineInfoByIp`, `getMachineInstanceCountMap`) → `registered`, `machineId`, `available`, `instanceCount` |
 | `CloudVmVO registerToHostPool(vmId, useType)` | idempotent; algorithm below |
 | `void unregisterFromHostPool(vmId)` | algorithm below |
 | `submitProvisionTask(req, user)` / `submitReleaseTask(vmIds, force, user)` | `taskService.addCloudVmProvisionTask` / `addCloudVmReleaseTask` → `taskId` |
@@ -306,25 +309,55 @@ Both extend `BaseTask`, are `@Component("<Name>") @Scope("prototype")`, use `app
 | `type` | `MachineInfoEnum.TypeEnum.REDIS_NODE` (0) | Redis host |
 | `useType` | request (`defaultUseType` = 0) | 0 专用 / 1 测试 / 2 混合 / 3 sentinel |
 | `disType` | `osType`: centos → 0, ubuntu → 1, others → 0 | |
-| `k8sType` / `rack` / `groupId` | `0` / `zoneId` / `vm.id` (informational marker; nothing reads `groupId` for machines) | |
-| `extraDesc` | `cloud-provider-adaptor vmId=<id> provider=<code> region=<r> zone=<z> instanceId=<i>` | how `registerToHostPool` recognises its own row |
+| `k8sType` / `rack` / `groupId` | `0` / `zoneId` (canonical AZ label used by §5.4 placement) / `vm.id` narrowed to `int` (`<= Integer.MAX_VALUE`, else `0`; `machine_info.groupId` is `int(11)`, informational marker; nothing reads `groupId` for machines) | |
+| `extraDesc` | `cloud-provider-adaptor vmId=<id> provider=<code> region=<r> zone=<z> role=<PRIMARY\|REPLICA\|SENTINEL\|ANY> instanceId=<i>` | how `registerToHostPool` recognises its own row and §5.4 reads the VM's placement role without a schema change |
 | `sshUser` / `sshPasswd` | `ConstUtils.USERNAME` / `ConstUtils.PASSWORD` | identical to `MachineManageController.doAdd` |
 | `serviceTime` / `modifyTime` / `faultCount` / `warn` / `collect` / `available` | now / now / 0 / 1 / 1 / `AvailableEnum.YES` | identical to `doAdd` |
 | `versionInstall` | `null` | filled after the first deployment |
 
 ### 5.2 Region / zone → `machine_room`
 
+> Schema limits (`cachecloud-web/sql/3.3.sql:1191`, `:1244`): `machine_info.room` is **`varchar(20)`** and `machine_room.ip_network` is **`varchar(32)`** (even though `machine_room.name` is `varchar(255)`). Room names must therefore stay **≤ 20 characters** so `machine_info` inserts never fail in MySQL 8 strict mode; the full human-readable name goes into `machine_room.desc`.
+
 | `MachineRoom` field | `roomLevel=zone` (default) | `roomLevel=region` |
 |---|---|---|
-| `name` | `<regionName>-<zoneId>`, e.g. `华东1(杭州)-cn-hangzhou-i` (local: `本地Docker-devnet-1`) | `<regionName>` |
-| `status` / `desc` | 1 / `auto-created by cloud-provider-adaptor (<provider>)` | |
-| `ipNetwork` | subnet CIDR | region's VPC CIDRs, comma-separated |
+| `name` (≤ 20 chars) | `zoneId` for clouds (e.g. `cn-hangzhou-i`, `us-east-1a`), `docker-devnet-1` locally; truncated to 20 chars if a zone id ever exceeds 20 | `regionId` (e.g. `cn-hangzhou`, `us-east-1`, locally `docker-local`), ≤ 20 chars |
+| `status` / `desc` | `1` / `auto-created by cloud-provider-adaptor (<provider> <regionName> <zoneId>)` | `1` / `auto-created by cloud-provider-adaptor (<provider> <regionName>)` |
+| `ipNetwork` (≤ 32 chars) | subnet CIDR (e.g. `172.28.0.0/24`) | primary VPC CIDR (truncated to 32 chars) |
 | `operator` | `阿里云` / `AWS` / `本地Docker` | |
 
 `machine_room.name` has no unique key, so `ensureRoom` matches by exact name among `getEffectiveRoom()`; two concurrent tasks can at worst create a duplicate row — harmless, and the manual UI has the same property.
 
 ### 5.3 `host_pool_status`
-`NOT_REGISTERED` → (`registerToHostPool` → `REGISTERED`) → (`unregisterFromHostPool`, the release task, or the optional `doDelete` hook → `REMOVED`). The adaptor refuses `DELETE_VM` on a `REGISTERED` VM without `force`, which is why the release task always unregisters before deleting.
+`NOT_REGISTERED` → (`registerToHostPool` → `REGISTERED`) → (`unregisterFromHostPool`, the release task, or the optional `doDelete` hook → `REMOVED`), and `REMOVED → REGISTERED` on re-registration. The adaptor refuses `DELETE_VM` on a `REGISTERED` VM without `force`, which is why the release task always unregisters before deleting.
+
+### 5.4 Zone placement & primary/replica VM affinity
+Ported from `~/ws/cloud-redis-manager` (`docs/design/08-redis-create.md` §3, `center/lib/redis/{placement,nodes,service,cluster}.ts`) and adapted to CacheCloud's existing `machine_info` schema with zero DDL changes.
+
+**Why this is needed in CacheCloud.** Today `AppServiceImpl.generateDeployInfo` (`web/service/impl/AppServiceImpl.java:743-881`) filters hosts by a single `room` and only guards against master/slave co-location via `isSameRealMachine` (`:1215`, which for `virtual=1` compares `extraDesc.equals(realIp)` — always false when `realIp=""`, so it only avoids identical IPs and is completely blind to cloud availability zones). For HA Redis on cloud VMs, primaries and replicas must land on **zone-labeled VMs in distinct availability zones** (and optionally role-pinned VMs).
+
+**How zone & role labels live in `machine_info` (no schema change)**
+- `machine_info.rack` = `vm.zoneId` (e.g. `cn-hangzhou-i`, `us-east-1a`, locally `devnet-1` / `devnet-2`).
+- `machine_info.room` = `vm.zoneId` under default `roomLevel=zone` (or `regionId` under `roomLevel=region`); because `MachineDao.xml:120,223` uses `instr(room, #{room}) > 0`, querying with the region prefix (e.g. `cn-hangzhou`) retrieves hosts across all zones of that region.
+- `machine_info.extra_desc` carries `zone=<zoneId> role=<PRIMARY|REPLICA|SENTINEL|ANY>` written from `cloud_vm.zone_id` and `cloud_vm.placement_role` (which the adaptor also tags on the cloud VM as `cpa:zone`, `cpa:role`).
+
+**Placement rules (`CloudVmService.planDeploy` / pure `CloudZonePlacementPlanner`)**
+
+Input `CloudDeployPlanRequest`: `{ topology (STANDALONE|SENTINEL|CLUSTER), shards (1 for standalone/sentinel), replicasPerShard (0..2), primaryZoneId, replicaZoneIds[], sentinelZoneIds?, affinityMode (STRICT_ROLE_ZONE|PREFER_ZONE_SPREAD), memGbPerInstance, cpuPerInstance?, useType?, excludeIps? }`.
+
+| Rule | Behavior |
+|---|---|
+| 1. Primary zone affinity | Every shard's **master** selects an eligible `machine_info` host (`available=1`, free memory & CPU per `getMachineCandiList` formula) with `rack == primaryZoneId` and role label `PRIMARY` (or `ANY` fallback when `affinityMode == PREFER_ZONE_SPREAD`; in `STRICT_ROLE_ZONE`, a host explicitly labeled `REPLICA` or `SENTINEL` is never assigned a master). |
+| 2. Replica zone affinity & cross-AZ anti-affinity | Replica `r` of each shard (`0 .. replicasPerShard-1`) selects an eligible host with `rack == replicaZoneIds[r % len]` and role label `REPLICA` (or `ANY` fallback). Always enforces **`replica.ip != primary.ip`**; whenever `replicaZoneIds` differs from `primaryZoneId` (or in `STRICT_ROLE_ZONE`), enforces **`replica.rack != primary.rack`**. |
+| 3. Sentinel spread | For `SENTINEL` topology, sentinel nodes spread round-robin across `sentinelZoneIds` (preferring `role=SENTINEL` / `use_type=3` hosts, distinct zones first) so quorum survives a single-AZ outage. |
+| 4. Actionable shortfalls | When candidate hosts cannot satisfy a `(zoneId, role)` slot, `STRICT_ROLE_ZONE` does **not** silently co-locate master and replica in the same AZ — it returns `shortfalls: [{zoneId, placementRole, required, available, missing}]` plus a Chinese message (e.g. `"可用区 cn-hangzhou-j 缺少 REPLICA 角色云主机 (需要 2 台, 可用 0 台)"`) that maps directly to a `POST /manage/cloudVm/provision` request with matching `zonePlan`. `PREFER_ZONE_SPREAD` falls back to any eligible host in another zone (never same IP) and records `warnings[]`. |
+| 5. Output | Standard CacheCloud `List<DeployInfo>` (master/slave/sentinel IP pairs) ready for the existing app deployment flow, leaving `AppServiceImpl.generateDeployInfo` unchanged for legacy non-cloud hosts. |
+
+**End-to-end provisioning + placement loop**
+1. Operator calls `POST /manage/cloudVm/provision` with `zonePlan: { primaryZoneId: "cn-hangzhou-i", primarySubnetId: "vsw-a", replicaZoneIds: ["cn-hangzhou-j"], replicaSubnetIds: ["vsw-b"], replicasPerPrimary: 1, affinityMode: "STRICT_ROLE_ZONE" }` and `count: 2` (or `2 × shards`).
+2. Adaptor provisions primary-labeled VMs in `cn-hangzhou-i` (`vsw-a`, tag `cpa:role=primary`) and replica-labeled VMs in `cn-hangzhou-j` (`vsw-b`, tag `cpa:role=replica`).
+3. `CloudVmProvisionTask` registers each VM into `machine_info` with `rack=<zoneId>` and `extra_desc` carrying `role=PRIMARY` / `role=REPLICA`.
+4. `POST /manage/cloudVm/planDeploy` matches each shard's primary to `cn-hangzhou-i` (`PRIMARY`) VMs and each replica to `cn-hangzhou-j` (`REPLICA`) VMs.
 
 ---
 
@@ -449,18 +482,20 @@ All responses are `GeneralResponse<T>` (`{success, status, error, data}`), JSON 
 | GET | `/manage/cloudVm/providers` | — | `[{code, name, authTypes}]` |
 | GET | `/manage/cloudVm/credentials` | `providerCode?` | `List<CloudCredentialVO>` (masked) |
 | GET | `/manage/cloudVm/regions` · `/zones` · `/specs` · `/images` | `credentialId`, `regionId`, (`zoneId` / `osType`) | lists; specs carry `eligible` / `ineligibleReason` |
+| GET · POST | `/manage/cloudVm/launchSettings` | `credentialId, regionId, roleScope?` / JSON `SaveLaunchSettingRequest` (`DEFAULT\|DATA\|SENTINEL`) | saved + effective defaults & `VmRules` / saved `LaunchSettingVO` (400 with full problem list if invalid against live catalog) |
 | GET | `/manage/cloudVm/vpcs` · `/subnets` | `credentialId, regionId, vpcId?, zoneId?` | pages |
-| GET | `/manage/cloudVm/list` | `credentialId?, regionId?, status?, ip?, page, size, sync?` | `PageResult<CloudVmRowVO>` (cloud + host-pool state) |
+| GET | `/manage/cloudVm/list` | `credentialId?, regionId?, zoneId?, placementRole?, status?, ip?, page, size, sync?` | `PageResult<CloudVmRowVO>` (cloud + host-pool state, incl. `placementRole`) |
 | GET | `/manage/cloudVm/detail` | `vmId, refresh?` | `CloudVmVO` |
 | POST | `/manage/cloudVm/preview` | JSON `CreateCloudVmRequest` (missing fields → `defaults.<provider>`) | `ProvisionPreview{spec, image, subnet, cidr, roomName, zoneAssignments, projectedMonthlyCost, problems[]}`; an invalid combination is a `GeneralResponse` listing **every** problem |
-| POST | `/manage/cloudVm/provision` | JSON `CreateCloudVmRequest` | `{taskId}` |
+| POST | `/manage/cloudVm/provision` | JSON `CreateCloudVmRequest` (supports `zonePlan`, `placementRole`, `affinityGroup`) | `{taskId}` |
+| POST | `/manage/cloudVm/planDeploy` | JSON `CloudDeployPlanRequest` (§5.4) | `CloudDeployPlanVO{deployInfoList, shortfalls[], warnings[]}` |
 | POST | `/manage/cloudVm/register` | `vmId, useType?` | `CloudVmVO` (synchronous) |
 | POST | `/manage/cloudVm/unregister` | `vmId` | `{vmId}` |
 | POST | `/manage/cloudVm/release` | `vmIds, force?` | `{taskId}` |
 | GET | `/manage/cloudVm/operation` | `operationId` | `CloudOperationVO` |
 | GET | `/manage/cloudVm/task` | `taskId` | `TaskQueue` status + progress (existing `taskService.getTaskQueueById`) |
 
-`CreateCloudVmRequest`: `{ credentialId, regionId, zoneId, instanceType, imageId, vpcId, subnetId, securityGroupId?, count, namePrefix, systemDiskGb?, dataDiskGb?, assignPublicIp?, sshMode?, osType?, useType?, tags? }` — no key material.
+`CreateCloudVmRequest`: `{ credentialId, regionId, zoneId?, subnetId?, zoneSubnets?: [{zoneId, subnetId}], zonePlan?: {primaryZoneId, primarySubnetId, replicaZoneIds[], replicaSubnetIds[], replicasPerPrimary?, affinityMode?}, placementRole? (PRIMARY|REPLICA|SENTINEL|ANY), affinityGroup?, instanceType, imageId, vpcId, securityGroupId?, count, namePrefix, systemDiskGb?, dataDiskGb?, assignPublicIp?, sshMode?, osType?, useType?, tags? }` — no key material.
 
 ---
 
@@ -507,7 +542,7 @@ All responses are `GeneralResponse<T>` (`{success, status, error, data}`), JSON 
 ## 11. Configuration
 
 ```yaml
-# cachecloud-web: application-{profile}.yml  (new block)
+# cachecloud-web: application-{local,test,online,open}.yml  (new block)
 cachecloud:
   cloud:
     adaptor:
@@ -537,7 +572,7 @@ The adaptor's **docker mode** (adaptor design §3.12, runbook §12.2 there) turn
 
 **Setup (Linux host; see adaptor design §12.2 for the containerized variant on macOS/Windows)**
 1. `docker build -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm`.
-2. `docker compose -f cloud-provider-adaptor/docker/docker-compose.yml up -d` → MySQL (both schemas), Redis, `cpa-dev-repo` (Redis build tarballs). Point the `system_resource` repository row at `http://cpa-dev-repo/redis`.
+2. `docker compose -f cloud-provider-adaptor/docker/docker-compose.yml up -d` → creates `cpa-devnet` (`172.28.0.0/24`) and starts MySQL (both schemas), Redis, `cpa-dev-repo` (Redis build tarballs under `docker/repo/redis/<name>-make.tar.gz`). Point the `system_resource` repository row (`type=1`) at `http://cpa-dev-repo` (no trailing `/redis` — `installRedisOnMachine` appends `systemResource.dir` = `/redis`).
 3. Start the adaptor with the `local` profile (`cpa.docker.enabled=true`, `poll-interval-ms=2000`) and cachecloud-web with its `local` profile (seeded `cachecloud-open`/`cachecloud-open`, password auth) — both sides match by default, no key involved. *Optional key path:* `ssh-keygen -t rsa -b 4096 -f ~/.ssh/cachecloud-dev -N ""`, cachecloud-web config page `cachecloud.ssh.auth.type=2` + `cachecloud.public.key.pem=/home/<user>/.ssh/cachecloud-dev`, adaptor `cpa.bootstrap.ssh-mode=keypair CPA_BOOTSTRAP_SSH_PUBLIC_KEY=$(cat ~/.ssh/cachecloud-dev.pub)`; new containers get the key, existing ones keep theirs; never the production key.
 
 **Checklist** (run by an operator or an AI agent, pasted into `docs/work/<slug>/verification-log.md`)
@@ -546,13 +581,14 @@ The adaptor's **docker mode** (adaptor design §3.12, runbook §12.2 there) turn
 |---|---|---|
 | 1 | `GET /manage/cloudVm/providers` | contains `docker` (`本地Docker(开发)`) |
 | 2 | `GET /manage/cloudVm/credentials` | `local-docker` (`RUNTIME_IDENTITY`) auto-seeded; `regions` → `local`; `zones` → `devnet-1`; `specs` → `dev-*` with `dev-1vcpu-2gb` ineligible; `images` → `cpa-dev-vm:*` |
-| 3 | `POST /manage/cloudVm/provision` `{credentialId, regionId:"local", zoneId:"devnet-1", instanceType:"dev-2vcpu-4gb", imageId:"cpa-dev-vm:ubuntu-22.04", vpcId:"vpc-local", subnetId:"subnet-devnet", count:2, namePrefix:"redis-dev-", useType:0}` | `taskId`; `/manage/task/flow?taskId=`: `submitProvision → waitOperation` (long poll) `SUCCESS` within seconds, `checkSsh` `SUCCESS` (real SSH login), `registerMachine` creating room `本地Docker-devnet-1` and two `machine_info` rows (`ip` `172.28.0.11/12`, `mem=4`, `cpu=2`, `disk=40`, `dis_type=1`, `extra_desc` with `vmId=`) |
+| 3 | `POST /manage/cloudVm/provision` `{credentialId, regionId:"local", zoneId:"devnet-1", instanceType:"dev-2vcpu-4gb", imageId:"cpa-dev-vm:ubuntu-22.04", vpcId:"vpc-local", subnetId:"subnet-devnet", count:2, namePrefix:"redis-dev-", useType:0}` | `taskId`; `/manage/task/flow?taskId=`: `submitProvision → waitOperation` (long poll) `SUCCESS` within seconds, `checkSsh` `SUCCESS` (real SSH login), `registerMachine` creating room `docker-devnet-1` and two `machine_info` rows (`ip` `172.28.0.11/12`, `mem=4`, `cpu=2`, `disk=40`, `dis_type=1`, `extra_desc` with `vmId=`) |
 | 4 | `docker ps --filter label=cpa.managed=true`; `ssh cachecloud-open@172.28.0.11` | two containers `cpa-vm-<id>`; login works |
 | 5 | Deploy a standalone Redis app on a new machine from the CacheCloud UI | `RedisServerInstallTask` downloads the build from `cpa-dev-repo` **inside the container** and starts Redis; instance `GOOD`; per-minute collection produces stats |
 | 6 | `POST /manage/cloudVm/release` for one vmId | `ABORT` ("机器下仍有实例") while Redis runs; after offlining → unregister (`available=0`, `REMOVED`) → delete → container gone, `cloud_vm.status=TERMINATED` |
 | 7 | `POST /v1/vms/{id}/stop` / `start` on the other VM | `STOPPED` → `RUNNING`; container keeps `172.28.0.12`; `machine_info.ip` still valid |
 | 8 | `POST /v1/local/reset` after releasing | all `cpa.managed=true` containers removed; IPs back in the pool |
 | 9 | Same-VPC negative: restart the adaptor with `--cpa.network.enforce-mode=strict --cpa.network.home.provider-code=docker --cpa.network.home.region-id=local --cpa.network.home.vpc-id=vpc-local`; `POST /v1/vms` with `vpcId:"vpc-other"`, and `/manage/cloudVm/preview` with the same body (`home-vpc-id: vpc-local` in cachecloud-web) | adaptor `409 VPC_MISMATCH` (home id in `data`), no container created; cachecloud-web refuses in `preview` before calling the adaptor; the same request with `vpcId:"vpc-local"` succeeds; `POST /v1/vpcs` refused in strict mode |
+| 10 | Primary/replica zone-labeled affinity (M4): `POST /manage/cloudVm/provision` with `count:2`, `zonePlan:{primaryZoneId:"devnet-1", primarySubnetId:"subnet-devnet-1", replicaZoneIds:["devnet-2"], replicaSubnetIds:["subnet-devnet-2"], replicasPerPrimary:1, affinityMode:"STRICT_ROLE_ZONE"}`; then `POST /manage/cloudVm/planDeploy` (`topology:SENTINEL`, `replicasPerShard:1`, `primaryZoneId:"devnet-1"`, `replicaZoneIds:["devnet-2"]`, `affinityMode:"STRICT_ROLE_ZONE"`) | 2 containers created with labels `cpa.zone=devnet-1,cpa.role=PRIMARY` and `cpa.zone=devnet-2,cpa.role=REPLICA`; `machine_info` rows carry `rack=devnet-1`/`devnet-2` and `extra_desc` `role=PRIMARY`/`REPLICA`; `planDeploy` assigns master to `devnet-1` IP and slave to `devnet-2` IP; requesting `replicasPerShard:2` returns actionable `shortfalls[]` for `devnet-2` `REPLICA` without co-locating master and slave |
 
 What this loop proves (and the in-memory mock cannot): the SSH bootstrap matches CacheCloud's global identity, the network path on ports 22/6379, `machine_info` mapping, room creation, Redis installation by `wget`, release guards, the same-VPC rule. What it cannot: real cloud latency, security groups, quotas, STS auth types, billing.
 
@@ -570,7 +606,7 @@ Provision one VM through the task, confirm SSH login as the CacheCloud user, dep
 ---
 
 ## 13. Future extensions (not in v1)
-- **UI tab** `manage/machine/index` → "云主机" (`templates/manage/machine/cloudVmList.html`) wired to the JSON endpoints of §8; the instance-type select renders `name (vCPU vCPU, memoryGb GB)` with ineligible options `disabled` and the reason as suffix — "— vCPU低于下限" / "— arm64未启用" / "— 该可用区不可用" — plus the monthly cost estimate when known.
+- **UI tab** `manage/machine/index` → "云主机" (`templates/manage/machine/cloudVmList.html`) wired to the JSON endpoints of §8 (incl. an instance-type / launch-defaults form backed by `/manage/cloudVm/launchSettings`); the instance-type select renders `name (vCPU vCPU, memoryGb GB)` with ineligible options `disabled` and the reason as suffix — "— vCPU低于下限" / "— arm64未启用" / "— 规格族未允许" / "— 该可用区不可用" — plus the monthly cost estimate when known.
 - **Reconciliation job** (`CloudVmReconcileJob`, Quartz): compare `cloud_vm` (RUNNING) with `machine_info` daily; report VMs deleted/stopped behind CacheCloud's back.
 - **Adopt-and-register in one call** for VMs from `sync`.
 - **Token broker integration** for `STS_TOKEN` credentials (refresh via `PUT /v1/credentials/{id}` from an internal STS broker).

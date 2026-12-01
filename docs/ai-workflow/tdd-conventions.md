@@ -8,7 +8,7 @@ Project-specific rules on top of the generic RED → GREEN → REFACTOR discipli
 |---|---|
 | Framework | JUnit 4.13.1 (`junit:junit`, version managed by the root pom) |
 | Mocking / assertions | Mockito + AssertJ + Hamcrest as managed by the Spring Boot 2.2.9 BOM through `spring-boot-starter-test` (test scope); spring-test for `MockMvc`, `MockHttpServletRequest` |
-| Runner | Maven Surefire (version from the root pom), **`<skipTests>false</skipTests>` set only in `cloud-provider-adaptor/pom.xml`** |
+| Runner | Maven Surefire **2.22.2** pinned in `cloud-provider-adaptor/pom.xml` (overrides root's 2.16), **`<skipTests>false</skipTests>` set only in `cloud-provider-adaptor/pom.xml`** |
 | JDK for local runs | 11 (`JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64`); CI compiles on 1.8 — never use APIs newer than Java 8 |
 | Encoding / timezone | surefire `argLine`: `-Dfile.encoding=UTF-8 -Duser.timezone=Asia/Shanghai` (same as production); tests still use explicit `Instant`/`ZoneId` |
 
@@ -32,7 +32,7 @@ docker build -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm
 docker compose -f cloud-provider-adaptor/docker/docker-compose.yml up -d
 CPA_CREDENTIAL_ENCRYPT_KEY=$(openssl rand -base64 32) CPA_CLIENT_CACHECLOUD_WEB_SECRET=dev \
 CPA_BOOTSTRAP_SSH_PASSWORD=cachecloud-open java -jar cloud-provider-adaptor/target/cloud-provider-adaptor.jar --spring.profiles.active=local
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh GET /v1/local/status   # image + network + CLI version
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/local/status   # image + network + CLI version
 ```
 
 Test sources: `cloud-provider-adaptor/src/test/java/com/sohu/cache/cloud/<package>/<ClassUnderTest>Test.java`. No `src/test/resources` except fixed fixtures.
@@ -205,7 +205,7 @@ A RED entry without the failing assertion text is not evidence; a GREEN entry wi
 | `security.HmacAuthFilter` | missing headers, unknown key, expired timestamp (± window boundary), reused nonce, bad signature, bypass list (actuator/swagger), CIDR allow-list, `cpa.client` attribute set |
 | `security.CachedBodyRequestWrapper` | body readable twice (stream + reader), 1 MiB cap |
 | `crypto.AesGcmCredentialCipher` | round trip; same plaintext → different ciphertext (IV); wrong key → `CpaException`; bad prefix; unicode plaintext |
-| `crypto.SecretFingerprint` | stable per (provider, type, value); changes with each input; not reversible by inspection (format check) |
+| `crypto.SecretFingerprint` | stable per `(provider, authType, discriminator)` (`accessKeyId` for `AK_SK`/`STS_TOKEN`, `roleArn` for `ASSUME_ROLE` — two roles sharing one base AK produce distinct fingerprints, `"runtime"` for `RUNTIME_IDENTITY`); changes with each input; not reversible by inspection |
 | `provider.model` mappers (`AwsModelMapper`, `AliyunModelMapper`) | every row of the status table with and without action context; null/unknown → `UNKNOWN`; memory MB→GB rounding |
 | `provider.CloudProviderRegistry` | lookup by code; unknown → 400 |
 | `provider.CredentialClientRegistry` | cache hit returns same instance; key changes on any secret field change; `evict` closes `AutoCloseable` providers |
@@ -214,7 +214,7 @@ A RED entry without the failing assertion text is not evidence; a GREEN entry wi
 | `credential.CredentialService` | validation matrix (parameterized: required/forbidden per auth type, ARN formats, `tokenExpiration` in the past), masking rules, duplicate → 409, delete guard → 409, `null` secret keeps old ciphertext, verify-on-create persists nothing on failure, `loadDto` expiry (`== now`, `now + warn − 1`, `now + warn`), `reset` evicts caches, audit row per action |
 | `network.NetworkService` | sync upsert rules (`managed` kept for known, 0 for adopted); delete of `managed=0` → 409; create/delete go through `OperationService` |
 | `operation.OperationService` | running op on same resource → 409; `REBOOT_VM` → `SUCCESS` immediately; sync-part `ProviderException` → `FAILED` + 422 |
-| `operation.OperationPoller` | create needs `RUNNING` **and** ssh probe; probe disabled → `RUNNING` is enough; `START/STOP/DELETE` targets; gone-on-delete → `SUCCESS`; timeout from `create_time` → `FAILED(TIMEOUT)`; expired `STS_TOKEN` → `FAILED(CREDENTIAL_EXPIRED)` with zero provider calls; one `listInstances` per (credential, region) group per tick; throttling → skip tick |
+| `operation.OperationPoller` | single & batch `CREATE_VM` (via `create_operation_id`) need **every** VM `RUNNING` **and** ssh probe; probe disabled → `RUNNING` is enough; `START/STOP/DELETE` targets; gone-on-delete → `SUCCESS`; timeout from `create_time` → `FAILED(TIMEOUT)`; expired `STS_TOKEN` → `FAILED(CREDENTIAL_EXPIRED)` with zero provider calls; one `listInstances` per (credential, region) group per tick; throttling → skip tick |
 | `vm.VmService` | `count` 0/11 → 400; non-`PostPaid` → 400; subnet ∉ vpc → 400; expiring credential → 409; `REGISTERED` delete without force → 409, with force → 202; sync marks `TERMINATING` rows `TERMINATED`, others `UNKNOWN`; host-pool write-back |
 | `vm.SshProbe` | open/closed/timeout (local `ServerSocket` on port 0 — the only allowed socket) ; mock provider short-circuit |
 | `provider.docker.DockerModelMapper` | recorded `inspect`/`ps` fixtures → models; every `State.Status` → `VmStatus`; static IP, labels, created time |
@@ -222,15 +222,15 @@ A RED entry without the failing assertion text is not evidence; a GREEN entry wi
 | `provider.docker.DockerBootstrap` | env per ssh mode; command argument vectors built from validated names/labels only; missing image → `PROVIDER_ERROR` with the build hint |
 | `provider.docker.DockerCloudProvider` (with `FakeDockerEngine`) | `runInstances` = one container per count with labels, static IP, `--cpus/--memory`; `stop/start/reboot/delete` mapping; `listInstances` filters `cpa.managed=true`; `ensureNetwork` once; `StartupValidator` refuses docker mode on non-local profiles |
 | `operation.OperationWaitRegistry` / `OperationController` (long poll) | waiter woken on completion; completion-before-registration answered immediately; timeout → 200 `RUNNING`; `waitFor=all` vs `any`; `waitSeconds` > max → 400 (MockMvc `asyncDispatch`) |
-| `provider.InstanceSpecSelector` (ported matrix) | requested eligible → chosen; unknown → error naming the type; below floor → message with both numbers; arm64 refused unless allowed; default → first eligible (cheapest by cpu, memory, name); empty catalog; nothing eligible |
-| `provider.LaunchRequestValidator` | every problem in one list (unknown type + unknown image + bad disk → 3); image by id *and* name; arch mismatch; zone not in region; disk 10/2048 boundaries; valid → empty list |
-| `provider.PriceTable` / `InstanceCatalogService` / `ZonePlanner` | malformed entries ignored; unknown → null; monthly = hourly × 730 · availability filter, eligibility reasons, ordering, cache hit · round-robin, default first |
+| `provider.InstanceSpecSelector` (ported matrix) | requested eligible → chosen; unknown → error naming the type; below floor → message with both numbers; arm64 refused unless allowed; family outside `allowedFamilies` → `FAMILY_NOT_ALLOWED`; fallback chain (`request → roleScope setting → DEFAULT setting → YAML → first eligible` cheapest by cpu, memory, name); empty catalog; nothing eligible |
+| `provider.LaunchRequestValidator` / `vm.LaunchSettingService` | every problem in one list (unknown type + unknown image + bad disk → 3); image by id *and* name; arch mismatch; `allowedFamilies` guard; zone not in region; per-zone subnet mismatch (`subnet.zoneId != slot.zoneId`); `STRICT_ROLE_ZONE` rejects replica zone overlapping primary zone; disk 10/2048 boundaries; `LaunchSettingService.save` validates against live catalog and persists nothing on 400, upserts valid `DEFAULT`/`DATA`/`SENTINEL` rows + audit |
+| `provider.PriceTable` / `InstanceCatalogService` / `ZonePlanner` | malformed entries ignored; unknown → null; monthly = hourly × 730 · availability filter, eligibility reasons, ordering, cache hit · `ZonePlan` primary/replica interleaving & 1-to-1 subnet pairing (`PRIMARY` → `primaryZoneId`/`primarySubnetId`, `REPLICA_r` → `replicaZoneIds[r]`/`replicaSubnetIds[r]`), `zoneSubnets` round-robin fallback |
 | `vm.NetworkGuard` (pure decision logic; inject `HomeNetwork` + `InstanceMetadataDetector` mock) | `off` skips; `warn` warns without refusing; `strict` passes home VPC and each allowed VPC, refuses foreign VPC (`VPC_MISMATCH` with both ids), refuses right VPC in wrong region, refuses `createVpc`, allows `createSubnet` in home VPC; missing home in strict → startup failure |
 | `vm.SshKeyPairService` (mocked `CloudProvider`) | absent → `ensureSshKeyPair` called once, cached per (credential, region); same fingerprint → reuse, no call; taken name with different fingerprint → `cachecloud-web-<fp8>`, never overwrite/delete; `import-key-pair=false` → no provider call; log statements contain only the fingerprint (list-appender) |
 | `provider.CloudInitUserData` (keypair part) | `authorized_keys` of the **bootstrap user** gets exactly `CPA_SSH_PUBLIC_KEY`; never written to `root`/`ec2-user`; password mode omits the block |
 | `vm.InstanceMetadataDetector` | parses **recorded** Alibaba Cloud (`100.100.100.200`) / AWS IMDSv2 metadata fixtures under `src/test/resources/metadata/`; timeout → empty (fake HTTP never used); `docker`/`mock` → empty; declared-vs-detected verdicts (match / mismatch / no-metadata → warn only) |
 | controllers | one `MockMvc` test per endpoint: status code, envelope, 202 for async endpoints |
-| `cachecloud-web` phase 10 (if tests are enabled — §9) | `HmacSigner` vectors; room naming per `roomLevel`; `MachineInfo` mapping; `registerToHostPool` guards (IP conflict, SSH fail, write-back); task step resume keys |
+| `cachecloud-web` phase 10 (if tests are enabled — §9) | `HmacSigner` vectors; room naming per `roomLevel` (≤ 20 chars); `MachineInfo` mapping (incl. `rack` = `zoneId`, `extra_desc` `role=`); `CloudZonePlacementPlanner` (primary/replica zone affinity, cross-AZ anti-affinity, `STRICT_ROLE_ZONE` shortfalls vs `PREFER_ZONE_SPREAD` warnings, sentinel spread); `registerToHostPool` guards (IP conflict, SSH fail, write-back); task step resume keys |
 
 ## 9. `cachecloud-web` (phase 10) — testing decision needed
 

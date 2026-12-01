@@ -223,8 +223,8 @@ Checklists: project ☑ security ☑ (no secret in messages; verify constant-tim
   (`script/cpa-curl.sh` with `CPA_NONCE` pinned) → the second client receives
   `401 {"code":"UNAUTHORIZED","message":"nonce reused"}`.
 - **Expected:** nonces are unique per client; a nonce used by client A must not invalidate the same value from client B (plan §8.2: "nonce cache keyed by accessKey + ':' + nonce").
-- **Steps:** 1) `CPA_AK=cachecloud-web CPA_SK=a CPA_NONCE=1111… sh cpa-curl.sh GET /v1/providers` → 200
-            2) `CPA_AK=ops CPA_SK=b CPA_NONCE=1111… sh cpa-curl.sh GET /v1/providers` → 401 nonce reused
+- **Steps:** 1) `CPA_AK=cachecloud-web CPA_SK=a CPA_NONCE=1111… bash cpa-curl.sh GET /v1/providers` → 200
+            2) `CPA_AK=ops CPA_SK=b CPA_NONCE=1111… bash cpa-curl.sh GET /v1/providers` → 401 nonce reused
 - **Evidence:** requestId 7c1e…, log line `HmacAuthFilter: nonce reused client=ops`.
 - **Impact:** scripts/tests with fixed nonces collide across clients; real UUIDs make it rare, but the cache also lets
   one client evict another's nonce slot → replay protection semantics are wrong.
@@ -328,8 +328,8 @@ write-back REGISTERED.
 # mock provider running on :8081, cachecloud-web on :8080, logged-in cookie in COOKIE
 curl -s -b "$COOKIE" -X POST 'http://127.0.0.1:8080/manage/cloudVm/register?vmId=1&useType=0'   # before: 404 (no endpoint)
 mysql -e "select ip, room, mem, cpu, disk, available, extra_desc from cachecloud_open.machine_info where ip='192.0.2.11'"
-mysql -e "select name, operator, ip_network from cachecloud_open.machine_room where name like '%cn-hangzhou-i%'"
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh GET /v1/vms/1     # expect hostPoolStatus REGISTERED
+mysql -e "select name, operator, ip_network from cachecloud_open.machine_room where name in ('cn-hangzhou-i', 'docker-devnet-1')"
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/vms/1     # expect hostPoolStatus REGISTERED
 # negative: register again with vmId=2 pointing to the same ip → expect error "IP已被其他机器占用"
 ```
 

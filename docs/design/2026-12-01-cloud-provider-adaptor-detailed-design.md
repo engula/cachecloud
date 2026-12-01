@@ -51,7 +51,7 @@ In scope: the five bullets above, an in-memory mock provider, and a Docker-backe
 | AWS STS `AssumeRole` (https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html), AWS SDK for Java 2.x credentials (https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/credentials.html) | temporary credential model; `StsAssumeRoleCredentialsProvider`, `AwsSessionCredentials`, `DefaultCredentialsProvider` |
 | Alibaba Cloud `credentials-java` (https://github.com/aliyun/credentials-java) | `Config.type` = `access_key` / `sts` / `ram_role_arn` / default chain; consumed by the OpenAPI SDK via `teaopenapi.models.Config.setCredential` |
 | `~/ws/engula_serverless_controller` — `src/aws/AwsCaller.groovy`, `src/ctrl/byoc/CredentialCtrl.groovy`, `src/model/json/ByocCredential.groovy` | BYOC credential model (AK/SK or cross-account AssumeRole with ExternalId), per-credential/per-region client cache with an explicit evict endpoint, verify-on-create, AK/ARN masking, trust-policy template endpoint, audit events. **Not** taken: its reversible char-shift secret "encoding" (AES-256-GCM instead) and shelling out to the `aws` CLI |
-| `~/ws/cloud-redis-manager` — `docs/design/07-host-pool-provisioning.md` §3, `01-foundation.md` §7, `04-job-engine.md`; code `center/lib/hosts/adapters/{types,local,gcp}.ts`, `launchdefaults.ts`, `redis/placement.ts`, `cost.ts`, `launch.ts` | docker-backed dev adapter behind the same VM-lifecycle interface (§3.12); instance-type rules — vCPU floor, preselection defaults validated against live lists, resolution chain, "every problem reported", zone round-robin, static price table (§3.7); long-poll with an in-process wake hook (§3.18) |
+| `~/ws/cloud-redis-manager` — `docs/design/07-host-pool-provisioning.md` §3, `08-redis-create.md` §3, `01-foundation.md` §7, `04-job-engine.md`; code `center/lib/hosts/adapters/{types,local,gcp}.ts`, `launchdefaults.ts`, `redis/{placement,nodes,service,cluster}.ts`, `cost.ts`, `launch.ts` | docker-backed dev adapter behind the same VM-lifecycle interface (§3.12); instance-type rules — vCPU floor, preselection defaults validated against live lists, resolution chain, "every problem reported", static price table (§3.7); **per-role zone & subnet plan (`ZonePlan`: primary/replica zones + matching per-zone subnets) and zone/role-labeled VM affinity** (§3.7, integration design §5.4); long-poll with an in-process wake hook (§3.18) |
 | CacheCloud repository facts | `AGENTS.md`, `web/controller/MachineManageController.java`, `resources/mapper/MachineDao.xml`, `ssh/{SSHClient,SSHSessionPooledObjectFactory}.java`, `redis/impl/RedisConfigTemplateServiceImpl.java`, `task/package-readme.md` |
 
 ---
@@ -166,7 +166,8 @@ com.sohu.cache.cloud
 │                  dto/*, entity/CloudCredential, CloudAuditLog, dao/CloudCredentialDao, CloudAuditLogDao
 ├── network/       NetworkService, VpcController, SubnetController, entity/CloudVpc, CloudSubnet, dao/*
 ├── vm/            VmService, VmBootstrapService, SshKeyPairService, SshProbe, NetworkGuard,
-│                  InstanceMetadataDetector, VmController, entity/CloudVm, dao/CloudVmDao
+│                  InstanceMetadataDetector, LaunchSettingService, LaunchSettingController,
+│                  VmController, entity/CloudVm, CloudLaunchSetting, dao/CloudVmDao, CloudLaunchSettingDao
 └── operation/     OperationService, OperationPoller, OperationWaitRegistry, OperationController,
                    OperationAction, entity/CloudOperation, dao/CloudOperationDao
 resources/         application*.yml, logback-spring.xml, mapper/*.xml, price-table.json
@@ -181,7 +182,7 @@ Every package gets a `package-readme.md` (repo convention).
 |---|---|---|
 | `CloudProviderAdaptorApplication` | bootstraps Spring Boot | `@SpringBootApplication`, `@MapperScan("com.sohu.cache.cloud.*.dao")`, `@EnableScheduling`; banner mode `LOG` like `ApplicationStarter` |
 | `CpaProperties` | typed view of all `cpa.*` properties (§11) | `@ConfigurationProperties("cpa")`; nested groups `Security`, `Credential`, `Provider` (+`Aws`), `Operation`, `Vm`, `Network` (+`Home`), `Bootstrap`, `Mock`, `Docker` |
-| `VmRules` | config view consumed by the pure launch rules | `minVcpu`, `allowArm64`, `defaultInstanceType(provider)`, disk bounds |
+| `VmRules` | config view consumed by the pure launch rules | `minVcpu`, `allowArm64`, `allowedFamilies(provider)` (empty = allow all), `defaultInstanceType(provider)`, disk bounds |
 | `StartupValidator` | fail-fast checks, `ApplicationRunner` | encrypt key decodes to 32 bytes; ≥1 client; bootstrap password or public key per `sshMode`; `aws.defaultRegion`/`aws.stsRegion` set; docker mode only on `local*` profiles; in `strict` network mode a complete home network that matches the detected instance metadata (§3.16); logs property **names** only, never values |
 | `SwaggerConfig` | springfox Docket for `/v1/**` | same springfox 2.9.2 the web module uses; `X-CPA-*` headers declared for try-out |
 | `SchedulingConfig` | `ThreadPoolTaskScheduler`, pool size 1, thread name `cpa-poller-` | single thread ⇒ no intra-JVM locking in the poller |
@@ -191,7 +192,7 @@ Every package gets a `package-readme.md` (repo convention).
 | Class | Responsibility | Key members |
 |---|---|---|
 | `ApiResponse<T>` | response envelope | `boolean success; String code; String message; T data; String requestId;` factories `ok(data)`, `accepted(data)` |
-| `ErrorCode` | machine-readable codes with HTTP status | `OK(202)`, `INVALID_PARAM(400)`, `UNAUTHORIZED(401)`, `FORBIDDEN(403)`, `NOT_FOUND(404)`, `CONFLICT(409)`, `CREDENTIAL_EXPIRED(409)`, `CREDENTIAL_EXPIRING(409)`, `VPC_MISMATCH(409)`, `PROVIDER_ERROR(422)`, `INTERNAL_ERROR(500)` |
+| `ErrorCode` | machine-readable codes with HTTP status | `OK(200)` (async endpoints return HTTP 202 with code `OK`), `INVALID_PARAM(400)`, `UNAUTHORIZED(401)`, `FORBIDDEN(403)`, `NOT_FOUND(404)`, `CONFLICT(409)`, `CREDENTIAL_EXPIRED(409)`, `CREDENTIAL_EXPIRING(409)`, `VPC_MISMATCH(409)`, `PROVIDER_ERROR(422)`, `INTERNAL_ERROR(500)` |
 | `CpaException` | application exception | `ErrorCode code; String message; Object data;` thrown by services, translated by the handler |
 | `PageResult<T>` | `total, page, size, items` | |
 | `GlobalExceptionHandler` | `@RestControllerAdvice` | validation → 400 with the full problem list; malformed JSON → 400; `CpaException` → its code; `ProviderException` → 422 payload; anything else → 500 with `requestId` (message logged, not echoed) |
@@ -215,7 +216,7 @@ Failures return `401 {"code":"UNAUTHORIZED","message":"<reason>"}` with `<reason
 |---|---|---|
 | `CredentialCipher` | interface (pluggable for KMS/Vault later) | `String encrypt(String plain)`, `String decrypt(String stored)` |
 | `AesGcmCredentialCipher` | AES-256-GCM | key = Base64-decoded `cpa.credential.encrypt-key` (32 bytes); `encrypt` → `v1:` + Base64(iv ‖ ciphertext ‖ tag) with a fresh 12-byte IV; `decrypt` validates the prefix and uses `GCMParameterSpec(128, iv)`; `AEADBadTagException` → `CpaException(INVALID_PARAM, "密文损坏")` |
-| `SecretFingerprint` | non-reversible duplicate detector | `of(providerCode, authType, accessKeyIdOrRoleArn)` = hex(HMAC-SHA256(masterKey, `provider|authType|value`)) |
+| `SecretFingerprint` | non-reversible duplicate detector | `of(providerCode, authType, discriminator)` = hex(HMAC-SHA256(masterKey, `provider|authType|discriminator`)), where `discriminator` is `accessKeyId` for `AK_SK`/`STS_TOKEN`, `roleArn` for `ASSUME_ROLE` (so multiple roles sharing one base AK do not collide), and `"runtime"` for `RUNTIME_IDENTITY` (at most one per provider) |
 
 ### 3.6 `provider` — SPI, models, registries
 
@@ -277,9 +278,9 @@ public interface CloudProvider {
 | `InstanceSpec` | see §3.7 |
 | `Image` | `imageId, imageName, osType, osVersion, arch` (`x86_64` / `arm64`) |
 | `Vpc` / `Subnet` | `vpcId, name, cidrBlock, isDefault, status` / `subnetId, vpcId, zoneId, name, cidrBlock, availableIpCount` |
-| `VmInstance` | `instanceId, name, instanceType, imageId, vpcId, subnetId, zoneId, privateIp, publicIp, status: VmStatus, cpu, memoryGb, diskGb, osType, chargeType` |
-| `RunVmRequest` | `zoneIds` (≥ 1; round-robin, first = default zone), `instanceType` (**nullable** → `InstanceSpecSelector`), `imageId` (id or name), `vpcId, subnetId, securityGroupId, count, namePrefix, systemDiskGb, dataDiskGb, assignPublicIp, userData (plain), sshKeyPairName, chargeType, Map<String,String> tags, osType` |
-| `VmFilter` | `instanceIds, privateIps, vpcId, subnetId` — at least one; providers AND them |
+| `VmInstance` | `instanceId, name, instanceType, imageId, vpcId, subnetId, zoneId, privateIp, publicIp, status: VmStatus, cpu, memoryGb, diskGb, osType, chargeType, placementRole, tags` |
+| `RunVmRequest` | `zoneId` (single zone per provider call — `VmService` splits multi-zone batches by `(zoneId, subnetId, placementRole)`), `instanceType` (**nullable** → `InstanceSpecSelector`), `imageId` (id or name), `vpcId, subnetId` (must belong to `zoneId`), `securityGroupId, count, namePrefix, systemDiskGb, dataDiskGb, assignPublicIp, userData (plain), sshKeyPairName, chargeType, placementRole (PRIMARY\|REPLICA\|SENTINEL\|ANY), Map<String,String> tags, osType` |
+| `VmFilter` | `instanceIds, privateIps, vpcId, subnetId, zoneId, placementRole` — at least one; providers AND them |
 | `SecurityGroupSpec` | `name, sshCidrs, redisCidrs, intraCidr` (§3.17) |
 | `SshKeyPairRef` | `name, fingerprint, imported (bool)` |
 | `VmStatus` | `PENDING, STARTING, RUNNING, REBOOTING, STOPPING, STOPPED, TERMINATING, TERMINATED, UNKNOWN`; `isTerminal()` = RUNNING/STOPPED/TERMINATED/UNKNOWN |
@@ -307,10 +308,11 @@ public interface CloudProvider {
 | arch from API or name prefix | `InstanceSpec.arch`, `Image.arch` | API fields first (AWS `processorInfo.supportedArchitectures`, `describeImages.architecture`; Alibaba Cloud `CpuArchitecture`, `DescribeImages.Architecture` — verify at implementation), name-prefix fallback (AWS `*.g`/`*g.*` families; Alibaba Cloud `ecs.*8y` / `*6r`) |
 | `launch_min_vcpu` floor (default 2) | `cpa.vm.min-vcpu` | below-floor specs are `ineligible` (`BELOW_FLOOR`) and refused at create |
 | — (CacheCloud-specific) | `cpa.vm.allow-arm64` (default **false**) | `ARCH_NOT_ALLOWED` until an operator opts in and the resource repository ships arm builds |
-| `project_launch_setting` = preselections validated against live lists | caller-side defaults (`cachecloud-web` `defaults.<provider>`, integration design §4.4) + adaptor-side fallback `cpa.vm.default-instance-type.<provider>` | the adaptor stays stateless toward callers |
-| `resolveInstanceTypeOption` chain | `InstanceSpecSelector` (pure) | `requested → defaultType → first eligible → null`; eligible = `availableInZone && cpu ≥ min-vcpu && arch allowed`; cheapest by `(cpu, memoryMb, name)` |
+| — (production guardrail) | `cpa.vm.allowed-families.<provider>` (default empty = allow all) | optional family allowlist (e.g. `r7,g7` / `r6i,m6i`) to filter out GPU/FPGA/burstable types; non-matching specs get `ineligibleReason = FAMILY_NOT_ALLOWED` |
+| `project_launch_setting` = persisted preselections validated on save against live lists | **`cloud_launch_setting`** table + `GET/PUT /v1/launch-settings` (`LaunchSettingService`, keyed by `(credential_id, region_id, role_scope)` where `role_scope` ∈ `DEFAULT \| DATA \| SENTINEL`), falling back to caller/adaptor YAML defaults | runtime-editable without restart; save-time validation against the live catalog prevents stale/unknown defaults; separate defaults for data nodes (`PRIMARY`/`REPLICA` → `DATA`) vs lightweight `SENTINEL` VMs |
+| `resolveInstanceTypeOption` chain | `InstanceSpecSelector` (pure) | `requested → role_scope setting → DEFAULT setting → caller/adaptor YAML default → first eligible → null`; eligible = `availableInZone && cpu ≥ min-vcpu && arch allowed && family allowed`; cheapest by `(cpu, memoryMb, name)` |
 | `validateLaunchDefaults` reports **every** problem | `LaunchRequestValidator` (pure) | one 400 `INVALID_PARAM` with the full list |
-| `assignSlotZones` round-robin | `ZonePlanner` (pure) | one zone per instance; `runInstances` once per zone group |
+| `assignSlotZones` / `assignSlotSubnets` / `ZonePlanInput` (`placement.ts`, `08-redis-create.md` §3) | `ZonePlanner` + `ZonePlan` + `VmPlacementSlot` (pure) | supports both **per-role primary/replica zone-subnet placement** (`primaryZoneId`/`primarySubnetId`, `replicaZoneIds[]`/`replicaSubnetIds[]`, `replicasPerPrimary`, `affinityMode`) and simple `zoneSubnets[]` round-robin; every slot carries `(slotIndex, placementRole, shardIndex, zoneId, subnetId)`; `runInstances` runs once per `(zoneId, subnetId, placementRole)` group so each cloud call uses the zone's matching subnet and attaches `cpa:zone` / `cpa:role` tags |
 | disk sanity 10–1024 GB | `cpa.vm.min-disk-gb` / `max-disk-gb` (10 / 2048) | provider limits surface as `PROVIDER_ERROR` |
 | static price table, unknown → null | `PriceTable` (pure) from `cpa.price-table-file` | `hourlyPrice`, `monthlyCost` (× 730), `projectedMonthlyCost(count)`; `POST /v1/prices/reload`; no live pricing API |
 | `onAccepted` / `onCreated` durable identity | already inherent | `cloud_vm` rows exist before `runInstances`; `instance_id` back-filled right after acceptance |
@@ -329,8 +331,8 @@ Not ported: volume types, SSH keypair import-per-project (we import one global k
     private String family;            // "g7" | "m6i" | "dev"
     private String category;          // general | memory | compute | burstable | local (best effort)
     private boolean availableInZone;
-    private boolean eligible;         // availableInZone && cpu >= min-vcpu && arch allowed
-    private String ineligibleReason;  // BELOW_FLOOR | ARCH_NOT_ALLOWED | NOT_AVAILABLE_IN_ZONE
+    private boolean eligible;         // availableInZone && cpu >= min-vcpu && arch allowed && family allowed
+    private String ineligibleReason;  // BELOW_FLOOR | ARCH_NOT_ALLOWED | FAMILY_NOT_ALLOWED | NOT_AVAILABLE_IN_ZONE
     private Double hourlyPrice;       // null = 价格未知
     private Double monthlyEstimate;   // hourlyPrice * 730
 }
@@ -340,11 +342,23 @@ Not ported: volume types, SSH keypair import-per-project (we import one global k
 |---|---|---|
 | `InstanceCatalogService` | specs for (credential, region, zone) with availability, eligibility, prices; TTL cache | `list(c, regionId, zoneId)`, `find(c, region, zone, type)`; sorted by `(cpu, memoryMb, instanceType)` |
 | `InstanceSpecSelector` | pure resolution chain | `select(catalog, requested, defaultType, rules)` → `{ok, spec}` or `{ok:false, message}`; unknown → `"不支持的实例规格: <name>"`; nothing eligible → `"该可用区没有满足条件的实例规格 (vCPU≥N)"` |
-| `LaunchRequestValidator` | collects every problem | `validate(CreateVmRequest, catalog, images, subnet, rules)` → `List<String>` (Chinese): count 1–10, `chargeType=PostPaid`, subnet ∈ vpc, zones valid, type eligible, image by id **or** name, image arch == spec arch, disk bounds, credential expiry, `namePrefix` charset/length |
-| `ZonePlanner` | pure | `assign(count, zoneIds)` round-robin, first = default zone |
+| `LaunchRequestValidator` | collects every problem | `validate(CreateVmRequest, catalogByZone, images, subnetsById, rules)` and `validateLaunchDefaults(SaveLaunchSettingRequest, catalogByZone, images, subnetsById, rules)` → `List<String>` (Chinese): count 1–10, `chargeType=PostPaid`, every planned subnet ∈ `vpcId` **and** `subnet.zoneId == slot.zoneId` (mirrors `cloud-redis-manager`'s `validateRegionAndZonePlan`), zones valid in `regionId`, type eligible in every planned zone (floor, arch, `allowedFamilies`), `zonePlan` anti-affinity check (`STRICT_ROLE_ZONE` / `ANTI_AFFINITY` requires `replicaZoneIds` disjoint from `primaryZoneId` when ≥ 2 zones are configured), image by id **or** name, image arch == spec arch, disk bounds, credential expiry, `namePrefix` charset/length |
+| `LaunchSettingService` | runtime-editable launch defaults (per credential, region, role scope) | `get(credentialId, regionId, roleScope)` (returns saved settings + effective merged defaults + `VmRules` options); `save(req, client)` validates every non-null field via `validateLaunchDefaults` against the live catalog (400 with all problems on failure — never persists a stale/unknown value), upserts `cloud_launch_setting`, writes `cloud_audit_log` (`LAUNCH_SETTING` / `UPDATE`). Role scope maps `PRIMARY`/`REPLICA` → `DATA`, `SENTINEL` → `SENTINEL`, fallback `DEFAULT` → YAML |
+| `ZonePlanner` | pure | `planSlots(count, zonePlan, fallbackZoneId, fallbackSubnetId, zoneSubnets, defaultZone)` → `List<VmPlacementSlot { slotIndex, placementRole, shardIndex, zoneId, subnetId }>`; with `zonePlan` interleaves `[PRIMARY(shard s), REPLICA_0(shard s), …]` pinning primaries to `(primaryZoneId, primarySubnetId)` and replica `r` to `(replicaZoneIds[r % len], replicaSubnetIds[r % len])`; without `zonePlan` round-robins across `zoneSubnets` (default zone first) with `placementRole` from request (default `ANY`) |
 | `PriceTable` | pure | `parse(json)`, `hourlyPrice(provider, region, type)` (null when unknown), `monthlyCost`, `projectedMonthlyCost`; `HOURS_PER_MONTH = 730` |
 
-`VmService.create()` (§3.15) = `NetworkGuard` → `LaunchRequestValidator` → `InstanceSpecSelector` (when `instanceType` is null) → `ZonePlanner` → rows → `runInstances` per zone group. `POST /v1/vms/estimate` returns the selected spec, zone assignments and `projectedMonthlyCost` without creating anything.
+**Primary / replica zone-labeled VM affinity (`ZonePlan`, ported from `~/ws/cloud-redis-manager` `placement.ts` / `nodes.ts` / `08-redis-create.md` §3)**
+
+Cloud subnets (Alibaba Cloud vSwitch / AWS Subnet) are **single-AZ resources**, and HA Redis topologies (Primary-Replica, Sentinel, Cluster) require placing primaries and replicas in distinct availability zones so a single-AZ failure cannot take down both copies of a shard.
+
+- **Placement roles (`PlacementRole`)**: `PRIMARY`, `REPLICA`, `SENTINEL`, `ANY` (default when no role is specified).
+- **Affinity modes (`AffinityMode`)**:
+  - `STRICT_ROLE_ZONE`: every slot must match its planned `(zoneId, subnetId)` and `replicaZoneIds` must be disjoint from `primaryZoneId` (400 `INVALID_PARAM` otherwise). Provisioned VMs are labeled with their exact role (`PRIMARY` / `REPLICA` / `SENTINEL`).
+  - `ANTI_AFFINITY` (default when `zonePlan` is supplied): pins primaries to `primaryZoneId` and replicas to `replicaZoneIds` (preferring disjoint zones; warns when only 1 zone exists, e.g. single-zone dev) and labels VMs with their role.
+  - `ANY`: legacy round-robin over `zoneSubnets[]` or single `(zoneId, subnetId)` with `placementRole = ANY` (or explicit `placementRole` on the request).
+- **VM tags & persisted labels**: every launched VM receives cloud tags (AWS `TagSpecifications`, Aliyun `Tag.N`, Docker labels `cpa.zone`, `cpa.role`, `cpa.affinityGroup`): `cpa:zone=<zoneId>`, `cpa:role=<primary|replica|sentinel|any>`, and optional `cpa:affinity-group=<affinityGroup>`, plus the DB column `cloud_vm.placement_role` (indexed with `zone_id` for fast lookup by `cachecloud-web` host placement — see integration design §5.4).
+
+`VmService.create()` (§3.15) = `NetworkGuard` → `ZonePlanner.planSlots` → `LaunchRequestValidator` (validates every planned zone & subnet) → `InstanceSpecSelector` (when `instanceType` is null) → rows (`zone_id`, `subnet_id`, `placement_role` per slot) → `runInstances` per `(zoneId, subnetId, placementRole)` group. `POST /v1/vms/estimate` returns the selected spec, per-slot `zoneAssignments` (`[{slotIndex, placementRole, shardIndex, zoneId, subnetId}]`) and `projectedMonthlyCost` without creating anything.
 
 **Docker canned specs** (`cpa.docker.instance-specs`, `name(cpu,memoryMb,arch)`): `dev-1vcpu-2gb(1,2048,x86_64)` (below the floor), `dev-2vcpu-4gb(2,4096,x86_64)`, `dev-4vcpu-8gb(4,8192,x86_64)`, `dev-8vcpu-16gb(8,16384,x86_64)`, `dev-2vcpu-4gb-arm(2,4096,arm64)` (exercises `ARCH_NOT_ALLOWED`).
 
@@ -416,8 +430,8 @@ AWS `pending` / `shutting-down` are ambiguous between start/create and terminate
 | Provider code | `docker` (display `本地Docker(开发)`); `@ConditionalOnProperty("cpa.docker.enabled=true") @Component("dockerCloudProvider")`; **dev-only** — `StartupValidator` refuses to start with it enabled unless the profile starts with `local` |
 | Credential | seeded row `cloud_credential{name="local-docker", provider_code="docker", auth_type="RUNTIME_IDENTITY"}` auto-created at startup; `verifyCredential` → `arn:local:docker:dev`, no network call |
 | Engine access | `DockerEngine` interface (`run`, `stop`, `start`, `restart`, `rm`, `inspect`, `ps`, `networkInspect`, `networkCreate`) implemented by `DockerCliEngine` — `docker` CLI via `ProcessBuilder` with `--format {{json .}}` parsed by Jackson; `FakeDockerEngine` in tests; fixed argument vectors (no shell) |
-| Topology | bridge network `cpa-devnet` (`172.28.0.0/24`, created if missing, labelled `cpa.devnet=true`) is VPC **and** subnet at once: `regionId="local"`, `zoneId="devnet-1"`, `vpcId="vpc-local"`, `subnetId="subnet-devnet"`. Containers get **static IPs** from `172.28.0.11` upward (`IpAllocator`: lowest address neither live in `cloud_vm.private_ip` nor present in `docker network inspect`), passed as `docker run --ip`; `docker start` keeps the IP, so `machine_info.ip` survives stop/start |
-| Labels | every container carries `cpa.managed=true`, `cpa.vmId=<id>`, `cpa.operation=<clientToken>`; `listInstances` = `docker ps -a --filter label=cpa.managed=true`; unlabelled containers are never touched |
+| Topology | bridge network `cpa-devnet` (`172.28.0.0/24`, created if missing, labelled `cpa.devnet=true`) backs `regionId="local"`, `vpcId="vpc-local"`, and **logical multi-AZ dev zones** from `cpa.docker.zones` (default `devnet-1,devnet-2`; canned subnets `subnet-devnet-1`, `subnet-devnet-2`, with `subnet-devnet` accepted as an alias for `subnet-devnet-1`), so cross-zone primary/replica placement and role affinity (§3.7, integration §5.4) run end to end locally. Containers get **static IPs** from `172.28.0.11` upward (`IpAllocator`: lowest address neither live in `cloud_vm.private_ip` nor present in `docker network inspect`), passed as `docker run --ip`; `docker start` keeps the IP, so `machine_info.ip` survives stop/start |
+| Labels | every container carries `cpa.managed=true`, `cpa.vmId=<id>`, `cpa.operation=<clientToken>`, `cpa.zone=<zoneId>`, `cpa.role=<placementRole>` (and optional `cpa.affinityGroup`); `listInstances` = `docker ps -a --filter label=cpa.managed=true`; unlabelled containers are never touched |
 | Instance specs / disk | canned specs (§3.7) → `--cpus`, `--memory <n>g`; `disk_gb` = `cpa.docker.disk-gb` (40) — containers have no fixed disk |
 | Images | `cpa.docker.images`, default `cpa-dev-vm:ubuntu-22.04` (osType `ubuntu` → `disType=1`) and `cpa-dev-vm:debian-12`; built from `docker/dev-vm/Dockerfile` + `entrypoint.sh` (§12.2); a missing image fails fast with `PROVIDER_ERROR("镜像不存在, 请先构建: …")` |
 | Bootstrap | **cloud-init equivalent**, same inputs and end state (§3.17): `DockerBootstrap` passes `CPA_SSH_USER`, `CPA_SSH_UID`, `CPA_SSH_PASSWORD`, `CPA_SSH_PUBLIC_KEY` as container environment; the entrypoint creates the group/user, sets the password or `authorized_keys`, forces `PasswordAuthentication yes`, creates `/opt/cachecloud/{conf,data,logs}` + `/data/redis` owned by the user, then `exec sshd -D`. Kernel sysctls (`vm.overcommit_memory`, THP) are not applied (not namespaced; would need `--privileged`) — Redis only logs a warning; `net.core.somaxconn=511` is applied via `--sysctl` |
@@ -480,10 +494,11 @@ Create/delete run through `OperationService.submit` (§3.18); the poller complet
 | `SshKeyPairService` | imports CacheCloud's **public** key as a provider key pair, idempotently per credential + region | `SshKeyPairRef ensure(c, regionId)` → `CloudProvider.ensureSshKeyPair`, cached; `publicKeyFingerprint()` is the only thing logged (§3.17) |
 | `SshProbe` | TCP reachability of port 22 | `isOpen(ip, port, timeoutMs)` via `Socket.connect`; `mock` → `true`; bounded by `cpa.operation.ssh-probe-timeout-minutes`; switch `cpa.operation.ssh-probe-enabled` |
 | `NetworkGuard`, `InstanceMetadataDetector` | the same-VPC rule | §3.16 |
+| `LaunchSettingService` / `LaunchSettingController` | runtime launch defaults per `(credentialId, regionId, roleScope)` | `/v1/launch-settings` (`GET`, `PUT`); validates on save against live catalog + `VmRules` (§3.7), merges `roleScope → DEFAULT → YAML` for `VmService.estimate/create` |
 | `VmController` | `/v1/vms/**` | endpoints in §5.3 |
-| `CloudVm` | entity mirroring `cloud_vm` | §4 |
+| `CloudVm` / `CloudLaunchSetting` | entities mirroring `cloud_vm` / `cloud_launch_setting` | §4 |
 
-**`create()`**: `NetworkGuard.check` → `LaunchRequestValidator.validate` (one 400 listing every problem) → `InstanceSpecSelector` when `instanceType` is null → `ZonePlanner.assign` → one `cloud_vm` row per instance (`PENDING`, `instance_id=''`, `target_status=RUNNING`, `cpu`/`memory_gb` from the spec) → one operation `CREATE_VM` (`request_json` without user-data) → `SshKeyPairService.ensure` + `ensureSecurityGroup` → `runInstances` once per zone group with `clientToken = cpa-op-<operationId>-<zone>` → back-fill `instance_id`s (provider request id saved) → 202. On `ProviderException` the rows are marked `FAILED`/deleted and the caller gets 422.
+**`create()`**: `NetworkGuard.check` → `ZonePlanner.planSlots` → `LaunchRequestValidator.validate` (one 400 listing every problem, incl. per-slot `subnet.zoneId == slot.zoneId` and anti-affinity rules) → `InstanceSpecSelector` when `instanceType` is null → insert operation `CREATE_VM` (`PENDING`, `request_json` without user-data) → insert one `cloud_vm` row per planned slot (`PENDING`, `instance_id = NULL`, `create_operation_id = op.id`, `zone_id`, `subnet_id`, `placement_role`, `target_status = RUNNING`, `cpu`/`memory_gb` from the spec) → `SshKeyPairService.ensure` + `ensureSecurityGroup` → `runInstances` once per `(zoneId, subnetId, placementRole)` group with `clientToken = cpa-op-<operationId>-<zone>-<role>` and tags `cpa:zone`, `cpa:role`, optional `cpa:affinity-group` → back-fill `instance_id`s (and record `vmIds`/`instanceIds` in `result_json`; set `resource_id = instanceId` when `count == 1`, `NULL` for batches) → mark operation `RUNNING` → 202. On `ProviderException`: delete/mark `FAILED` only rows with `instance_id IS NULL`; if an earlier group already succeeded (rows have real `instance_id`s), keep those rows persisted (never orphan billable instances silently), record them in `result_json`, mark the operation `FAILED`, and return 422.
 
 **`delete()` guard**: `host_pool_status == REGISTERED` → 409 `CONFLICT` unless `force=true`.
 **`sync()`**: `listInstances` for the VPC (or the whole region); upsert rows (`managed=0` for unknown instances), refresh status/specs; rows missing from the cloud → `TERMINATED` if they were `TERMINATING`, else `UNKNOWN`.
@@ -525,7 +540,7 @@ The caller repeats the check early (`cachecloud-web` `preview`, integration desi
 
 | # | Mechanism | Content |
 |---|---|---|
-| 1 | cloud-init user-data (`CloudInitUserData`, Base64) | `#cloud-config`: create `{{SSH_USER}}` with uid/gid `{{SSH_UID}}` (400, as `cachecloud-init.sh` does), `sudo` without password; **password mode**: `chpasswd` + `ssh_pwauth: true` + force `PasswordAuthentication yes`; **keypair mode**: `ssh_authorized_keys: [{{SSH_PUBLIC_KEY}}]`; `runcmd`: restart sshd, `vm.overcommit_memory=1`, THP off, create `/opt/cachecloud/{conf,data,logs}` + `/data/redis` owned by the user. Full host init (`cachecloud-init.sh`, Redis installs, version management) remains CacheCloud's manual/after step, exactly as today |
+| 1 | cloud-init user-data (`CloudInitUserData`, Base64) | `#cloud-config`: create group & user `{{SSH_USER}}` with uid/gid `{{SSH_UID}}` (400, via `groups:` + `primary_group:`), `sudo` without password; **password mode only**: `ssh_pwauth: true`, `lock_passwd: false`, `chpasswd: { expire: false, list: ... }` (compatible with CentOS 7.9 cloud-init 19.x and Ubuntu 22.04+), write `/etc/ssh/sshd_config.d/99-cachecloud.conf` + update `/etc/ssh/sshd_config` (`PasswordAuthentication yes`) and restart `ssh`/`sshd`; **keypair mode only**: `ssh_authorized_keys: [{{SSH_PUBLIC_KEY}}]` (password auth untouched/disabled); `runcmd`: `vm.overcommit_memory=1`, THP off, create `/opt/cachecloud/{conf,data,logs}`, `/tmp/cachecloud` and `/data/redis` all owned by `{{SSH_USER}}`. Full host init (`cachecloud-init.sh`, Redis installs, version management) remains CacheCloud's manual/after step, exactly as today |
 | 2 | security group `cachecloud-redis-sg` per VPC, idempotent | ingress tcp/22 from `allow-ssh-cidrs` (defaults to the ops host `/32`); ingress tcp/6379–65535 from `allow-redis-cidrs` (ops host + application CIDRs — Redis, sentinel, cluster bus, migrations); ingress all from the subnet CIDR; egress all |
 | 3 | SSH readiness probe | after the cloud reports `RUNNING`, `SshProbe` tries `privateIp:22` each poller tick (≤ `ssh-probe-timeout-minutes`); only then `CREATE_VM` becomes `SUCCESS` |
 
@@ -588,7 +603,7 @@ sequenceDiagram
 | `OperationWaitRegistry` | long-poll waiters | `ConcurrentHashMap<Long, Set<DeferredResult<…>>>`; `register(opId, DeferredResult)`; `complete(opId, op)`; `onTimeout` → 200 with the current (running) operation; bounded by `cpa.operation.wait-max-seconds` (30) |
 | `OperationController` | `/v1/operations/**` | `GET /{id}?waitSeconds=`, `GET ?ids=&waitSeconds=&waitFor=any\|all` or `?status&resourceType&resourceId&page&size` |
 
-**`submit()`**: `hasRunning(resource)` → 409 `CONFLICT` → insert `PENDING` → run the synchronous part → `ProviderException` → mark `FAILED`, rethrow as 422 → else back-fill `resource_id`, set `RUNNING` (`SUCCESS` immediately when `polledOnCreate=false`) → return.
+**`submit()`**: `hasRunning(resource)` (checks running operations matching `(resource_type, resource_id)` and, for `VM`, whether `cloud_vm.create_operation_id` is still `RUNNING`) → 409 `CONFLICT` → insert `PENDING` → run the synchronous part → `ProviderException` → mark `FAILED`, rethrow as 422 → else back-fill `resource_id` (single resource; `NULL` for batch `CREATE_VM` where `cloud_vm.create_operation_id` links the batch), set `RUNNING` (`SUCCESS` immediately when `polledOnCreate=false`) → return.
 
 **Waiting model.** The operation row is the async job and the poller drives it. `GET /v1/operations/{id}` is a short poll by default; with `waitSeconds` (≤ 30) it becomes a **long poll** implemented with Spring MVC's servlet-async `DeferredResult`, so no Tomcat thread is held while waiting — the same long-poll-with-wake-hook pattern `cloud-redis-manager` uses for its claim endpoint.
 
@@ -616,14 +631,17 @@ Rules: register-then-recheck avoids lost wake-ups; a long-poll response is alway
 2. for op whose credential is STS_TOKEN and expired:           markFailed(op, CREDENTIAL_EXPIRED); continue
 3. groups = ops.groupBy(credentialId, regionId)                // one cloud call per group
 4. for each group:
-     vms = provider.listInstances(credential, region, VmFilter(ids))   // throttling → skip the group this tick
+     targetVms = batch CREATE_VM: cloudVmDao.selectByCreateOperationId(op.id);
+                 single-VM ops:   op.resourceId
+     vms = provider.listInstances(credential, region, VmFilter(all instanceIds in group))   // throttling → skip the group this tick
      for op in group:
-         vm = vms.find(op.resourceId); updateCloudVm(vm)       // status, ip, cpu, mem, disk
-         CREATE_VM / START_VM : done when vm.status == RUNNING  (+ CREATE_VM needs sshProbe.open unless disabled)
-         STOP_VM              : done when vm.status == STOPPED
+         CREATE_VM            : update every VM row in batch (status, ip, cpu, mem, disk);
+                                done when EVERY VM in batch has status == RUNNING (+ sshProbe.open unless disabled)
+         START_VM             : update VM; done when vm.status == RUNNING
+         STOP_VM              : update VM; done when vm.status == STOPPED
          DELETE_VM            : done when vm == null or TERMINATED → cloud_vm.status = TERMINATED
          CREATE_VPC/SUBNET    : done when Available;  DELETE_VPC/SUBNET: done when gone
-         done      → markSuccess(op); cloud_vm.target_status = null; OperationWaitRegistry.complete(op)
+         done      → markSuccess(op); clear cloud_vm.target_status for op's VMs; OperationWaitRegistry.complete(op)
          age > timeout-minutes → markFailed(op, TIMEOUT, last provider message)   // age = now − create_time
          else      → dao.touch(op)
 ```
@@ -640,10 +658,11 @@ erDiagram
     CLOUD_CREDENTIAL ||--o{ CLOUD_SUBNET : "credential_id"
     CLOUD_CREDENTIAL ||--o{ CLOUD_VM : "credential_id"
     CLOUD_CREDENTIAL ||--o{ CLOUD_OPERATION : "credential_id"
+    CLOUD_CREDENTIAL ||--o{ CLOUD_LAUNCH_SETTING : "credential_id"
     CLOUD_VPC ||--o{ CLOUD_SUBNET : "vpc_id (cloud id)"
     CLOUD_VPC ||--o{ CLOUD_VM : "vpc_id"
     CLOUD_SUBNET ||--o{ CLOUD_VM : "subnet_id"
-    CLOUD_OPERATION }o--|| CLOUD_VM : "resource_id = instance_id"
+    CLOUD_OPERATION }o--o{ CLOUD_VM : "resource_id (single) / create_operation_id (batch)"
     CLOUD_CREDENTIAL ||--o{ CLOUD_AUDIT_LOG : "resource_id"
 ```
 
@@ -657,9 +676,10 @@ DDL lives in `cloud-provider-adaptor/sql/1.0.sql` (reproduced in plan §6). Chan
 | `cloud_credential` | one cloud identity | `name`, `provider_code`, `auth_type`, `access_key_id`, `access_key_secret`, `security_token` (all `v1:` ciphertext), `token_expiration`, `role_arn`, `role_session_name`, `external_id`, `role_session_duration_seconds`, `session_policy_json`, `base_source`, `secret_fingerprint`, `account_alias`, `identity_arn`, `status`, `last_verify_time/ok/message` | PK `id`; UK `name`; idx `secret_fingerprint` |
 | `cloud_vpc` | VPCs known to the adaptor | `credential_id`, `provider_code`, `region_id`, `vpc_id`, `vpc_name`, `cidr_block`, `is_default`, `status`, `managed` | UK (`provider_code`,`region_id`,`vpc_id`) |
 | `cloud_subnet` | subnets (vSwitch) | `credential_id`, `provider_code`, `region_id`, `zone_id`, `vpc_id`, `subnet_id`, `subnet_name`, `cidr_block`, `available_ip_count`, `status`, `managed` | UK (`provider_code`,`region_id`,`subnet_id`); idx `vpc_id` |
-| `cloud_vm` | VMs | `credential_id`, `provider_code`, `region_id`, `zone_id`, `instance_id`, `instance_name`, `instance_type`, `image_id`, `vpc_id`, `subnet_id`, `private_ip`, `public_ip`, `status`, `target_status`, `charge_type`, `cpu`, `memory_gb`, `disk_gb`, `os_type`, `host_pool_status`, `managed`, `extra_json` | UK (`provider_code`,`region_id`,`instance_id`); idx `private_ip`; idx `status` |
-| `cloud_operation` | async operations | `credential_id`, `provider_code`, `region_id`, `resource_type`, `resource_id`, `action`, `status`, `target_status`, `provider_request_id`, `provider_task_id`, `request_json`, `result_json`, `error_code`, `error_message`, `created_by`, `finish_time` | idx `status`; idx (`resource_type`,`resource_id`) |
-| `cloud_audit_log` | credential access audit | `client_key`, `action`, `resource_type`, `resource_id`, `detail`, `client_ip`, `request_id` | idx (`resource_type`,`resource_id`,`create_time`) |
+| `cloud_vm` | VMs | `credential_id`, `provider_code`, `region_id`, `zone_id`, `instance_id` (`DEFAULT NULL` until back-filled), `create_operation_id` (links batch `CREATE_VM`), `instance_name`, `instance_type`, `image_id`, `vpc_id`, `subnet_id`, `private_ip`, `public_ip`, `status`, `target_status`, `charge_type`, `cpu`, `memory_gb`, `disk_gb`, `os_type`, `placement_role` (`PRIMARY\|REPLICA\|SENTINEL\|ANY`), `host_pool_status`, `managed`, `extra_json` | UK (`provider_code`,`region_id`,`instance_id`); idx `private_ip`; idx `status`; idx `create_operation_id`; idx (`zone_id`,`placement_role`) |
+| `cloud_operation` | async operations | `credential_id`, `provider_code`, `region_id`, `resource_type`, `resource_id` (`NULL` for multi-VM `CREATE_VM`), `action`, `status`, `target_status`, `provider_request_id`, `provider_task_id`, `request_json`, `result_json`, `error_code`, `error_message`, `created_by`, `finish_time` | idx `status`; idx (`resource_type`,`resource_id`) |
+| `cloud_launch_setting` | runtime launch defaults per credential, region & role | `credential_id`, `provider_code`, `region_id`, `role_scope` (`DEFAULT\|DATA\|SENTINEL`), `instance_type`, `image_id`, `zone_id`, `subnet_id`, `zone_plan_json`, `system_disk_gb`, `data_disk_gb`, `updated_by` | UK (`credential_id`,`region_id`,`role_scope`) |
+| `cloud_audit_log` | credential & launch-setting audit | `client_key`, `action`, `resource_type`, `resource_id`, `detail`, `client_ip`, `request_id` | idx (`resource_type`,`resource_id`,`create_time`) |
 
 Conventions: `utf8mb4`, InnoDB; `create_time`/`update_time` with `CURRENT_TIMESTAMP`; timestamps are `datetime` in the JVM timezone (`Asia/Shanghai`). `managed`: 1 = created by the adaptor (deletable), 0 = adopted (read-only). `request_json` never contains secrets or user-data.
 
@@ -671,8 +691,9 @@ Conventions: `utf8mb4`, InnoDB; `create_time`/`update_time` with `CURRENT_TIMEST
 | `CloudAuditLogDao.xml` | `insert`, `selectPage` |
 | `CloudVpcDao.xml` | `upsert`, `selectById`, `selectByCloudId`, `selectPage`, `deleteById` |
 | `CloudSubnetDao.xml` | `upsert`, `selectById`, `selectByCloudId`, `selectPage`, `deleteById` |
-| `CloudVmDao.xml` | `insert`, `upsert`, `updateSelective`, `updateStatusByIds`, `updateSpec`, `updateHostPoolStatus`, `selectById`, `selectByIds`, `selectByPrivateIp`, `selectByCloudId`, `selectPage`, `countPage` |
-| `CloudOperationDao.xml` | `insert`, `updateStatus`, `touch`, `selectById`, `selectRunning(limit)`, `selectPage`, `countRunningByResource` |
+| `CloudVmDao.xml` | `insert`, `upsert`, `updateSelective`, `updateStatusByIds`, `updateSpec`, `updateHostPoolStatus`, `selectById`, `selectByIds`, `selectByCreateOperationId`, `selectByPrivateIp`, `selectByCloudId`, `selectPage`, `countPage`, `deleteByIds` |
+| `CloudLaunchSettingDao.xml` | `upsert`, `selectByKey(credentialId, regionId, roleScope)`, `selectByCredentialAndRegion`, `deleteByCredentialId` |
+| `CloudOperationDao.xml` | `insert`, `updateStatus`, `touch`, `selectById`, `selectRunning(limit)`, `selectPage`, `countRunningByResource`, `isRunning(id)` |
 
 All writes use explicit column lists; no `select *`; `#{}` parameters only; `map-underscore-to-camel-case` on.
 
@@ -693,7 +714,7 @@ Every `/v1/**` request carries `X-CPA-Access-Key`, `X-CPA-Timestamp` (epoch seco
 stringToSign = METHOD + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + lowerHex(SHA-256(body))   // path = URI without query; empty body → SHA-256 of empty input
 signature    = Base64(HMAC-SHA256(secretKey, stringToSign))
 ```
-Window ±`cpa.security.clock-skew-seconds` (300); nonces single-use per client within 2 × window; optional `allowed-cidrs`. Even on loopback HMAC is verified (defense in depth, and the only way to attribute actions to a client key).
+Window ±`cpa.security.clock-skew-seconds` (300); nonces single-use per client within 2 × window; optional `allowed-cidrs`. Even on loopback HMAC is verified (defense in depth, and the only way to attribute actions to a client key). Note: query strings are intentionally excluded from `stringToSign` in v1 (callers strip `?…` before signing); this assumes co-located loopback in production, and split deployments must terminate TLS.
 
 ### 5.3 Endpoints
 
@@ -706,6 +727,8 @@ Window ±`cpa.security.clock-skew-seconds` (300); nonces single-use per client w
 | GET | `/v1/credentials/{id}/regions/{regionId}/zones` | — | `[{zoneId, zoneName, regionId}]` |
 | GET | `/v1/credentials/{id}/regions/{regionId}/specs` | `zoneId` | `[{instanceType, cpu, memoryMb, memoryGb, arch, family, category, availableInZone, eligible, ineligibleReason, hourlyPrice, monthlyEstimate}]`, sorted by cpu/memory/name |
 | GET | `/v1/credentials/{id}/regions/{regionId}/images` | `osType` | `[{imageId, imageName, osType, osVersion, arch}]` |
+| GET | `/v1/launch-settings` | `credentialId, regionId, roleScope?` (`DEFAULT\|DATA\|SENTINEL`) | `{settings[], effective, rules:{minVcpu, allowArm64, allowedFamilies[]}}` |
+| PUT | `/v1/launch-settings` | `{credentialId, regionId, roleScope, instanceType?, imageId?, zoneId?, subnetId?, zonePlan?, systemDiskGb?, dataDiskGb?}` | saved `LaunchSettingVO` (validated on save against live catalog + `VmRules`; 400 with full problem list on invalid value; audited) |
 | POST | `/v1/prices/reload` | — | `{entries}` (re-reads `cpa.price-table-file`) |
 
 **Credentials**
@@ -748,9 +771,9 @@ Request bodies (one per `authType`):
 
 | Method | Path | Request | Response `data` |
 |---|---|---|---|
-| POST | `/v1/vms/estimate` | `{credentialId, regionId, zoneId, instanceType?, count}` | `{spec, zoneAssignments[], projectedMonthlyCost}` — no side effects |
+| POST | `/v1/vms/estimate` | `CreateVmRequest` (fields optional where defaulted; includes `vpcId`, `subnetId`, `imageId`, `zonePlan`/`zoneSubnets`, disk sizes so `NetworkGuard`, `ZonePlanner` and `LaunchRequestValidator` run identically to `POST /v1/vms`) | `{spec, zoneAssignments:[{slotIndex, placementRole, shardIndex, zoneId, subnetId}], projectedMonthlyCost}` — no side effects |
 | POST | `/v1/vms` | `CreateVmRequest` (below) | **202** `{id, action, status, vmIds[], targetStatus, …}` |
-| GET | `/v1/vms` | `credentialId, regionId, status, ip, hostPoolStatus, page, size` | `PageResult<VmVO>` |
+| GET | `/v1/vms` | `credentialId, regionId, zoneId, placementRole, status, ip, hostPoolStatus, page, size` | `PageResult<VmVO>` |
 | GET | `/v1/vms/{id}` | `refresh?` | `VmVO` |
 | GET | `/v1/vms/by-ip/{ip}` | — | `VmVO` |
 | POST | `/v1/vms/sync` | `{credentialId, regionId}` | `{synced, adopted, terminated}` |
@@ -761,8 +784,8 @@ Request bodies (one per `authType`):
 | GET | `/v1/operations` | `ids=` + `waitSeconds` + `waitFor=any\|all`, **or** `status, resourceType, resourceId, page, size` | `List<Operation>` / `PageResult<Operation>` |
 | GET · POST | `/v1/local/status` · `/v1/local/reset` | — | docker mode only (§3.12) |
 
-`CreateVmRequest`: `{ credentialId, regionId, zoneId, zoneIds?, instanceType? (null → selector), imageId (id or name), vpcId, subnetId, securityGroupId?, count, namePrefix, chargeType, systemDiskGb?, dataDiskGb?, assignPublicIp?, sshMode?, osType?, tags }` — no key material; the key pair is the prepared global one (§3.17).
-`VmVO`: `{ id, credentialId, providerCode, regionId, zoneId, instanceId, instanceName, instanceType, imageId, vpcId, subnetId, privateIp, publicIp, status, targetStatus, chargeType, cpu, memoryGb, diskGb, osType, hostPoolStatus, managed, createTime, updateTime }`.
+`CreateVmRequest`: `{ credentialId, regionId, zoneId?, subnetId?, zoneSubnets?: [{zoneId, subnetId}], zonePlan?: {primaryZoneId, primarySubnetId, replicaZoneIds[], replicaSubnetIds[], replicasPerPrimary?, affinityMode?}, placementRole? (PRIMARY|REPLICA|SENTINEL|ANY), affinityGroup?, instanceType? (null → selector), imageId (id or name), vpcId, securityGroupId?, count, namePrefix, chargeType, systemDiskGb?, dataDiskGb?, assignPublicIp?, sshMode?, osType?, tags }` — no key material; the key pair is the prepared global one (§3.17). Either `(zoneId, subnetId)`, `zoneSubnets[]`, or `zonePlan` must be provided.
+`VmVO`: `{ id, credentialId, providerCode, regionId, zoneId, instanceId, instanceName, instanceType, imageId, vpcId, subnetId, privateIp, publicIp, status, targetStatus, chargeType, cpu, memoryGb, diskGb, osType, placementRole, hostPoolStatus, managed, createTime, updateTime }`.
 `Operation`: `{ id, credentialId, providerCode, regionId, resourceType, resourceId, action, status, targetStatus, vmIds?, providerRequestId, providerTaskId, errorCode, errorMessage, createdBy, createTime, updateTime, finishTime }`.
 
 ---
@@ -827,11 +850,11 @@ sequenceDiagram
   VS->>OS: submit(CREATE_VM, target=RUNNING)
   OS->>DB: countRunningByResource → none; insert cloud_operation PENDING
   loop i in 1..count
-    VS->>DB: insert cloud_vm PENDING (instance_id='')
+    VS->>DB: insert cloud_vm PENDING (instance_id=NULL, create_operation_id=opId)
   end
   VS->>P: runInstances(req, clientToken="cpa-op-<opId>-<zone>")   per zone group
   P-->>VS: [instanceId1, instanceId2]
-  VS->>DB: back-fill instance_id; operation RUNNING
+  VS->>DB: back-fill instance_id; result_json={vmIds,instanceIds}; operation RUNNING
   VS-->>C: 202 Operation{status:RUNNING, vmIds:[..]}
 ```
 
@@ -907,7 +930,7 @@ Any state may become `UNKNOWN` when the cloud reports something unmapped; `sync(
 | `SUCCESS` / `FAILED` | — | terminal |
 
 ### 7.3 `cloud_vm.host_pool_status`
-`NOT_REGISTERED` → (`cachecloud-web` `PUT host-pool REGISTERED`) → `REGISTERED` → (`PUT host-pool REMOVED`, or `DELETE_VM` with `force`) → `REMOVED`. Only `REGISTERED` blocks `DELETE_VM` without force.
+`NOT_REGISTERED` → (`cachecloud-web` `PUT host-pool REGISTERED`) → `REGISTERED` → (`PUT host-pool REMOVED`, or `DELETE_VM` with `force`) → `REMOVED`. A `REMOVED` VM that is still `RUNNING` may transition back `REMOVED → REGISTERED` via `PUT host-pool REGISTERED` (re-registration). Only `REGISTERED` blocks `DELETE_VM` without force.
 
 ---
 
@@ -971,7 +994,7 @@ Retry policy: no automatic retry of synchronous cloud calls (the caller decides;
 
 | Area | Design |
 |---|---|
-| Transport | HMAC-SHA256 on every request (§5.2), including loopback; plain HTTP like `cachecloud-web` — TLS termination is the reverse proxy's job if the adaptor is ever exposed |
+| Transport | HMAC-SHA256 on every request (§5.2), including loopback; plain HTTP like `cachecloud-web` — TLS termination is the reverse proxy's job if the adaptor is ever exposed beyond loopback (query strings are unsigned in v1, so split deployments require TLS) |
 | Secrets at rest | AES-256-GCM per record; master key only from env `CPA_CREDENTIAL_ENCRYPT_KEY`; `v1:` prefix |
 | Secrets in memory | decrypted only inside `CredentialService.loadDto` for one service call; `CloudCredential.toString` masks; no plaintext caching |
 | Secrets in logs / responses | no bodies of `/v1/credentials/**`; no credential or request objects in log statements; `CredentialVO` masked; `request_json` carries no secrets or user-data |
@@ -1028,7 +1051,8 @@ All properties are under `cpa.*` except `server.*`. Secrets come from environmen
 |---|---|---|
 | `cpa.vm.min-vcpu` | 2 | vCPU floor → `BELOW_FLOOR` |
 | `cpa.vm.allow-arm64` | false | CacheCloud ships x86_64 Redis builds → `ARCH_NOT_ALLOWED` |
-| `cpa.vm.default-instance-type` | `{aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb}` | fallback for `InstanceSpecSelector` |
+| `cpa.vm.allowed-families` | `{aliyun: [], aws: [], docker: []}` (empty = allow all) | optional instance family allowlist (e.g. `r7,g7` / `r6i,m6i`) → `FAMILY_NOT_ALLOWED` |
+| `cpa.vm.default-instance-type` | `{aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb}` | YAML fallback when no `cloud_launch_setting` row exists |
 | `cpa.vm.min-disk-gb` / `max-disk-gb` | 10 / 2048 | disk sanity bounds |
 | `cpa.price-table-file` | `classpath:price-table.json` | `{ "aliyun:cn-hangzhou": { "ecs.g7.large": 0.7 } }` hourly; unknown → null |
 
@@ -1059,7 +1083,7 @@ All properties are under `cpa.*` except `server.*`. Secrets come from environmen
 |---|---|---|
 | `cpa.mock.enabled` | false | in-memory provider (§3.11) |
 | `cpa.docker.enabled` | false (`true` in `application-local.yml`) | docker provider, dev-only (§3.12) |
-| `cpa.docker.network` / `subnet-cidr` / `ip-start` | cpa-devnet / 172.28.0.0/24 / 172.28.0.11 | local "VPC" |
+| `cpa.docker.network` / `subnet-cidr` / `ip-start` / `zones` | cpa-devnet / 172.28.0.0/24 / 172.28.0.11 / `devnet-1,devnet-2` | local "VPC" + logical multi-AZ zones (`subnet-devnet-1`, `subnet-devnet-2`) |
 | `cpa.docker.images` | cpa-dev-vm:ubuntu-22.04(ubuntu), cpa-dev-vm:debian-12(debian) | `image:tag(osType)` |
 | `cpa.docker.instance-specs` | see §3.7 | `name(cpu,memoryMb,arch)` |
 | `cpa.docker.disk-gb` / `stop-timeout-seconds` / `publish-debug-ports` / `cli-timeout-ms` | 40 / 5 / false / 30000 | |
@@ -1112,19 +1136,19 @@ CPA_CREDENTIAL_ENCRYPT_KEY=$(openssl rand -base64 32) CPA_CLIENT_CACHECLOUD_WEB_
 #      CPA_BOOTSTRAP_SSH_PUBLIC_KEY=$(cat ~/.ssh/cachecloud-dev.pub) java -jar … --spring.profiles.active=local --cpa.bootstrap.ssh-mode=keypair
 #      and in cachecloud-web's config page: cachecloud.ssh.auth.type=2, cachecloud.public.key.pem=/home/<you>/.ssh/cachecloud-dev
 # 4. smoke: providers, credential, one VM
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh GET /v1/local/status
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh POST /v1/vms \
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/local/status
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh POST /v1/vms \
   '{"credentialId":<local-docker id>,"regionId":"local","zoneId":"devnet-1","instanceType":"dev-2vcpu-4gb","imageId":"cpa-dev-vm:ubuntu-22.04","vpcId":"vpc-local","subnetId":"subnet-devnet","count":1,"namePrefix":"redis-dev-","chargeType":"PostPaid","osType":"ubuntu"}'
 # → 202 operation; within ~2 s the VM is RUNNING at 172.28.0.11 and the SSH probe succeeds
 ssh -o StrictHostKeyChecking=no cachecloud-open@172.28.0.11      # password: cachecloud-open (local default)
-# 5. reset everything the adaptor created (containers + network); DB rows stay
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh POST /v1/local/reset
+# 5. reset all VM containers the adaptor created (containers removed, cloud_vm rows marked TERMINATED; cpa-devnet stays for compose)
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh POST /v1/local/reset
 ```
 
-Files owned by the docker mode: `docker/dev-vm/Dockerfile` + `entrypoint.sh`, `docker/docker-compose.yml` (MySQL, Redis, `cpa-dev-repo`; `cpa-devnet` declared `external` — the provider creates it on first use), `docker/README.md` (this runbook).
+Files owned by the docker mode: `docker/dev-vm/Dockerfile` + `entrypoint.sh`, `docker/docker-compose.yml` (MySQL, Redis, `cpa-dev-repo`, plus `networks.cpa-devnet` declared with `name: cpa-devnet`, `driver: bridge`, `subnet: 172.28.0.0/24` so compose creates it before the adaptor boots; `DockerCloudProvider.ensureNetwork` also creates it if the adaptor runs standalone), `docker/README.md` (this runbook).
 
 ### 12.3 Redis binaries for the local loop
-`cachecloud-web` installs Redis by running `wget <repository.url>/<dir>/<file>` **on the host** (`RedisConfigTemplateServiceImpl.installRedisOnMachine:552`). In docker mode the host is a container, so the repository must be reachable from `cpa-devnet`: the compose file starts `cpa-dev-repo` (nginx, bind-mount `docker/repo/` → `/usr/share/nginx/html`) and the `system_resource` repository row must point at `http://cpa-dev-repo/redis` (or any URL the containers can reach). Put the Redis build tarballs there exactly as the `system_resource` rows expect; the adaptor ships no Redis binaries.
+`cachecloud-web` installs Redis by running `wget <repository.url><systemResource.dir>/<name>-make.tar.gz` **on the host** (`RedisConfigTemplateServiceImpl.installRedisOnMachine:561-562`, where `systemResource.dir` is `/redis`). In docker mode the host is a container, so the repository must be reachable from `cpa-devnet`: the compose file starts `cpa-dev-repo` (nginx, bind-mount `docker/repo/` → `/usr/share/nginx/html`) and the `system_resource` repository row (`type=1`) must point at `http://cpa-dev-repo` (no trailing `/redis`, to avoid a double `/redis/redis/` path). Put the `<name>-make.tar.gz` tarballs under `docker/repo/redis/`; the adaptor ships no Redis binaries.
 
 ### 12.4 Day-2 operations
 - Rotate a client secret: update yml + restart. Rotate a cloud key: `PUT /v1/credentials/{id}` (verify-on-update). Evict assumed-role sessions: `POST /v1/credentials/{id}/reset`. Reload prices: `POST /v1/prices/reload`.
@@ -1163,7 +1187,7 @@ env present → DB reachable → schema present (table check in `StartupValidato
 | | `NonceCacheTest`, `HmacAuthFilterTest`, `CachedBodyRequestWrapperTest` | per-client nonce keying and expiry; every 401 reason, bypass list, CIDR allow-list, `cpa.client` attribute; body readable twice, size cap |
 | crypto | `CredentialCipherTest`, `SecretFingerprintTest` | round trip, unique IVs, wrong key → `CpaException`, bad prefix; fingerprint stable / non-reversible |
 | provider core | `CloudProviderRegistryTest`, `CredentialClientRegistryTest`, `MetadataServiceTest` | unknown code → 400; cache key changes on secret change, `evict` closes; TTL + `invalidate` |
-| launch rules (§3.7) | `InstanceSpecSelectorTest` (ported matrix), `LaunchRequestValidatorTest`, `ZonePlannerTest`, `PriceTableTest`, `InstanceCatalogServiceTest` | resolution chain and every error message; **all** problems in one call, image by id and name, arch mismatch, disk boundaries; round-robin; unknown price → null; availability filter, ordering, cache |
+| launch rules (§3.7) | `InstanceSpecSelectorTest` (ported matrix), `LaunchRequestValidatorTest`, `LaunchSettingServiceTest`, `ZonePlannerTest`, `PriceTableTest`, `InstanceCatalogServiceTest` | resolution chain (`request → roleScope → DEFAULT → YAML → cheapest`) and every error message; **all** problems in one call, image by id and name, arch mismatch, `allowedFamilies` (`FAMILY_NOT_ALLOWED`), disk boundaries, per-zone subnet matching (`subnet.zoneId == slot.zoneId`), `STRICT_ROLE_ZONE` primary/replica disjoint-zone check; `LaunchSettingService` save-time live validation rejects unknown/ineligible type without persisting, upserts valid per-role (`DATA`/`SENTINEL`/`DEFAULT`) rows + audit; `ZonePlan` primary/replica slot interleaving & subnet mapping + `zoneSubnets` round-robin; unknown price → null; availability filter, ordering, cache |
 | provider adapters | `AwsModelMapperTest` / `AliyunModelMapperTest` | every status row with and without action context; arch fields, name-prefix fallback |
 | | `AwsClientFactoryTest` / `AliyunClientFactoryTest` | provider type per `authType`, built without network |
 | | `AliyunCloudProviderTest` / `AwsCloudProviderTest` (mocked SDK clients) | request construction per §3.10, `ProviderException` mapping, idempotent `ensureSecurityGroup` / `ensureSshKeyPair` |

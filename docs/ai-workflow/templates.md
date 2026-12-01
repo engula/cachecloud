@@ -89,7 +89,7 @@ Copy the block, fill it, keep it short (each artifact ≤ 1–2 pages unless it 
 JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cloud-provider-adaptor test      # expect: Tests run: N, Failures: 0
 JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -B package                               # expect: BUILD SUCCESS
 # manual (mock provider running):
-CPA_AK=cachecloud-web CPA_SK=dev sh cloud-provider-adaptor/script/cpa-curl.sh GET /v1/providers   # expect: 200, providers list
+CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/providers   # expect: 200, providers list
 # DB checks:
 #   mysql -e "select status, count(*) from cloud_provider_adaptor.cloud_operation group by status"
 ```
