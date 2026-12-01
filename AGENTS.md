@@ -1,0 +1,44 @@
+# AGENTS.md — CacheCloud
+
+Redis management platform (Standalone/Sentinel/Cluster). Java 8, Spring Boot 2.2.9, Maven multi-module. Docs, comments and UI are mostly Chinese — keep it that way.
+
+## Build
+
+- **JDK: use 8 (CI) or 11. JDK 17+ fails** at the `war` goal: `maven-war-plugin:2.2` is not pinned in any pom and cannot access `Properties.defaults` under strong encapsulation. `--add-opens` does not fix it (fails next on `java.text`).
+- Locally, default `java` is Temurin 21 (fails). JDK 11 works:
+  `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn clean package`
+- Full build from repo root: `mvn -B package` → `cachecloud-web/target/cachecloud-web.war` (also what CI runs, on JDK 1.8, on every push).
+- `cachecloud-web` depends on `cachecloud-custom` (`com.sohu.tv.custom:cachecloud-custom:1.0-SNAPSHOT`). Building/selecting `cachecloud-web` alone (`-pl`, `-rf :cachecloud-web`, `mvn spring-boot:run`) fails until you run `mvn install` at the root at least once.
+
+## There are no tests
+
+No `src/test` in any module, and surefire is hardcoded `<skipTests>true</skipTests>` in the root pom. Don't look for or try to run a single test; verification is "it compiles and packages". No linter/formatter config exists either.
+
+## Modules and extension points
+
+- `cachecloud-custom` — jar with the pluggable interfaces and their defaults: `LoginComponent`, `EmailComponent`, `WeChatComponent`, `ReportDataComponent`. Default impls are no-ops: they log `Please implement the … logic.` and return `true` (`DefaultReportDataComponent` is empty), so alerts/emails silently "succeed" unless overridden. They are registered in `DefaultCustomConfiguration` via `@ConditionalOnMissingBean`, so deployments override them by defining beans with the same names (`emailComponent`, `weChatComponent`, `loginComponent`, `reportDataComponent`). `spring.main.allow-bean-definition-overriding: true` in `application.yml` is what makes this work. The in-app wiki still says the defaults throw — stale.
+- `cachecloud-web` — the app (war, entry `com.sohu.cache.ApplicationStarter`). Both modules share the `com.sohu.cache` package, which is why the `@SpringBootApplication` scan in web picks up custom's beans.
+- `redis-ecs/script/` — host init / redis install shell scripts, copied to target machines by hand (not part of the Maven build).
+- Every Java package (both modules) has a `package-readme.md` beside its sources. Read the one for the package you are about to change before searching broadly: it maps classes to tables, callers, XML wiring and verified dead code / bugs.
+
+## Wiring (mostly XML, not autoconfigured)
+
+- `ApplicationStarter` does `@ImportResource("${spring.application.import}")` → `spring/spring.xml`, which imports the other `spring/spring-*.xml` files (quartz, mybatis, data, mvc, client-report, inspector).
+- MyBatis autoconfig is excluded. SQL lives in `resources/mapper/*.xml`, DAO interfaces are scanned from `com.sohu.cache.dao`, type aliases from `com.sohu.cache.entity` and `com.sohu.cache.task.entity` (`spring/spring-mybatis.xml`). Datasource bean `cacheCloudDB` comes from `configuration/DataSourceConfig.java` using `cachecloud.primary.*` properties.
+- Static assets are served from `classpath:assets/` and `classpath:static/img/` (`/assets/**`, `/img/**`) — not Spring's default `static/` location. The in-app wiki is markdown under `resources/static/wiki/` rendered with flexmark. Views are Freemarker templates `resources/templates/**/*.html` (`spring.freemarker.suffix: .html`); the 9 `templates/*.ftl` files are email bodies.
+- `src/main/resources` is Maven resource-filtered with default delimiters (`${...}`, `@...`): any expression matching a project/system property gets substituted at build time.
+
+## Running locally
+
+- Profiles: `application-{local,test,online,open}.yml`; `local` is the default. All use port 8080 (actuator on 8888).
+- Needs MySQL (`cachecloud_open` db, user `cachecloud-open`/`cachecloud-open` from `application-local.yml`) and Redis on `127.0.0.1:6379` (stores task-flow logs). Schema: `cachecloud-web/sql/3.3.sql` is the full current schema and seeds `admin`/`admin`; upgrades are `update X to Y.sql` files in the same dir.
+- After a root `mvn install`: `mvn spring-boot:run` inside `cachecloud-web`, or `java -jar cachecloud-web/target/cachecloud-web.war`. Login at `/manage/login`.
+- The default `local` profile is deliberately neutered: the current user resolves to `admin` without a cookie (`UserLoginStatusCookieServiceImpl`), and `EnvUtil.isDev` (true for `local*`/`test*`) makes the inspector job and the daily/alert/stat jobs return early — don't expect alerts, instance stats or cleanup to run locally. `app_user.password` is stored in plain text.
+
+## Docs that are stale (trust the poms and yml instead)
+
+`static/wiki/access/init.md` and `quickstart/index.md` mention a `-Ponline` Maven profile, `cachecloud-web-online.war`, port 9999, and `cachecloud-web/script/cachecloud-init.sh` — none of these exist. There are no Maven profiles; the artifact is always `cachecloud-web.war`; port is 8080; scripts are in `redis-ecs/script/`.
+
+## Conventions
+
+- Default branch is `main` (`master` is legacy). Commit messages are short lowercase sentences ("fix ssh bug"), not conventional commits.
