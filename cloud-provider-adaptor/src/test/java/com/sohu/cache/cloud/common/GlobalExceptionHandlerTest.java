@@ -1,5 +1,6 @@
 package com.sohu.cache.cloud.common;
 
+import com.sohu.cache.cloud.provider.ProviderException;
 import org.junit.Before;
 import org.junit.Test;
 import org.slf4j.MDC;
@@ -84,6 +85,17 @@ public class GlobalExceptionHandlerTest {
     }
 
     @Test
+    public void mapsProviderExceptionTo422WithStructuredPayload() throws Exception {
+        mockMvc.perform(get("/test/provider-error"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("PROVIDER_ERROR"))
+                .andExpect(jsonPath("$.data.providerCode").value("docker"))
+                .andExpect(jsonPath("$.data.providerErrorCode").value("ImageNotFound"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
     public void returnsOkEnvelopeWithRequestId() throws Exception {
         MDC.clear();
         mockMvc.perform(get("/test/ok"))
@@ -111,6 +123,11 @@ public class GlobalExceptionHandlerTest {
         @GetMapping("/test/boom")
         public ApiResponse<Void> boom() {
             throw new RuntimeException("secret-db-detail");
+        }
+
+        @GetMapping("/test/provider-error")
+        public ApiResponse<Void> providerError() {
+            throw new ProviderException("docker", "ImageNotFound", "镜像不存在", "req-1", false);
         }
 
         @GetMapping("/test/ok")

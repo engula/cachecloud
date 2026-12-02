@@ -1,0 +1,35 @@
+package com.sohu.cache.cloud.provider.model;
+
+import lombok.Data;
+import lombok.ToString;
+
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 归一化创建云主机请求（单可用区粒度；toString 排除 userData 以防密码泄露）
+ */
+@Data
+@ToString(exclude = "userData")
+public class RunVmRequest {
+    private String regionId;
+    private String zoneId;
+    private String instanceType;
+    private String imageId;
+    private String vpcId;
+    private String subnetId;
+    private String securityGroupId;
+    private int count = 1;
+    private String namePrefix;
+    private Integer systemDiskGb;
+    private Integer dataDiskGb;
+    private boolean assignPublicIp;
+    private String userData;
+    private String sshKeyPairName;
+    private String chargeType;
+    private String placementRole;
+    private String affinityGroup;
+    private String osType;
+    private List<Long> vmIds;
+    private Map<String, String> tags;
+}

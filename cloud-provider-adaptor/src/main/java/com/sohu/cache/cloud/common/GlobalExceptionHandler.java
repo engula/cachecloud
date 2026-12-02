@@ -1,5 +1,6 @@
 package com.sohu.cache.cloud.common;
 
+import com.sohu.cache.cloud.provider.ProviderException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -16,7 +17,9 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import javax.validation.ConstraintViolation;
 import javax.validation.ConstraintViolationException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 全局异常处理器，将业务异常、参数校验异常与未知异常统一封装为 ApiResponse
@@ -73,6 +76,18 @@ public class GlobalExceptionHandler {
         ErrorCode code = ex.getCode() == null ? ErrorCode.INTERNAL_ERROR : ex.getCode();
         return ResponseEntity.status(code.getHttpStatus())
                 .body(ApiResponse.error(code, ex.getMessage(), ex.getData()));
+    }
+
+    @ExceptionHandler(ProviderException.class)
+    public ResponseEntity<ApiResponse<Map<String, Object>>> handleProviderException(ProviderException ex) {
+        Map<String, Object> payload = new LinkedHashMap<String, Object>();
+        payload.put("providerCode", ex.getProviderCode());
+        payload.put("providerErrorCode", ex.getProviderErrorCode());
+        payload.put("providerMessage", ex.getProviderMessage());
+        payload.put("providerRequestId", ex.getProviderRequestId());
+        String msg = ex.getProviderMessage() == null ? "云厂商调用失败" : ex.getProviderMessage();
+        return ResponseEntity.status(ErrorCode.PROVIDER_ERROR.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.PROVIDER_ERROR, msg, payload));
     }
 
     @ExceptionHandler(Exception.class)
