@@ -35,12 +35,15 @@ public class StartupValidatorOnlineHardeningTest {
             root = yaml.load(is);
         }
         Map<String, Object> server = (Map<String, Object>) root.get("server");
+        Map<String, Object> management = (Map<String, Object>) root.get("management");
+        Map<String, Object> mgmtServer = (Map<String, Object>) management.get("server");
         Map<String, Object> cpa = (Map<String, Object>) root.get("cpa");
         Map<String, Object> docker = (Map<String, Object>) cpa.get("docker");
         Map<String, Object> mockCfg = (Map<String, Object>) cpa.get("mock");
         Map<String, Object> network = (Map<String, Object>) cpa.get("network");
 
         assertThat(server.get("address")).isEqualTo("127.0.0.1");
+        assertThat(mgmtServer.get("address")).isEqualTo("127.0.0.1");
         assertThat(docker.get("enabled")).isEqualTo(Boolean.FALSE);
         assertThat(mockCfg.get("enabled")).isEqualTo(Boolean.FALSE);
         assertThat(network.get("enforce-mode")).isEqualTo("strict");

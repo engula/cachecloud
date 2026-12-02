@@ -9,4 +9,5 @@
 - `PageResult<T>` — 统一分页数据结构 `{total, page, size, items}`。
 - `GlobalExceptionHandler` — `@RestControllerAdvice`，将参数校验、JSON 解析、`CpaException`、`ProviderException`（422 `PROVIDER_ERROR`，携带 `{providerCode, providerErrorCode, providerMessage, providerRequestId, throttling}`）、`AsyncRequestTimeoutException`（503 兜底）及未捕获异常映射为标准 `ApiResponse`（500 不向客户端透传内部异常细节）。
 - `RequestIdFilter` — `OncePerRequestFilter`（顺序 `HIGHEST_PRECEDENCE + 20`，位于 `HmacAuthFilter` 之后），生成或透传 `X-Request-Id` 并写入响应头及 MDC（`requestId`、`cpaClient`）。
-- `SecretMaskingConverter` — Logback `MessageConverter`（通过 `logback-spring.xml` 注册为 `%maskedMsg`），对所有日志消息中的密钥字段、签名/鉴权头、云厂商 AK 前缀及 PEM 私钥块进行统一脱敏。
+- `SecretMaskingConverter` — Logback `MessageConverter`（通过 `logback-spring.xml` 注册为 `%maskedMsg`），对所有日志消息中的密钥字段（JSON、带引号/无引号键值对、SigV4 `Signature`、敏感环境变量）、签名/鉴权头、云厂商 AK 前缀及 PEM 私钥块进行统一脱敏。
+- `SecretMaskingThrowableConverter` — Logback `ExtendedThrowableProxyConverter`（通过 `logback-spring.xml` 注册为 `%maskedEx`），对异常消息及嵌套 cause 堆栈复用 `SecretMaskingConverter.mask(...)` 进行脱敏，杜绝异常路径泄漏密钥。

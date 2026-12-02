@@ -4,9 +4,11 @@
 
     <conversionRule conversionWord="maskedMsg"
                     converterClass="com.sohu.cache.cloud.common.SecretMaskingConverter"/>
+    <conversionRule conversionWord="maskedEx"
+                    converterClass="com.sohu.cache.cloud.common.SecretMaskingThrowableConverter"/>
 
     <property name="CPA_LOG_PATTERN"
-              value="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [reqId=%X{requestId:-}] [client=%X{cpaClient:-}] %logger{36} - %maskedMsg%n"/>
+              value="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [reqId=%X{requestId:-}] [client=%X{cpaClient:-}] %logger{36} - %maskedMsg%n%maskedEx"/>
 
     <springProfile name="!test &amp; !online">
         <appender name="console" class="ch.qos.logback.core.ConsoleAppender">

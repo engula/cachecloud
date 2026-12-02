@@ -51,4 +51,4 @@ AWS（Amazon Web Services）EC2 / VPC / STS 云厂商后端实现（设计文档
    - `GET /v1/credentials/{id}/regions/us-east-1/specs?zoneId=us-east-1a`
    - `GET /v1/credentials/{id}/regions/us-east-1/images?osType=ubuntu`
    - `POST /v1/vpcs/sync` 与 `POST /v1/subnets/sync`（确认 `managed=0` 纳管）
-3. 在与宿主机同 VPC 的测试子网执行 `POST /v1/vms/estimate` → `POST /v1/vms`（`count=1`，最小合规机型 `m6i.large` 或 `t3.medium`）→ 长轮询 `GET /v1/operations/{opId}?waitSeconds=30` 直至 `SUCCEEDED` → 验证宿主机 SSH 端口连通 → `POST /v1/vms/{vmId}/delete` 完成销毁并确认实例进入 `TERMINATED`。
+3. 在与宿主机同 VPC 的测试子网执行 `POST /v1/vms/estimate` → `POST /v1/vms`（`count=1`，最小合规机型 `m6i.large` 或 `t3.medium`）→ 长轮询 `GET /v1/operations/{opId}?waitSeconds=30` 直至 `SUCCESS` → 验证宿主机 SSH 端口连通 → `POST /v1/vms/{vmId}/delete` 完成销毁并确认实例进入 `TERMINATED`。

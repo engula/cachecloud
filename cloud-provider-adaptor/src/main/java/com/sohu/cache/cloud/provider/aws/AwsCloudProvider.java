@@ -377,12 +377,25 @@ public class AwsCloudProvider implements CloudProvider {
                 sgId = existingSg.groupId();
                 collectExistingIngressRules(existingSg, existingRules);
             } else {
-                CreateSecurityGroupResponse created = ec2.createSecurityGroup(CreateSecurityGroupRequest.builder()
-                        .vpcId(vpcId)
-                        .groupName(sgName)
-                        .description("CacheCloud Redis managed security group")
-                        .build());
-                sgId = created == null ? null : created.groupId();
+                try {
+                    CreateSecurityGroupResponse created = ec2.createSecurityGroup(CreateSecurityGroupRequest.builder()
+                            .vpcId(vpcId)
+                            .groupName(sgName)
+                            .description("CacheCloud Redis managed security group")
+                            .build());
+                    sgId = created == null ? null : created.groupId();
+                } catch (Ec2Exception ex) {
+                    String errCode = ex.awsErrorDetails() == null ? null : ex.awsErrorDetails().errorCode();
+                    if ("InvalidGroup.Duplicate".equals(errCode)) {
+                        SecurityGroup raced = findSecurityGroup(ec2, vpcId, sgName);
+                        sgId = raced == null ? null : raced.groupId();
+                        if (raced != null) {
+                            collectExistingIngressRules(raced, existingRules);
+                        }
+                    } else {
+                        throw ex;
+                    }
+                }
             }
             if (isBlank(sgId)) {
                 throw new ProviderException(CODE, "SecurityGroupCreateFailed", "未能获取或创建 AWS 安全组 ID");
@@ -405,10 +418,7 @@ public class AwsCloudProvider implements CloudProvider {
                 }
             }
             if (!toAuthorize.isEmpty()) {
-                ec2.authorizeSecurityGroupIngress(AuthorizeSecurityGroupIngressRequest.builder()
-                        .groupId(sgId)
-                        .ipPermissions(toAuthorize)
-                        .build());
+                authorizeIngressIdempotently(ec2, sgId, toAuthorize);
             }
             return sgId;
         });
@@ -461,18 +471,12 @@ public class AwsCloudProvider implements CloudProvider {
                     : new ArrayList<String>(filter.getPrivateIps());
 
             Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
-            if (instanceIds.size() > BATCH_SIZE) {
-                for (int i = 0; i < instanceIds.size(); i += BATCH_SIZE) {
-                    List<String> sub = instanceIds.subList(i, Math.min(instanceIds.size(), i + BATCH_SIZE));
-                    queryInstancesBatch(ec2, filter, sub, privateIps, merged);
+            List<List<String>> idChunks = chunkList(instanceIds, BATCH_SIZE);
+            List<List<String>> ipChunks = chunkList(privateIps, BATCH_SIZE);
+            for (List<String> idChunk : idChunks) {
+                for (List<String> ipChunk : ipChunks) {
+                    queryInstancesBatch(ec2, filter, idChunk, ipChunk, merged);
                 }
-            } else if (privateIps.size() > BATCH_SIZE) {
-                for (int i = 0; i < privateIps.size(); i += BATCH_SIZE) {
-                    List<String> sub = privateIps.subList(i, Math.min(privateIps.size(), i + BATCH_SIZE));
-                    queryInstancesBatch(ec2, filter, instanceIds, sub, merged);
-                }
-            } else {
-                queryInstancesBatch(ec2, filter, instanceIds, privateIps, merged);
             }
             return new ArrayList<VmInstance>(merged.values());
         });
@@ -598,7 +602,10 @@ public class AwsCloudProvider implements CloudProvider {
 
         List<BlockDeviceMapping> bdms = new ArrayList<BlockDeviceMapping>();
         if (request.getSystemDiskGb() != null && request.getSystemDiskGb() > 0) {
-            String rootDev = "ubuntu".equalsIgnoreCase(request.getOsType()) ? "/dev/sda1" : "/dev/xvda";
+            String osLower = request.getOsType() == null ? "" : request.getOsType().trim().toLowerCase(Locale.ROOT);
+            String rootDev = ("ubuntu".equals(osLower) || "debian".equals(osLower)
+                    || "centos".equals(osLower) || "rocky".equals(osLower))
+                    ? "/dev/sda1" : "/dev/xvda";
             bdms.add(BlockDeviceMapping.builder()
                     .deviceName(rootDev)
                     .ebs(EbsBlockDevice.builder()
@@ -664,14 +671,16 @@ public class AwsCloudProvider implements CloudProvider {
                     filters.add(Filter.builder().name("availability-zone").values(filter.getZoneId().trim()).build());
                 }
             }
+            // 按设计 §3.9/§3.10 使用 instance-id Filter 而非顶层 InstanceIds：
+            // 批量轮询包含已彻底消失的 DELETE_VM 实例时不会触发整批 InvalidInstanceID.NotFound，且兼容 nextToken 分页
+            if (instanceIds != null && !instanceIds.isEmpty()) {
+                filters.add(Filter.builder().name("instance-id").values(instanceIds).build());
+            }
             if (privateIps != null && !privateIps.isEmpty()) {
                 filters.add(Filter.builder().name("private-ip-address").values(privateIps).build());
             }
 
             DescribeInstancesRequest.Builder builder = DescribeInstancesRequest.builder();
-            if (instanceIds != null && !instanceIds.isEmpty()) {
-                builder.instanceIds(instanceIds);
-            }
             if (!filters.isEmpty()) {
                 builder.filters(filters);
             }
@@ -857,10 +866,53 @@ public class AwsCloudProvider implements CloudProvider {
                 || (!isBlank(localSha256) && norm.equals(localSha256.toLowerCase(Locale.ROOT)));
     }
 
+    private void authorizeIngressIdempotently(Ec2Client ec2, String sgId, List<IpPermission> permissions) {
+        try {
+            ec2.authorizeSecurityGroupIngress(AuthorizeSecurityGroupIngressRequest.builder()
+                    .groupId(sgId)
+                    .ipPermissions(permissions)
+                    .build());
+        } catch (Ec2Exception ex) {
+            String errCode = ex.awsErrorDetails() == null ? null : ex.awsErrorDetails().errorCode();
+            if (!"InvalidPermission.Duplicate".equals(errCode)) {
+                throw ex;
+            }
+            // 并发或已有规则导致整批冲突时退回逐条幂等授权，忽略单条 Duplicate
+            for (IpPermission perm : permissions) {
+                try {
+                    ec2.authorizeSecurityGroupIngress(AuthorizeSecurityGroupIngressRequest.builder()
+                            .groupId(sgId)
+                            .ipPermissions(perm)
+                            .build());
+                } catch (Ec2Exception singleEx) {
+                    String singleCode = singleEx.awsErrorDetails() == null ? null : singleEx.awsErrorDetails().errorCode();
+                    if (!"InvalidPermission.Duplicate".equals(singleCode)) {
+                        throw singleEx;
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<List<String>> chunkList(List<String> items, int chunkSize) {
+        if (items == null || items.isEmpty()) {
+            return Collections.singletonList(Collections.<String>emptyList());
+        }
+        List<List<String>> chunks = new ArrayList<List<String>>();
+        for (int i = 0; i < items.size(); i += chunkSize) {
+            chunks.add(items.subList(i, Math.min(items.size(), i + chunkSize)));
+        }
+        return chunks;
+    }
+
     private static String ruleKey(String protocol, Integer fromPort, Integer toPort, String cidr) {
-        return (protocol == null ? "" : protocol.trim().toLowerCase(Locale.ROOT))
-                + "|" + (fromPort == null ? "" : fromPort)
-                + "|" + (toPort == null ? "" : toPort)
+        String normProto = protocol == null ? "" : protocol.trim().toLowerCase(Locale.ROOT);
+        boolean allTraffic = "-1".equals(normProto) || "all".equals(normProto);
+        String fromStr = (allTraffic || fromPort == null || fromPort < 0) ? "" : String.valueOf(fromPort);
+        String toStr = (allTraffic || toPort == null || toPort < 0) ? "" : String.valueOf(toPort);
+        return normProto
+                + "|" + fromStr
+                + "|" + toStr
                 + "|" + (cidr == null ? "" : cidr.trim());
     }
 

@@ -7,20 +7,30 @@ import java.util.regex.Pattern;
 
 /**
  * Logback 日志脱敏转换器（M6.5 / 设计 §10）：
- * 在所有日志输出前对密钥字段（accessKeySecret、secretKey、securityToken、sshPassword、userData、
- * X-CPA-Signature、Authorization、encryptKey）、云厂商 AK 前缀（AKIA/ASIA/LTAI/STS.）及 PEM 私钥块进行统一脱敏。
+ * 在所有日志输出前对密钥字段（JSON、带引号或无引号键值对、HTTP Header、AWS SigV4 Signature、敏感环境变量）、
+ * 云厂商 AK 前缀（AKIA/ASIA/LTAI/STS.）及 PEM 私钥块进行统一脱敏。
  */
 public class SecretMaskingConverter extends MessageConverter {
 
     private static final String REDACTED = "***REDACTED***";
 
+    private static final String SECRET_KEY_NAMES =
+            "accessKeySecret|secretKey|securityToken|sessionToken|sshPassword|sshPrivateKey"
+                    + "|encryptKey|userData|x-cpa-signature|authorization|signature"
+                    + "|CPA_CREDENTIAL_ENCRYPT_KEY|CPA_CLIENT_CACHECLOUD_WEB_SECRET"
+                    + "|CPA_BOOTSTRAP_SSH_PASSWORD|CPA_DB_PASSWORD";
+
     /** JSON 字符串形式："accessKeySecret": "..." */
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
-            "(?i)(\"(?:accessKeySecret|secretKey|securityToken|sessionToken|sshPassword|sshPrivateKey|encryptKey|userData|x-cpa-signature|authorization)\"\\s*:\\s*\")([^\"]*)(\")");
+            "(?i)(\"(?:" + SECRET_KEY_NAMES + ")\"\\s*:\\s*\")([^\"]*)(\")");
 
-    /** 键值对 / HTTP Header 形式：accessKeySecret=xxx 或 Authorization: Bearer xxx */
+    /** 带引号的键值对形式：accessKeySecret='...' 或 sshPassword="..." */
+    private static final Pattern QUOTED_KV_SECRET_PATTERN = Pattern.compile(
+            "(?i)((?:" + SECRET_KEY_NAMES + ")\\s*[=:]\\s*)(['\"])([^'\"]*)(\\2)");
+
+    /** 无引号键值对 / HTTP Header 形式：accessKeySecret=xxx、Authorization: Bearer xxx 或 SigV4 Signature=xxx */
     private static final Pattern KV_SECRET_PATTERN = Pattern.compile(
-            "(?i)((?:accessKeySecret|secretKey|securityToken|sessionToken|sshPassword|sshPrivateKey|encryptKey|userData|X-CPA-Signature|Authorization|CPA_CREDENTIAL_ENCRYPT_KEY)\\s*[=:]\\s*)(?:Bearer\\s+|Basic\\s+)?([^\\s,;}\\]&\"']+)");
+            "(?i)((?:" + SECRET_KEY_NAMES + ")\\s*[=:]\\s*)(?:Bearer\\s+|Basic\\s+)?([^\\s,;}\\]&\"']+)");
 
     /** AWS / Aliyun AccessKeyId 特征串 */
     private static final Pattern CLOUD_AK_PATTERN = Pattern.compile(
@@ -42,6 +52,7 @@ public class SecretMaskingConverter extends MessageConverter {
         }
         String result = PEM_PRIVATE_KEY_PATTERN.matcher(message).replaceAll("***REDACTED_PRIVATE_KEY***");
         result = JSON_SECRET_PATTERN.matcher(result).replaceAll("$1" + REDACTED + "$3");
+        result = QUOTED_KV_SECRET_PATTERN.matcher(result).replaceAll("$1$2" + REDACTED + "$4");
         result = KV_SECRET_PATTERN.matcher(result).replaceAll("$1" + REDACTED);
         result = CLOUD_AK_PATTERN.matcher(result).replaceAll("***REDACTED_AK***");
         return result;

@@ -1,6 +1,7 @@
 package com.sohu.cache.cloud.common;
 
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
 import org.junit.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -8,12 +9,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * SecretMaskingConverter 单元测试：验证 JSON、KV、Header、云厂商 AK 与 PEM 私钥均被脱敏且正常日志不受影响
+ * SecretMaskingConverter 与 SecretMaskingThrowableConverter 单元测试：
+ * 验证 JSON、带引号/无引号键值对、SigV4 Header、云厂商 AK、PEM 私钥与异常堆栈均被脱敏且正常日志不受影响
  */
 public class SecretMaskingConverterTest {
 
     @Test
-    public void redactsJsonKvHeaderCloudKeysAndPemPrivateKeys() {
+    public void redactsJsonQuotedAndUnquotedKvHeaderSigV4CloudKeysAndPemPrivateKeys() {
         String fakeAwsAk = "AKIA" + "0123456789ABCDEF";
         String fakeAwsSts = "ASIA" + "FEDCBA9876543210";
         String fakeAliAk = "LTAI" + "5tUnitTestKey123456";
@@ -27,13 +29,24 @@ public class SecretMaskingConverterTest {
                 .contains("\"name\":\"prod-cred\"")
                 .contains("***REDACTED***");
 
-        String kv = "X-CPA-Signature: deadbeef0123, Authorization: Bearer jwt.token.body, sshPassword=my-pass-99, encryptKey=base64key==";
+        String quotedKv = "Cred{accessKeySecret='quoted-sec-1', sshPassword=\"quoted-pw-2\", name='ok'}";
+        String maskedQuoted = SecretMaskingConverter.mask(quotedKv);
+        assertThat(maskedQuoted)
+                .doesNotContain("quoted-sec-1")
+                .doesNotContain("quoted-pw-2")
+                .contains("name='ok'")
+                .contains("accessKeySecret='***REDACTED***'")
+                .contains("sshPassword=\"***REDACTED***\"");
+
+        String kv = "X-CPA-Signature: deadbeef0123, Authorization: AWS4-HMAC-SHA256 Credential=test, Signature=sigv4hex9988, "
+                + "sshPassword=my-pass-99, encryptKey=base64key==, CPA_CLIENT_CACHECLOUD_WEB_SECRET=env-hmac-77";
         String maskedKv = SecretMaskingConverter.mask(kv);
         assertThat(maskedKv)
                 .doesNotContain("deadbeef0123")
-                .doesNotContain("jwt.token.body")
+                .doesNotContain("sigv4hex9988")
                 .doesNotContain("my-pass-99")
-                .doesNotContain("base64key==");
+                .doesNotContain("base64key==")
+                .doesNotContain("env-hmac-77");
 
         String cloudKeys = "aws=" + fakeAwsAk + " sts=" + fakeAwsSts + " ali=" + fakeAliAk;
         String maskedKeys = SecretMaskingConverter.mask(cloudKeys);
@@ -52,7 +65,7 @@ public class SecretMaskingConverterTest {
     }
 
     @Test
-    public void preservesNormalOperationalLogMessagesAndConvertsLoggingEvent() {
+    public void preservesNormalOperationalLogMessagesAndMasksThrowableStacks() {
         String normal = "POST /v1/vms requestId=req-123 instanceId=i-0abc12345 status=RUNNING vpcId=vpc-12345";
         assertThat(SecretMaskingConverter.mask(normal)).isEqualTo(normal);
         assertThat(SecretMaskingConverter.mask(null)).isNull();
@@ -65,5 +78,19 @@ public class SecretMaskingConverterTest {
                 .doesNotContain("top-secret-xyz")
                 .contains("secretKey=***REDACTED***")
                 .contains("retry=1");
+
+        // 异常堆栈及嵌套 cause 脱敏
+        String fakeAwsAk = "AKIA" + "9988776655443322";
+        IllegalStateException root = new IllegalStateException("SDK failed for " + fakeAwsAk + " accessKeySecret='leak-in-cause'");
+        RuntimeException outer = new RuntimeException("request failed X-CPA-Signature: leak-sig-001", root);
+        SecretMaskingThrowableConverter exConverter = new SecretMaskingThrowableConverter();
+        exConverter.start();
+        String rendered = exConverter.throwableProxyToString(new ThrowableProxy(outer));
+        assertThat(rendered)
+                .doesNotContain(fakeAwsAk)
+                .doesNotContain("leak-in-cause")
+                .doesNotContain("leak-sig-001")
+                .contains("***REDACTED***")
+                .contains("***REDACTED_AK***");
     }
 }

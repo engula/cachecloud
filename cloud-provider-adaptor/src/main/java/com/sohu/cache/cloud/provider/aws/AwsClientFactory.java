@@ -12,7 +12,6 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.ec2.Ec2Client;
@@ -164,7 +163,8 @@ public class AwsClientFactory {
         int defaultDuration = properties.getCredential().getDefaultRoleDurationSeconds() > 0
                 ? properties.getCredential().getDefaultRoleDurationSeconds()
                 : DEFAULT_ROLE_DURATION_SECONDS;
-        int duration = credential.getRoleSessionDurationSeconds() == null
+        int duration = (credential.getRoleSessionDurationSeconds() == null
+                || credential.getRoleSessionDurationSeconds() <= 0)
                 ? defaultDuration
                 : credential.getRoleSessionDurationSeconds();
         AssumeRoleRequest.Builder builder = AssumeRoleRequest.builder()
@@ -217,7 +217,7 @@ public class AwsClientFactory {
         return Ec2Client.builder()
                 .region(Region.of(regionId))
                 .credentialsProvider(provider)
-                .httpClient(buildHttpClient())
+                .httpClientBuilder(buildHttpClientBuilder())
                 .build();
     }
 
@@ -225,17 +225,16 @@ public class AwsClientFactory {
         return StsClient.builder()
                 .region(Region.of(stsRegion()))
                 .credentialsProvider(provider)
-                .httpClient(buildHttpClient())
+                .httpClientBuilder(buildHttpClientBuilder())
                 .build();
     }
 
-    private SdkHttpClient buildHttpClient() {
+    private UrlConnectionHttpClient.Builder buildHttpClientBuilder() {
         int timeoutMs = properties.getProvider().getDefaultTimeoutMs();
         Duration d = Duration.ofMillis(timeoutMs > 0 ? timeoutMs : 20000);
         return UrlConnectionHttpClient.builder()
                 .connectionTimeout(d)
-                .socketTimeout(d)
-                .build();
+                .socketTimeout(d);
     }
 
     private static void requireCredential(CloudCredential credential) {

@@ -1,6 +1,10 @@
 server:
   address: 127.0.0.1
 
+management:
+  server:
+    address: 127.0.0.1
+
 cpa:
   docker:
     enabled: false

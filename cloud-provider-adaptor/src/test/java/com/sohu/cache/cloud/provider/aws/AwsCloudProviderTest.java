@@ -219,12 +219,22 @@ public class AwsCloudProviderTest {
         verify(ec2Client).authorizeSecurityGroupIngress(authCap.capture());
         assertThat(authCap.getValue().ipPermissions()).hasSize(2);
 
-        // 2. 新建安全组分支
+        // 2. 新建安全组分支（含 InvalidGroup.Duplicate 并发竞态回退 + InvalidPermission.Duplicate 批授权回退逐条幂等）
         when(ec2Client.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
-                .thenReturn(DescribeSecurityGroupsResponse.builder().securityGroups(Collections.<SecurityGroup>emptyList()).build());
+                .thenReturn(DescribeSecurityGroupsResponse.builder().securityGroups(Collections.<SecurityGroup>emptyList()).build())
+                .thenReturn(DescribeSecurityGroupsResponse.builder().securityGroups(
+                        SecurityGroup.builder().groupId("sg-aws-raced").groupName("cachecloud-redis-sg")
+                                .ipPermissions(Collections.singletonList(IpPermission.builder()
+                                        .ipProtocol("-1").fromPort(-1).toPort(-1)
+                                        .ipRanges(IpRange.builder().cidrIp("10.0.1.0/24").build()).build()))
+                                .build()).build());
         when(ec2Client.createSecurityGroup(any(CreateSecurityGroupRequest.class)))
-                .thenReturn(CreateSecurityGroupResponse.builder().groupId("sg-aws-new").build());
-        assertThat(provider.ensureSecurityGroup(cred, "us-east-1", "vpc-aws-1", sgSpec)).isEqualTo("sg-aws-new");
+                .thenThrow(ec2Exception("InvalidGroup.Duplicate", "Already exists", 400));
+        when(ec2Client.authorizeSecurityGroupIngress(any(AuthorizeSecurityGroupIngressRequest.class)))
+                .thenThrow(ec2Exception("InvalidPermission.Duplicate", "Rule already exists", 400))
+                .thenThrow(ec2Exception("InvalidPermission.Duplicate", "Rule already exists", 400))
+                .thenReturn(null);
+        assertThat(provider.ensureSecurityGroup(cred, "us-east-1", "vpc-aws-1", sgSpec)).isEqualTo("sg-aws-raced");
         verify(ec2Client).createSecurityGroup(any(CreateSecurityGroupRequest.class));
 
         // 3. SSH 密钥对：同名不同指纹 -> 派生版本后缀导入
@@ -386,7 +396,13 @@ public class AwsCloudProviderTest {
         filter.setPlacementRole("PRIMARY");
         List<VmInstance> result = provider.listInstances(cred, "us-east-1", filter);
         assertThat(result).extracting(VmInstance::getInstanceId).containsExactly("i-chunk-0");
-        verify(ec2Client, times(2)).describeInstances(any(DescribeInstancesRequest.class));
+        ArgumentCaptor<DescribeInstancesRequest> descCap = ArgumentCaptor.forClass(DescribeInstancesRequest.class);
+        verify(ec2Client, times(2)).describeInstances(descCap.capture());
+        // 严格按 §3.9/§3.10 使用 instance-id Filter 而非顶层 instanceIds，避免单实例消失拖垮整批轮询
+        for (DescribeInstancesRequest sent : descCap.getAllValues()) {
+            assertThat(sent.instanceIds()).isEmpty();
+            assertThat(sent.filters()).anyMatch(f -> "instance-id".equals(f.name()) && !f.values().isEmpty());
+        }
 
         // InvalidInstanceID.NotFound -> getInstance 返回 null
         when(ec2Client.describeInstances(any(DescribeInstancesRequest.class)))
