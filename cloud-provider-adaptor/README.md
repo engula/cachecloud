@@ -54,10 +54,10 @@ java -jar cloud-provider-adaptor/target/cloud-provider-adaptor.jar \
 |---|---|
 | `GET /v1/credentials` | 凭证脱敏分页列表（含 `expiresSoon` 标记） |
 | `GET /v1/credentials/{id}` | 凭证详情（仅返回脱敏摘要） |
-| `POST /v1/credentials` | 新增凭证（支持 `AK_SK`、`STS_TOKEN`、`ASSUME_ROLE`、`RUNTIME_IDENTITY`；`ASSUME_ROLE` 仅本次返回 `generatedExternalId`） |
+| `POST /v1/credentials` | 新增凭证（支持 `AK_SK`、`STS_TOKEN`、`ASSUME_ROLE`、`RUNTIME_IDENTITY`；`ASSUME_ROLE` 仅本次返回 `externalId`） |
 | `PUT /v1/credentials/{id}` | 更新名称/描述/STS 令牌或轮换密文（轮换后自动驱逐 SDK 客户端缓存与元数据缓存） |
-| `POST /v1/credentials/{id}/verify` | 实时调用云端验证凭证有效性并返回 `{valid, accountId, userId, arn}` |
-| `POST /v1/credentials/{id}/reset` | 一键重置凭证（清空敏感密文并置为 `DISABLED`，释放旧密钥轮换空间） |
+| `POST /v1/credentials/{id}/verify` | 实时调用云端验证凭证有效性并返回 `{ok, identity, message}` |
+| `POST /v1/credentials/{id}/reset` | 强制驱逐该凭证缓存的云 SDK 客户端与元数据缓存（用于角色权限/会话变更后即时刷新） |
 | `GET /v1/credentials/{id}/assume-role-template` | 生成 AWS IAM / 阿里云 RAM 最小权限策略与含 `sts:ExternalId` 的信任策略模板 |
 | `DELETE /v1/credentials/{id}` | 删除凭证（仍被活跃云主机或 VPC 引用时返回 409） |
 
@@ -73,7 +73,7 @@ CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-cu
 | `GET /v1/providers` | 已启用云厂商列表 |
 | `GET /v1/credentials/{id}/regions` | 区域列表（TTL 缓存） |
 | `GET /v1/credentials/{id}/regions/{regionId}/zones` | 可用区列表 |
-| `GET /v1/credentials/{id}/regions/{regionId}/instance-types` | 规格目录（融合 `VmRules` `eligible` 判定与 `price-table.json` 月度单价，支持 `zoneId`、`eligibleOnly`、`minVcpu`、`minMemoryGb`） |
+| `GET /v1/credentials/{id}/regions/{regionId}/specs` | 规格目录（融合 `VmRules` `eligible` 判定与 `price-table.json` 月度单价，支持 `zoneId` 过滤） |
 | `GET /v1/credentials/{id}/regions/{regionId}/images` | 镜像列表（支持 `osType` 过滤） |
 | `POST /v1/prices/reload` | 热加载 `price-table.json` |
 | `GET /v1/launch-settings?credentialId=&regionId=&roleScope=` | 查询运行期默认启动设置与合并后的 `effective` 视图（`DATA/SENTINEL → DEFAULT → YAML`） |
@@ -82,7 +82,7 @@ CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-cu
 ```bash
 # 查询规格目录并热加载价格表
 CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh \
-  GET "/v1/credentials/1/regions/local/instance-types?eligibleOnly=true"
+  GET "/v1/credentials/1/regions/local/specs?zoneId=devnet-1"
 CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh POST /v1/prices/reload
 ```
 
@@ -106,11 +106,11 @@ CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-cu
 |---|---|
 | `POST /v1/vms/estimate` | 启动前估算：返回推荐/校验后规格、可用区槽位分配 `zoneAssignments`（含 `placementRole`）及 `projectedMonthlyCost` |
 | `POST /v1/vms` | 异步创建云主机（202），支持 `zonePlan` 主从跨区亲和与多组 `runInstances`（部分失败保留已创建实例） |
-| `GET /v1/vms` / `GET /v1/vms/{id}?refresh=false` / `GET /v1/vms/by-ip?ip=` | 分页（支持 `zoneId`、`placementRole`、`status`、`hostPoolStatus`）、详情与按内网 IP 查询 |
+| `GET /v1/vms` / `GET /v1/vms/{id}?refresh=false` / `GET /v1/vms/by-ip/{ip}` | 分页（支持 `zoneId`、`placementRole`、`status`、`hostPoolStatus`）、详情与按内网 IP 查询 |
 | `POST /v1/vms/sync` | 从云端同步实例状态并纳管外部实例（`managed=0`） |
 | `POST /v1/vms/{id}/{start,stop,reboot}` | 异步启停与重启（202） |
-| `DELETE /v1/vms/{id}?force=false&releaseDisks=true` | 异步销毁（`managed=0` 拒绝；`hostPoolStatus=REGISTERED` 需 `force=true`） |
-| `PATCH /v1/vms/{id}/host-pool` | 回写 CacheCloud 主机池注册状态（`REGISTERED` / `REMOVED`） |
+| `POST /v1/vms/{id}/delete` | 异步销毁（请求体 `{force, releaseDisks}`；`managed=0` 拒绝；`hostPoolStatus=REGISTERED` 需 `force=true`） |
+| `PUT /v1/vms/{id}/host-pool` | 回写 CacheCloud 主机池注册状态（`REGISTERED` / `REMOVED`） |
 
 ### 5. 异步操作与长轮询（`/v1/operations`）
 | 方法与路径 | 说明 |
