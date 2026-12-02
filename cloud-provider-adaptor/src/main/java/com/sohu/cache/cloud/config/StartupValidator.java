@@ -1,8 +1,10 @@
 package com.sohu.cache.cloud.config;
 
 import com.sohu.cache.cloud.security.ClientKey;
+import com.sohu.cache.cloud.vm.NetworkGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.core.annotation.Order;
@@ -26,10 +28,17 @@ public class StartupValidator implements ApplicationRunner {
 
     private final CpaProperties properties;
     private final Environment environment;
+    private final NetworkGuard networkGuard;
 
-    public StartupValidator(CpaProperties properties, Environment environment) {
+    @Autowired
+    public StartupValidator(CpaProperties properties, Environment environment, NetworkGuard networkGuard) {
         this.properties = properties;
         this.environment = environment;
+        this.networkGuard = networkGuard;
+    }
+
+    public StartupValidator(CpaProperties properties, Environment environment) {
+        this(properties, environment, null);
     }
 
     @Override
@@ -137,12 +146,17 @@ public class StartupValidator implements ApplicationRunner {
             return;
         }
         CpaProperties.Home home = network.getHome();
+        boolean localProvider = home != null
+                && ("docker".equalsIgnoreCase(home.getProviderCode()) || "mock".equalsIgnoreCase(home.getProviderCode()));
         if (home == null
                 || isBlank(home.getProviderCode())
                 || isBlank(home.getRegionId())
                 || isBlank(home.getVpcId())
-                || isBlank(home.getPrivateIp())) {
+                || (!localProvider && isBlank(home.getPrivateIp()))) {
             throw new IllegalStateException("cpa.network.enforce-mode=strict 时必须完整配置 cpa.network.home (provider-code/region-id/vpc-id/private-ip)");
+        }
+        if (networkGuard != null) {
+            networkGuard.verifyStartupHomeNetwork();
         }
     }
 

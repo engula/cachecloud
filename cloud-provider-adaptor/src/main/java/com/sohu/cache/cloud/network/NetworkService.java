@@ -23,6 +23,7 @@ import com.sohu.cache.cloud.provider.docker.DockerCloudProvider;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
 import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.Vpc;
+import com.sohu.cache.cloud.vm.NetworkGuard;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -47,6 +48,7 @@ public class NetworkService {
     private final CredentialService credentialService;
     private final CloudProviderRegistry providerRegistry;
     private final OperationService operationService;
+    private final NetworkGuard networkGuard;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
@@ -54,12 +56,22 @@ public class NetworkService {
                           CloudSubnetDao subnetDao,
                           CredentialService credentialService,
                           CloudProviderRegistry providerRegistry,
-                          OperationService operationService) {
+                          OperationService operationService,
+                          NetworkGuard networkGuard) {
         this.vpcDao = vpcDao;
         this.subnetDao = subnetDao;
         this.credentialService = credentialService;
         this.providerRegistry = providerRegistry;
         this.operationService = operationService;
+        this.networkGuard = networkGuard;
+    }
+
+    public NetworkService(CloudVpcDao vpcDao,
+                          CloudSubnetDao subnetDao,
+                          CredentialService credentialService,
+                          CloudProviderRegistry providerRegistry,
+                          OperationService operationService) {
+        this(vpcDao, subnetDao, credentialService, providerRegistry, operationService, null);
     }
 
     public PageResult<VpcVO> listVpcs(Long credentialId, String regionId, String vpcId, int page, int size) {
@@ -130,6 +142,9 @@ public class NetworkService {
     public OperationVO createVpc(CreateVpcRequest req, String clientKey) {
         validateCidr(req.getCidrBlock());
         String region = req.getRegionId().trim();
+        if (networkGuard != null) {
+            networkGuard.checkCreateVpc(region);
+        }
         CloudCredential cred = credentialService.loadDtoForWrite(req.getCredentialId());
         if (DockerCloudProvider.CODE.equalsIgnoreCase(cred.getProviderCode())) {
             throw new CpaException(ErrorCode.CONFLICT, "本地 Docker 模式不支持创建新 VPC，请调用 /v1/vpcs/sync 纳管 vpc-local");
@@ -285,6 +300,9 @@ public class NetworkService {
         String region = req.getRegionId().trim();
         String zone = req.getZoneId().trim();
         String vpcId = req.getVpcId().trim();
+        if (networkGuard != null) {
+            networkGuard.checkTargetVpc(region, vpcId);
+        }
         CloudCredential cred = credentialService.loadDtoForWrite(req.getCredentialId());
         if (DockerCloudProvider.CODE.equalsIgnoreCase(cred.getProviderCode())) {
             throw new CpaException(ErrorCode.CONFLICT, "本地 Docker 模式不支持创建新子网，请调用 /v1/subnets/sync 纳管预设子网");

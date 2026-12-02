@@ -74,6 +74,7 @@ public class VmService {
     private final LaunchRequestValidator launchValidator;
     private final InstanceSpecSelector specSelector;
     private final PriceTable priceTable;
+    private final NetworkGuard networkGuard;
     private final OperationService operationService;
     private final VmBootstrapService bootstrapService;
     private final VmRules vmRules;
@@ -92,6 +93,7 @@ public class VmService {
                      LaunchRequestValidator launchValidator,
                      InstanceSpecSelector specSelector,
                      PriceTable priceTable,
+                     NetworkGuard networkGuard,
                      OperationService operationService,
                      VmBootstrapService bootstrapService,
                      VmRules vmRules,
@@ -107,6 +109,7 @@ public class VmService {
         this.launchValidator = launchValidator == null ? new LaunchRequestValidator() : launchValidator;
         this.specSelector = specSelector == null ? new InstanceSpecSelector() : specSelector;
         this.priceTable = priceTable;
+        this.networkGuard = networkGuard;
         this.operationService = operationService;
         this.bootstrapService = bootstrapService;
         this.vmRules = vmRules;
@@ -123,7 +126,7 @@ public class VmService {
                      VmRules vmRules,
                      CpaProperties properties) {
         this(vmDao, credentialService, providerRegistry, metadataService, null, null, null,
-                new ZonePlanner(), new LaunchRequestValidator(), new InstanceSpecSelector(), null,
+                new ZonePlanner(), new LaunchRequestValidator(), new InstanceSpecSelector(), null, null,
                 operationService, bootstrapService, vmRules, properties);
     }
 
@@ -582,13 +585,18 @@ public class VmService {
     }
 
     private ResolvedLaunch validateAndResolveLaunch(CreateVmRequest req, boolean forCreate) {
+        String regionId = req.getRegionId().trim();
+        String vpcId = req.getVpcId().trim();
+
+        // 0. 同 VPC 网络可达性守卫（在任何云 API 调用之前拦截跨 VPC 误操作）
+        if (networkGuard != null) {
+            networkGuard.checkTargetVpc(regionId, vpcId);
+        }
+
         CloudCredential cred = forCreate
                 ? credentialService.loadDtoForWrite(req.getCredentialId())
                 : credentialService.loadDto(req.getCredentialId());
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
-
-        String regionId = req.getRegionId().trim();
-        String vpcId = req.getVpcId().trim();
 
         // 1. 合并运行期启动默认配置（不覆盖调用方显式传参）
         String effectiveRoleHint = req.getZonePlan() != null ? "DATA" : req.getPlacementRole();
