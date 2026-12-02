@@ -1,0 +1,39 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: cpa-dev-mysql
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CPA_MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: cachecloud_open
+    ports:
+      - "${CPA_MYSQL_PORT:-3306}:3306"
+    volumes:
+      - ../../cachecloud-web/sql/3.3.sql:/docker-entrypoint-initdb.d/01-cachecloud-open.sql:ro
+      - ../sql/1.0.sql:/docker-entrypoint-initdb.d/02-cloud-provider-adaptor.sql:ro
+      - ./mysql-init/99-users.sql:/docker-entrypoint-initdb.d/99-users.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${CPA_MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - cpa-devnet
+
+  redis:
+    image: redis:6-alpine
+    container_name: cpa-dev-redis
+    ports:
+      - "${CPA_REDIS_PORT:-6379}:6379"
+    networks:
+      - cpa-devnet
+
+networks:
+  cpa-devnet:
+    name: cpa-devnet
+    driver: bridge
+    labels:
+      cpa.devnet: "true"
+    ipam:
+      config:
+        - subnet: ${CPA_DOCKER_SUBNET:-172.28.0.0/24}
