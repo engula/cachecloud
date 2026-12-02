@@ -2,8 +2,11 @@
 <configuration scan="true" scanPeriod="30 seconds">
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
 
+    <conversionRule conversionWord="maskedMsg"
+                    converterClass="com.sohu.cache.cloud.common.SecretMaskingConverter"/>
+
     <property name="CPA_LOG_PATTERN"
-              value="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [reqId=%X{requestId:-}] [client=%X{cpaClient:-}] %logger{36} - %msg%n"/>
+              value="%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [reqId=%X{requestId:-}] [client=%X{cpaClient:-}] %logger{36} - %maskedMsg%n"/>
 
     <springProfile name="!test &amp; !online">
         <appender name="console" class="ch.qos.logback.core.ConsoleAppender">

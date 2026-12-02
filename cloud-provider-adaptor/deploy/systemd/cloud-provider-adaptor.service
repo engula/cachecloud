@@ -1,0 +1,39 @@
+[Unit]
+Description=CacheCloud Cloud Provider Adaptor (co-located loopback service)
+Documentation=file:///opt/cachecloud/deploy/README.md
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cachecloud
+Group=cachecloud
+WorkingDirectory=/opt/cachecloud/adaptor
+# 敏感环境变量（CPA_CREDENTIAL_ENCRYPT_KEY、CPA_CLIENT_CACHECLOUD_WEB_SECRET、CPA_DB_PASSWORD 等）
+# 必须以 chmod 0600 / chown cachecloud:cachecloud 存放于独立环境文件，禁止写入命令行参数
+EnvironmentFile=/etc/cachecloud/cloud-provider-adaptor.env
+ExecStart=/usr/bin/java \
+  -Xms256m -Xmx512m \
+  -XX:+UseG1GC \
+  -Djava.security.egd=file:/dev/./urandom \
+  -jar /opt/cachecloud/adaptor/cloud-provider-adaptor.jar \
+  --spring.profiles.active=online \
+  --server.address=127.0.0.1 \
+  --server.port=8081 \
+  --management.server.address=127.0.0.1 \
+  --management.server.port=8889
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+SuccessExitStatus=143
+
+# 最小权限与系统加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/cachecloud-adaptor
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

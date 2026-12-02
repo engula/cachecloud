@@ -52,6 +52,7 @@ public class StartupValidator implements ApplicationRunner {
         validateBootstrap();
         validateAwsRegions();
         validateDockerProfile();
+        validateMockProfile();
         validateNetworkConfig();
         log.info("启动配置自检通过");
     }
@@ -132,6 +133,20 @@ public class StartupValidator implements ApplicationRunner {
         for (String profile : profiles) {
             if (profile == null || !profile.startsWith("local")) {
                 throw new IllegalStateException("配置项 cpa.docker.enabled 仅允许在 local* 环境下启用");
+            }
+        }
+    }
+
+    private void validateMockProfile() {
+        if (!properties.getMock().isEnabled()) {
+            return;
+        }
+        String[] profiles = environment.getActiveProfiles();
+        if (profiles != null) {
+            for (String profile : profiles) {
+                if (profile != null && profile.startsWith("online")) {
+                    throw new IllegalStateException("配置项 cpa.mock.enabled 禁止在 online 生产环境下启用");
+                }
             }
         }
     }

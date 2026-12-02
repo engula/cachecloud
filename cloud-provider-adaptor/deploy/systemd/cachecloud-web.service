@@ -1,0 +1,34 @@
+[Unit]
+Description=CacheCloud Web Platform (co-located with cloud-provider-adaptor)
+Documentation=file:///opt/cachecloud/deploy/README.md
+After=network-online.target cloud-provider-adaptor.service
+Wants=network-online.target cloud-provider-adaptor.service
+
+[Service]
+Type=simple
+User=cachecloud
+Group=cachecloud
+WorkingDirectory=/opt/cachecloud/web
+# 共享同机 HMAC 密钥（CPA_CLIENT_CACHECLOUD_WEB_SECRET）与 CPA_BASE_URL / CPA_HOME_VPC_ID / CPA_HOME_REGION_ID
+# 需与 /etc/cachecloud/cloud-provider-adaptor.env 保持一致，文件权限 0600
+EnvironmentFile=/etc/cachecloud/cachecloud-web.env
+ExecStart=/usr/bin/java \
+  -Xms1g -Xmx2g \
+  -XX:+UseG1GC \
+  -Djava.security.egd=file:/dev/./urandom \
+  -jar /opt/cachecloud/web/cachecloud-web.war \
+  --spring.profiles.active=online
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+SuccessExitStatus=143
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/cachecloud /opt/cachecloud/web/logs
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
