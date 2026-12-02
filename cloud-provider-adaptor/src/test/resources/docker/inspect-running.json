@@ -1,0 +1,225 @@
+{
+  "Id": "b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410",
+  "Created": "2026-12-02T06:43:13.914691323Z",
+  "Path": "/entrypoint.sh",
+  "Args": [],
+  "State": {
+    "Status": "running",
+    "Running": true,
+    "Paused": false,
+    "Restarting": false,
+    "OOMKilled": false,
+    "Dead": false,
+    "Pid": 257735,
+    "ExitCode": 0,
+    "Error": "",
+    "StartedAt": "2026-12-02T06:43:14.026060906Z",
+    "FinishedAt": "0001-01-01T00:00:00Z"
+  },
+  "Image": "sha256:483e27766fa989d615148ce310d4da95c616ac201cdbac8eeedc7717976c3a1a",
+  "ResolvConfPath": "/var/lib/docker/containers/b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410/resolv.conf",
+  "HostnamePath": "/var/lib/docker/containers/b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410/hostname",
+  "HostsPath": "/var/lib/docker/containers/b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410/hosts",
+  "LogPath": "/var/lib/docker/containers/b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410/b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410-json.log",
+  "Name": "/cpa-m13-pwd",
+  "RestartCount": 0,
+  "Driver": "overlay2",
+  "Platform": "linux",
+  "MountLabel": "",
+  "ProcessLabel": "",
+  "AppArmorProfile": "docker-default",
+  "ExecIDs": null,
+  "HostConfig": {
+    "Binds": null,
+    "ContainerIDFile": "",
+    "LogConfig": {
+      "Type": "json-file",
+      "Config": {}
+    },
+    "NetworkMode": "cpa-devnet",
+    "PortBindings": {},
+    "RestartPolicy": {
+      "Name": "no",
+      "MaximumRetryCount": 0
+    },
+    "AutoRemove": false,
+    "VolumeDriver": "",
+    "VolumesFrom": null,
+    "ConsoleSize": [
+      0,
+      0
+    ],
+    "CapAdd": null,
+    "CapDrop": null,
+    "CgroupnsMode": "private",
+    "Dns": null,
+    "DnsOptions": [],
+    "DnsSearch": [],
+    "ExtraHosts": null,
+    "GroupAdd": null,
+    "IpcMode": "private",
+    "Cgroup": "",
+    "Links": null,
+    "OomScoreAdj": 0,
+    "PidMode": "",
+    "Privileged": false,
+    "PublishAllPorts": false,
+    "ReadonlyRootfs": false,
+    "SecurityOpt": null,
+    "UTSMode": "",
+    "UsernsMode": "",
+    "ShmSize": 67108864,
+    "Sysctls": {
+      "net.core.somaxconn": "511"
+    },
+    "Runtime": "runc",
+    "Isolation": "",
+    "CpuShares": 0,
+    "Memory": 4294967296,
+    "NanoCpus": 2000000000,
+    "CgroupParent": "",
+    "BlkioWeight": 0,
+    "BlkioWeightDevice": [],
+    "BlkioDeviceReadBps": [],
+    "BlkioDeviceWriteBps": [],
+    "BlkioDeviceReadIOps": [],
+    "BlkioDeviceWriteIOps": [],
+    "CpuPeriod": 0,
+    "CpuQuota": 0,
+    "CpuRealtimePeriod": 0,
+    "CpuRealtimeRuntime": 0,
+    "CpusetCpus": "",
+    "CpusetMems": "",
+    "Devices": [],
+    "DeviceCgroupRules": null,
+    "DeviceRequests": null,
+    "MemoryReservation": 0,
+    "MemorySwap": 8589934592,
+    "MemorySwappiness": null,
+    "OomKillDisable": null,
+    "PidsLimit": null,
+    "Ulimits": [],
+    "CpuCount": 0,
+    "CpuPercent": 0,
+    "IOMaximumIOps": 0,
+    "IOMaximumBandwidth": 0,
+    "MaskedPaths": [
+      "/proc/acpi",
+      "/proc/asound",
+      "/proc/interrupts",
+      "/proc/kcore",
+      "/proc/keys",
+      "/proc/latency_stats",
+      "/proc/sched_debug",
+      "/proc/scsi",
+      "/proc/timer_list",
+      "/proc/timer_stats",
+      "/sys/devices/virtual/powercap",
+      "/sys/firmware",
+      "/sys/devices/system/cpu/cpu0/thermal_throttle",
+      "/sys/devices/system/cpu/cpu1/thermal_throttle",
+      "/sys/devices/system/cpu/cpu2/thermal_throttle",
+      "/sys/devices/system/cpu/cpu3/thermal_throttle",
+      "/sys/devices/system/cpu/cpu4/thermal_throttle",
+      "/sys/devices/system/cpu/cpu5/thermal_throttle",
+      "/sys/devices/system/cpu/cpu6/thermal_throttle",
+      "/sys/devices/system/cpu/cpu7/thermal_throttle",
+      "/sys/devices/system/cpu/cpu8/thermal_throttle",
+      "/sys/devices/system/cpu/cpu9/thermal_throttle",
+      "/sys/devices/system/cpu/cpu10/thermal_throttle",
+      "/sys/devices/system/cpu/cpu11/thermal_throttle",
+      "/sys/devices/system/cpu/cpu12/thermal_throttle",
+      "/sys/devices/system/cpu/cpu13/thermal_throttle",
+      "/sys/devices/system/cpu/cpu14/thermal_throttle",
+      "/sys/devices/system/cpu/cpu15/thermal_throttle",
+      "/sys/devices/system/cpu/cpu16/thermal_throttle",
+      "/sys/devices/system/cpu/cpu17/thermal_throttle",
+      "/sys/devices/system/cpu/cpu18/thermal_throttle",
+      "/sys/devices/system/cpu/cpu19/thermal_throttle"
+    ],
+    "ReadonlyPaths": [
+      "/proc/bus",
+      "/proc/fs",
+      "/proc/irq",
+      "/proc/sys",
+      "/proc/sysrq-trigger"
+    ]
+  },
+  "GraphDriver": {
+    "Data": {
+      "ID": "b8a68e71bf7e953101f08bf8b684ce7cee064cabcc1278dba763ed442a4a5410",
+      "LowerDir": "/var/lib/docker/overlay2/61dc4b1257703eb17b759c060b732b2d7d6a3c778c09ca0a2ac3cdcf74f26fe4-init/diff:/var/lib/docker/overlay2/5i8vy6d7coclkwh68zscl0yfx/diff:/var/lib/docker/overlay2/5nsjuoe76ko8fcjsgftnu5dte/diff:/var/lib/docker/overlay2/u09afkk0phzl6xbv13gjabggt/diff:/var/lib/docker/overlay2/c0e26632429f5ed6d28dc134176423065696fe2737a4505364730f7133c938f6/diff",
+      "MergedDir": "/var/lib/docker/overlay2/61dc4b1257703eb17b759c060b732b2d7d6a3c778c09ca0a2ac3cdcf74f26fe4/merged",
+      "UpperDir": "/var/lib/docker/overlay2/61dc4b1257703eb17b759c060b732b2d7d6a3c778c09ca0a2ac3cdcf74f26fe4/diff",
+      "WorkDir": "/var/lib/docker/overlay2/61dc4b1257703eb17b759c060b732b2d7d6a3c778c09ca0a2ac3cdcf74f26fe4/work"
+    },
+    "Name": "overlay2"
+  },
+  "Mounts": [],
+  "Config": {
+    "Hostname": "b8a68e71bf7e",
+    "Domainname": "",
+    "User": "",
+    "AttachStdin": false,
+    "AttachStdout": false,
+    "AttachStderr": false,
+    "ExposedPorts": {
+      "22/tcp": {}
+    },
+    "Tty": false,
+    "OpenStdin": false,
+    "StdinOnce": false,
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ],
+    "Cmd": null,
+    "Image": "cpa-dev-vm:ubuntu-22.04",
+    "Volumes": null,
+    "WorkingDir": "",
+    "Entrypoint": [
+      "/entrypoint.sh"
+    ],
+    "Labels": {
+      "cpa.instanceType": "dev-2vcpu-4gb",
+      "cpa.managed": "true",
+      "cpa.operation": "cpa-op-1-devnet-1",
+      "cpa.osType": "ubuntu",
+      "cpa.role": "PRIMARY",
+      "cpa.subnetId": "subnet-devnet-1",
+      "cpa.vmId": "101",
+      "cpa.zone": "devnet-1",
+      "org.opencontainers.image.version": "22.04"
+    }
+  },
+  "NetworkSettings": {
+    "SandboxID": "879749b0d6768fa0cb736ab323a67bfb7a18e26b4d4f35eba223f1758ea0944c",
+    "SandboxKey": "/var/run/docker/netns/879749b0d676",
+    "Ports": {
+      "22/tcp": null
+    },
+    "Networks": {
+      "cpa-devnet": {
+        "IPAMConfig": {
+          "IPv4Address": "10.228.0.21"
+        },
+        "Links": null,
+        "Aliases": null,
+        "DriverOpts": null,
+        "GwPriority": 0,
+        "NetworkID": "1eeafa9f2eaaa875755e1a1eb36d971ee91ba6cafacf78f4b25c001fd694ba99",
+        "EndpointID": "6bb0ddfb27d7868767957db0435fa90876b32fbff017d10d2ead084c9c811312",
+        "Gateway": "10.228.0.1",
+        "IPAddress": "10.228.0.21",
+        "MacAddress": "6a:6b:7d:dd:91:5e",
+        "IPPrefixLen": 24,
+        "IPv6Gateway": "",
+        "GlobalIPv6Address": "",
+        "GlobalIPv6PrefixLen": 0,
+        "DNSNames": [
+          "cpa-m13-pwd",
+          "b8a68e71bf7e"
+        ]
+      }
+    }
+  }
+}
