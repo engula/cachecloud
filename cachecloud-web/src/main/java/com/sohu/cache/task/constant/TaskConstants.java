@@ -596,6 +596,7 @@ public class TaskConstants {
     public final static String CLOUD_VM_IDS_KEY = "vmIds";
     public final static String CLOUD_VM_REGISTERED_IPS_KEY = "registeredIps";
     public final static String CLOUD_VM_UNREGISTERED_IDS_KEY = "unregistered";
+    public final static String CLOUD_VM_DELETED_IDS_KEY = "deletedVmIds";
     public final static String CLOUD_VM_FORCE_KEY = "force";
     public final static int CLOUD_VM_PROVISION_TIMEOUT = 1800;
     public final static int CLOUD_VM_RELEASE_TIMEOUT = 600;

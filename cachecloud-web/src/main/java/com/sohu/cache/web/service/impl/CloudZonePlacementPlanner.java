@@ -10,7 +10,6 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -60,61 +59,76 @@ public class CloudZonePlacementPlanner {
             }
         }
 
-        Map<String, Integer> shortfallMissing = new LinkedHashMap<String, Integer>();
-        Map<String, Integer> shortfallRequired = new LinkedHashMap<String, Integer>();
-        Map<String, Integer> shortfallAvailable = new LinkedHashMap<String, Integer>();
+        Map<String, Integer> requiredCounts = new LinkedHashMap<String, Integer>();
+        Map<String, Integer> fulfilledCounts = new LinkedHashMap<String, Integer>();
 
         List<String> replicaZones = req.getReplicaZoneIds() == null
                 ? Collections.<String>emptyList()
                 : req.getReplicaZoneIds();
+        Integer requiredDataUseType = req.getUseType();
 
         // 1. 分配每个分片的主节点与备节点
         for (int shard = 0; shard < shards; shard++) {
             String primaryZone = req.getPrimaryZoneId();
-            CandidateHost master = pickHost(pool, primaryZone, "PRIMARY", strict,
+            increment(requiredCounts, slotKey(primaryZone, "PRIMARY"));
+            CandidateHost master = pickHost(pool, primaryZone, "PRIMARY", strict, requiredDataUseType,
                     Collections.<String>emptySet(), Collections.<String>emptySet(),
                     memMbPerInst, cpuPerInst, result.getWarnings(),
                     "分片 #" + (shard + 1) + " 主节点");
-            if (master == null) {
-                recordShortfall(shortfallRequired, shortfallAvailable, shortfallMissing,
-                        primaryZone, "PRIMARY", countCapable(pool, primaryZone, "PRIMARY", strict, memMbPerInst, cpuPerInst));
-                continue;
+            if (master != null) {
+                master.consume(memMbPerInst, cpuPerInst);
+                increment(fulfilledCounts, slotKey(primaryZone, "PRIMARY"));
             }
-            master.consume(memMbPerInst, cpuPerInst);
 
             if (replicasPerShard == 0) {
-                result.getDeployInfoList().add(DeployInfo.getRedisInfo(deployType, master.getIp(), (int) memMbPerInst, null));
+                if (master != null) {
+                    result.getDeployInfoList().add(DeployInfo.getRedisInfo(deployType, master.getIp(), (int) memMbPerInst, null));
+                }
                 continue;
             }
 
             Set<String> usedIpsInShard = new HashSet<String>();
-            usedIpsInShard.add(master.getIp());
+            if (master != null) {
+                usedIpsInShard.add(master.getIp());
+            }
             Set<String> forbiddenZones = new HashSet<String>();
-            if (StringUtils.isNotBlank(master.getZoneId())) {
-                forbiddenZones.add(master.getZoneId());
+            String masterZone = master != null ? master.getZoneId() : primaryZone;
+            if (StringUtils.isNotBlank(masterZone)) {
+                forbiddenZones.add(masterZone);
             }
 
             for (int r = 0; r < replicasPerShard; r++) {
                 String targetReplicaZone = replicaZones.isEmpty()
                         ? null
                         : replicaZones.get(r % replicaZones.size());
-                boolean mustAvoidMasterZone = strict
-                        || (StringUtils.isNotBlank(targetReplicaZone) && !targetReplicaZone.equals(master.getZoneId()));
+                String replicaKey = slotKey(targetReplicaZone, "REPLICA");
+                increment(requiredCounts, replicaKey);
 
-                CandidateHost slave = pickHost(pool, targetReplicaZone, "REPLICA", strict,
-                        usedIpsInShard, mustAvoidMasterZone ? forbiddenZones : Collections.<String>emptySet(),
+                // STRICT 模式严禁与主节点同可用区；PREFER 模式优先避开主节点可用区，跨区无可用主机时再回落同区（仍保持异机）
+                CandidateHost slave = pickHost(pool, targetReplicaZone, "REPLICA", strict, requiredDataUseType,
+                        usedIpsInShard, forbiddenZones,
                         memMbPerInst, cpuPerInst, result.getWarnings(),
                         "分片 #" + (shard + 1) + " 备节点 #" + (r + 1));
+                if (slave == null && !strict && !forbiddenZones.isEmpty()) {
+                    slave = pickHost(pool, targetReplicaZone, "REPLICA", false, requiredDataUseType,
+                            usedIpsInShard, Collections.<String>emptySet(),
+                            memMbPerInst, cpuPerInst, result.getWarnings(),
+                            "分片 #" + (shard + 1) + " 备节点 #" + (r + 1));
+                    if (slave != null) {
+                        result.getWarnings().add("分片 #" + (shard + 1) + " 备节点 #" + (r + 1)
+                                + " 跨可用区无可用主机，已回落至主节点同可用区 " + slave.getZoneId() + " (" + slave.getIp() + ")");
+                    }
+                }
                 if (slave == null) {
-                    recordShortfall(shortfallRequired, shortfallAvailable, shortfallMissing,
-                            targetReplicaZone, "REPLICA",
-                            countCapable(pool, targetReplicaZone, "REPLICA", strict, memMbPerInst, cpuPerInst));
                     continue;
                 }
                 slave.consume(memMbPerInst, cpuPerInst);
                 usedIpsInShard.add(slave.getIp());
-                result.getDeployInfoList().add(
-                        DeployInfo.getRedisInfo(deployType, master.getIp(), (int) memMbPerInst, slave.getIp()));
+                increment(fulfilledCounts, replicaKey);
+                if (master != null) {
+                    result.getDeployInfoList().add(
+                            DeployInfo.getRedisInfo(deployType, master.getIp(), (int) memMbPerInst, slave.getIp()));
+                }
             }
         }
 
@@ -124,29 +138,31 @@ public class CloudZonePlacementPlanner {
             int sentinelCount = Math.max(3, sentinelZones.size());
             Set<String> usedSentinelIps = new HashSet<String>();
             for (int i = 0; i < sentinelCount; i++) {
-                String targetZone = sentinelZones.isEmpty()
-                        ? null
-                        : sentinelZones.get(i % sentinelZones.size());
+                String targetZone = sentinelZones.get(i % sentinelZones.size());
+                String sentinelKey = slotKey(targetZone, "SENTINEL");
+                increment(requiredCounts, sentinelKey);
                 CandidateHost sentinel = pickSentinelHost(pool, targetZone, strict, usedSentinelIps);
                 if (sentinel == null) {
-                    recordShortfall(shortfallRequired, shortfallAvailable, shortfallMissing,
-                            targetZone, "SENTINEL", countSentinelCapable(pool, targetZone, strict, usedSentinelIps));
                     continue;
                 }
                 sentinel.consume(128L, 0);
                 usedSentinelIps.add(sentinel.getIp());
+                increment(fulfilledCounts, sentinelKey);
                 result.getDeployInfoList().add(DeployInfo.getSentinelInfo(deployType, sentinel.getIp()));
             }
         }
 
-        for (Map.Entry<String, Integer> entry : shortfallMissing.entrySet()) {
+        for (Map.Entry<String, Integer> entry : requiredCounts.entrySet()) {
             String key = entry.getKey();
+            int required = entry.getValue();
+            int avail = fulfilledCounts.containsKey(key) ? fulfilledCounts.get(key) : 0;
+            int missing = required - avail;
+            if (missing <= 0) {
+                continue;
+            }
             int sep = key.indexOf('|');
             String zone = sep >= 0 ? key.substring(0, sep) : key;
             String role = sep >= 0 ? key.substring(sep + 1) : "ANY";
-            int missing = entry.getValue();
-            int required = shortfallRequired.get(key);
-            int avail = shortfallAvailable.get(key);
             String msg = "可用区 " + (StringUtils.isBlank(zone) ? "<未指定>" : zone)
                     + " 缺少 " + role + " 角色云主机 (需要 " + required + " 台, 可用 " + avail + " 台)";
             result.getShortfalls().add(new CloudDeployPlanVO.Shortfall(zone, role, required, avail, missing, msg));
@@ -159,6 +175,7 @@ public class CloudZonePlacementPlanner {
                                    String targetZone,
                                    String targetRole,
                                    boolean strict,
+                                   Integer requiredUseType,
                                    Set<String> forbiddenIps,
                                    Set<String> forbiddenZones,
                                    long needMemMb,
@@ -166,24 +183,33 @@ public class CloudZonePlacementPlanner {
                                    List<String> warnings,
                                    String slotLabel) {
         // 第 1 优先级：目标可用区 + 精确角色标签
-        CandidateHost best = findBest(pool, targetZone, targetRole, true, forbiddenIps, forbiddenZones, needMemMb, needCpu);
+        CandidateHost best = findBest(pool, targetZone, targetRole, true, requiredUseType,
+                forbiddenIps, forbiddenZones, needMemMb, needCpu);
         if (best != null) {
             return best;
         }
-        // 第 2 优先级：目标可用区 + ANY 角色（STRICT 下拒绝反向角色，如 REPLICA/SENTINEL）
+        // 非 STRICT 模式下的有序回落（保持角色优先：同区 ANY -> 异区同角色 -> 异区 ANY -> 异区任意角色）
         if (!strict) {
-            best = findBest(pool, targetZone, "ANY", true, forbiddenIps, forbiddenZones, needMemMb, needCpu);
+            best = findBest(pool, targetZone, "ANY", true, requiredUseType,
+                    forbiddenIps, forbiddenZones, needMemMb, needCpu);
             if (best != null) {
                 return best;
             }
-            // PREFER_ZONE_SPREAD：尝试其他可用区（绝不同 IP、优先避开主节点可用区）
-            best = findBest(pool, null, targetRole, false, forbiddenIps, forbiddenZones, needMemMb, needCpu);
+            best = findBest(pool, null, targetRole, true, requiredUseType,
+                    forbiddenIps, forbiddenZones, needMemMb, needCpu);
             if (best == null) {
-                best = findBest(pool, null, "ANY", false, forbiddenIps, forbiddenZones, needMemMb, needCpu);
+                best = findBest(pool, null, "ANY", true, requiredUseType,
+                        forbiddenIps, forbiddenZones, needMemMb, needCpu);
+            }
+            if (best == null) {
+                best = findBest(pool, null, targetRole, false, requiredUseType,
+                        forbiddenIps, forbiddenZones, needMemMb, needCpu);
             }
             if (best != null) {
-                warnings.add(slotLabel + " 目标可用区 " + targetZone + " 无可用主机，已回落至可用区 "
-                        + best.getZoneId() + " (" + best.getIp() + ")");
+                if (StringUtils.isNotBlank(targetZone) && !targetZone.equals(best.getZoneId())) {
+                    warnings.add(slotLabel + " 目标可用区 " + targetZone + " 无可用主机，已回落至可用区 "
+                            + best.getZoneId() + " (" + best.getIp() + ")");
+                }
                 return best;
             }
         }
@@ -239,12 +265,16 @@ public class CloudZonePlacementPlanner {
                                    String requiredZone,
                                    String requiredRole,
                                    boolean matchExactRole,
+                                   Integer requiredUseType,
                                    Set<String> forbiddenIps,
                                    Set<String> forbiddenZones,
                                    long needMemMb,
                                    int needCpu) {
         List<CandidateHost> eligible = new ArrayList<CandidateHost>();
         for (CandidateHost h : pool) {
+            if (requiredUseType != null && h.getUseType() != requiredUseType.intValue()) {
+                continue;
+            }
             if (forbiddenIps.contains(h.getIp())) {
                 continue;
             }
@@ -278,55 +308,12 @@ public class CloudZonePlacementPlanner {
         return eligible.get(0);
     }
 
-    private int countCapable(List<CandidateHost> pool, String zone, String role, boolean strict,
-                             long needMemMb, int needCpu) {
-        int count = 0;
-        for (CandidateHost h : pool) {
-            if (StringUtils.isNotBlank(zone) && !zone.equals(h.getZoneId())) {
-                continue;
-            }
-            if (strict && !role.equals(h.getPlacementRole())) {
-                continue;
-            }
-            if (h.getFreeMemMb() >= needMemMb && h.getFreeCpu() >= needCpu) {
-                count++;
-            }
-        }
-        return count;
+    private static String slotKey(String zone, String role) {
+        return (zone == null ? "" : zone) + "|" + role;
     }
 
-    private int countSentinelCapable(List<CandidateHost> pool, String zone, boolean strict, Set<String> usedIps) {
-        int count = 0;
-        for (CandidateHost h : pool) {
-            if (usedIps.contains(h.getIp())) {
-                continue;
-            }
-            if (StringUtils.isNotBlank(zone) && !zone.equals(h.getZoneId())) {
-                continue;
-            }
-            boolean sentinelRole = "SENTINEL".equals(h.getPlacementRole()) || h.getUseType() == 3;
-            if (strict && !sentinelRole && !"ANY".equals(h.getPlacementRole())) {
-                continue;
-            }
-            if (h.getFreeMemMb() >= 128L) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private void recordShortfall(Map<String, Integer> reqMap,
-                                 Map<String, Integer> availMap,
-                                 Map<String, Integer> missMap,
-                                 String zone,
-                                 String role,
-                                 int currentAvail) {
-        String key = (zone == null ? "" : zone) + "|" + role;
-        reqMap.put(key, (reqMap.containsKey(key) ? reqMap.get(key) : 0) + 1);
-        missMap.put(key, (missMap.containsKey(key) ? missMap.get(key) : 0) + 1);
-        if (!availMap.containsKey(key)) {
-            availMap.put(key, currentAvail);
-        }
+    private static void increment(Map<String, Integer> map, String key) {
+        map.put(key, (map.containsKey(key) ? map.get(key) : 0) + 1);
     }
 
     private static int resolveDeployType(String topology) {

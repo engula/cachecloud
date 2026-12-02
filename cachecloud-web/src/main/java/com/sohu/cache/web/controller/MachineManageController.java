@@ -259,7 +259,7 @@ public class MachineManageController extends BaseController {
                 try {
                     cloudVmService.notifyMachineRemoved(machineIp);
                 } catch (Exception e) {
-                    logger.warn("notify cloud adaptor machine removed failed: ip={}", machineIp, e);
+                    logger.warn("通知云适配器主机下线失败: ip={}", machineIp, e);
                 }
             }
         } else {

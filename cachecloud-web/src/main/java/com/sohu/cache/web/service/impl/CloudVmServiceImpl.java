@@ -45,8 +45,10 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * CloudVmService 实现：负责云主机与 CacheCloud 主机池之间的映射、同 VPC 预检、SSH 校验与状态回写
@@ -57,6 +59,7 @@ public class CloudVmServiceImpl implements CloudVmService {
     private static final Logger logger = LoggerFactory.getLogger(CloudVmServiceImpl.class);
     private static final int ROOM_NAME_MAX_LEN = 20;
     private static final int IP_NETWORK_MAX_LEN = 32;
+    private static final int EXTRA_DESC_MAX_LEN = 255;
     private static final int SSH_CHECK_ATTEMPTS = 3;
 
     private final CloudProviderAdaptorClient client;
@@ -148,8 +151,15 @@ public class CloudVmServiceImpl implements CloudVmService {
 
     @Override
     public ProvisionPreview preview(CreateCloudVmRequest req) {
+        return evaluatePreview(req, false);
+    }
+
+    private ProvisionPreview evaluatePreview(CreateCloudVmRequest req, boolean failFast) {
         ProvisionPreview preview = new ProvisionPreview();
         if (req == null) {
+            if (failFast) {
+                throw new CloudAdaptorException(400, "INVALID_PARAM", "请求参数不能为空");
+            }
             preview.getProblems().add("请求参数不能为空");
             return preview;
         }
@@ -157,6 +167,14 @@ public class CloudVmServiceImpl implements CloudVmService {
         // 1. 客户端侧同 VPC 预检（integration §3.5）
         String vpcError = checkHomeVpc(req.getVpcId(), req.getRegionId());
         if (vpcError != null) {
+            if (failFast) {
+                Map<String, Object> data = new LinkedHashMap<String, Object>();
+                data.put("homeVpcId", properties.getHomeVpcId());
+                data.put("homeRegionId", properties.getHomeRegionId());
+                data.put("targetVpcId", req.getVpcId());
+                data.put("targetRegionId", req.getRegionId());
+                throw new CloudAdaptorException(409, "VPC_MISMATCH", vpcError, data);
+            }
             preview.getProblems().add(vpcError);
             return preview;
         }
@@ -170,6 +188,9 @@ public class CloudVmServiceImpl implements CloudVmService {
                     providerCode = cred.getProviderCode();
                 }
             } catch (CloudAdaptorException ex) {
+                if (failFast) {
+                    throw ex;
+                }
                 preview.getProblems().add(ex.getMessage());
                 return preview;
             }
@@ -196,6 +217,9 @@ public class CloudVmServiceImpl implements CloudVmService {
             preview.setSubnet(resolvedSubnet);
             preview.setRoomName(computeRoomName(providerCode, req.getRegionId(), resolvedZone));
         } catch (CloudAdaptorException ex) {
+            if (failFast) {
+                throw ex;
+            }
             preview.getProblems().add(ex.getMessage());
         }
         return preview;
@@ -203,17 +227,22 @@ public class CloudVmServiceImpl implements CloudVmService {
 
     @Override
     public CreateVmResult provision(CreateCloudVmRequest req) {
-        ProvisionPreview preview = preview(req);
-        if (!preview.getProblems().isEmpty()) {
-            throw new CloudAdaptorException(400, "INVALID_PARAM", StringUtils.join(preview.getProblems(), "; "));
-        }
+        evaluatePreview(req, true);
         return client.createVm(req);
     }
 
     @Override
     public CloudDeployPlanVO planDeploy(CloudDeployPlanRequest req) {
+        if (req == null) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", "部署编排请求不能为空");
+        }
+        // 哨兵拓扑且需要分配哨兵节点时，不在 SQL 层按数据节点 useType 过滤，以免筛掉 use_type=3 的哨兵宿主机；
+        // 数据节点的 useType 过滤由 CloudZonePlacementPlanner 统一执行
+        boolean needsSentinelHosts = "SENTINEL".equalsIgnoreCase(req.getTopology())
+                && req.getSentinelZoneIds() != null && !req.getSentinelZoneIds().isEmpty();
+        Integer queryUseType = needsSentinelHosts ? null : req.getUseType();
         List<MachineMemStatInfo> stats = machineCenter.getMachineInfoAndUsedInfo(
-                null, MachineInfoEnum.TypeEnum.REDIS_NODE.getType(), req.getUseType(), null, null);
+                null, MachineInfoEnum.TypeEnum.REDIS_NODE.getType(), queryUseType, null, null);
         List<CloudZonePlacementPlanner.CandidateHost> candidates = new ArrayList<CloudZonePlacementPlanner.CandidateHost>();
         if (stats != null) {
             for (MachineMemStatInfo st : stats) {
@@ -301,11 +330,11 @@ public class CloudVmServiceImpl implements CloudVmService {
             throw new CloudAdaptorException(409, "CONFLICT", "虚机未就绪（非 RUNNING 状态或尚无内网 IP）");
         }
 
-        // 2. 检查内网 IP 是否已被其他在线机器占用（允许幂等重注册或重新启用已下线行）
+        // 2. 检查内网 IP 是否已被其他在线机器占用（允许幂等重注册或重新启用已下线行；严格按词边界匹配 vmId 避免前缀误判）
         MachineInfo existing = machineCenter.getMachineInfoByIp(vm.getPrivateIp());
         if (existing != null && !existing.isOffline()) {
             String desc = existing.getExtraDesc();
-            if (desc == null || !desc.contains("vmId=" + vmId)) {
+            if (!matchesVmId(desc, vmId)) {
                 throw new CloudAdaptorException(409, "CONFLICT",
                         "IP " + vm.getPrivateIp() + " 已被其他在线机器占用，拒绝覆盖注册");
             }
@@ -408,12 +437,13 @@ public class CloudVmServiceImpl implements CloudVmService {
                 : 0;
         info.setGroupId(groupId);
         String role = StringUtils.isBlank(vm.getPlacementRole()) ? "ANY" : vm.getPlacementRole();
-        info.setExtraDesc("cloud-provider-adaptor vmId=" + vm.getId()
+        String extraDesc = "cloud-provider-adaptor vmId=" + vm.getId()
                 + " provider=" + safe(vm.getProviderCode())
                 + " region=" + safe(vm.getRegionId())
                 + " zone=" + safe(vm.getZoneId())
                 + " role=" + role
-                + " instanceId=" + safe(vm.getInstanceId()));
+                + " instanceId=" + safe(vm.getInstanceId());
+        info.setExtraDesc(truncate(extraDesc, EXTRA_DESC_MAX_LEN));
         info.setSshUser(ConstUtils.USERNAME);
         info.setSshPasswd(ConstUtils.PASSWORD);
         info.setServiceTime(now);
@@ -444,10 +474,7 @@ public class CloudVmServiceImpl implements CloudVmService {
 
     @Override
     public long submitProvisionTask(CreateCloudVmRequest req, String userName) {
-        ProvisionPreview preview = preview(req);
-        if (!preview.getProblems().isEmpty()) {
-            throw new CloudAdaptorException(400, "INVALID_PARAM", StringUtils.join(preview.getProblems(), "; "));
-        }
+        evaluatePreview(req, true);
         return taskService.addCloudVmProvisionTask(req, userName, -1L);
     }
 
@@ -492,7 +519,9 @@ public class CloudVmServiceImpl implements CloudVmService {
         if (StringUtils.isBlank(req.getImageId()) && StringUtils.isNotBlank(defaults.getImageId())) {
             req.setImageId(defaults.getImageId());
         }
-        if (StringUtils.isBlank(req.getZoneId()) && StringUtils.isNotBlank(defaults.getZoneId())) {
+        boolean hasMultiZonePlan = req.getZonePlan() != null
+                || (req.getZoneSubnets() != null && !req.getZoneSubnets().isEmpty());
+        if (!hasMultiZonePlan && StringUtils.isBlank(req.getZoneId()) && StringUtils.isNotBlank(defaults.getZoneId())) {
             req.setZoneId(defaults.getZoneId());
         }
         if (req.getSystemDiskGb() == null && defaults.getSystemDiskGb() != null) {
@@ -561,6 +590,13 @@ public class CloudVmServiceImpl implements CloudVmService {
             return "本地Docker";
         }
         return safe(providerCode);
+    }
+
+    private static boolean matchesVmId(String extraDesc, Long vmId) {
+        if (StringUtils.isBlank(extraDesc) || vmId == null) {
+            return false;
+        }
+        return Pattern.compile("\\bvmId=" + vmId + "\\b").matcher(extraDesc).find();
     }
 
     private static String truncate(String s, int maxLen) {

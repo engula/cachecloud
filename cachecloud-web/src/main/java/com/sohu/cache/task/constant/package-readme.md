@@ -52,3 +52,4 @@ Plain `static final` fields and enums; no beans. `TaskConstants` imports task cl
 ## Notes
 - The column comments in `cachecloud-web/sql/3.3.sql` disagree with the enums: `task_queue.status` is documented as "0等待，1运行，2中断，3失败" and `task_step_flow.status` as "0未开始、1成功、2中断、3跳过、4失败", whereas the code uses 4 = `SUCCESS`, 5 = `READY`/`SKIP`, 6 = `TERMINATE`. The enums are authoritative.
 - Parameter units are inconsistent: `ScanCleanConstants` TTLs are seconds; the `idleTime` params of `AppIdleKeyTask`/`InstanceIdleKeyTask` are days (`idleTime * 3600 * 24`), while `IdleTimeDistriEnum` buckets hours.
+- Cloud VM integration adds `CLOUD_VM_*` parameter/resume keys (`cloudVmRequest`, `operationId`, `operationIds`, `vmIds`, `registeredIps`, `unregistered`, `deletedVmIds`, `force`), timeouts (`CLOUD_VM_PROVISION_TIMEOUT = 1800`, `CLOUD_VM_RELEASE_TIMEOUT = 600`), and bean-name constants (`CLOUD_VM_PROVISION_CLASS`, `CLOUD_VM_RELEASE_CLASS`).

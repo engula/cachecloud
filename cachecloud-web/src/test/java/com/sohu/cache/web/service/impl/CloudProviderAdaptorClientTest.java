@@ -18,7 +18,9 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -173,6 +175,92 @@ public class CloudProviderAdaptorClientTest {
 
         assertEquals("local", regions.get(0).getRegionId());
         assertEquals("dev-2vcpu-4gb", specs.get(0).getInstanceType());
+        mockServer.verify();
+    }
+
+    @Test
+    public void rejectsPathTraversalAndNullOrBlankPathSegments() {
+        try {
+            client.listZones(1L, "local/../../local/reset");
+            fail("expected 400 INVALID_PARAM");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(400, ex.getHttpStatus());
+            assertEquals("INVALID_PARAM", ex.getCode());
+        }
+        try {
+            client.listRegions(null);
+            fail("expected 400 INVALID_PARAM");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(400, ex.getHttpStatus());
+        }
+        try {
+            client.getVmByIp("  ");
+            fail("expected 400 INVALID_PARAM");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(400, ex.getHttpStatus());
+        }
+    }
+
+    @Test
+    public void encodesCurlyBracesInQueryParamWithoutUriTemplateFailure() {
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/vms?page=1&size=10&ip=%7Bbad%7D"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"success\":true,\"code\":\"OK\",\"data\":{\"total\":0,\"page\":1,\"size\":10,\"items\":[]}}",
+                        MediaType.APPLICATION_JSON));
+
+        client.listVms(null, null, null, null, null, "{bad}", null, 1, 10);
+        mockServer.verify();
+    }
+
+    @Test
+    public void handlesSuccessFalseNonJson5xxUnreachableAndWaitOperations() {
+        // 1) HTTP 200 但 success=false
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/providers"))
+                .andRespond(withSuccess("{\"success\":false,\"code\":\"BIZ_ERR\",\"message\":\"业务拒绝\"}",
+                        MediaType.APPLICATION_JSON));
+        try {
+            client.listProviders();
+            fail("expected CloudAdaptorException");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(200, ex.getHttpStatus());
+            assertEquals("BIZ_ERR", ex.getCode());
+        }
+
+        // 2) 非 JSON 503 响应体
+        mockServer.reset();
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/providers"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE).contentType(MediaType.TEXT_PLAIN).body("upstream down"));
+        try {
+            client.listProviders();
+            fail("expected 503 CloudAdaptorException");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(503, ex.getHttpStatus());
+            assertEquals("HTTP_503", ex.getCode());
+            assertTrue(ex.getMessage().contains("upstream down"));
+        }
+
+        // 3) 网络不可达 -> 502 ADAPTOR_UNREACHABLE
+        mockServer.reset();
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/providers"))
+                .andRespond(request -> {
+                    throw new IOException("Connection refused");
+                });
+        try {
+            client.listProviders();
+            fail("expected 502 ADAPTOR_UNREACHABLE");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(502, ex.getHttpStatus());
+            assertEquals("ADAPTOR_UNREACHABLE", ex.getCode());
+        }
+
+        // 4) waitOperations 批量查询
+        mockServer.reset();
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/operations?ids=11,12&waitSeconds=30&waitFor=all"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"success\":true,\"code\":\"OK\",\"data\":[{\"id\":11,\"status\":\"SUCCESS\"},{\"id\":12,\"status\":\"SUCCESS\"}]}",
+                        MediaType.APPLICATION_JSON));
+        List<CloudOperationVO> ops = client.waitOperations(Arrays.asList(11L, 12L), 30, "all");
+        assertEquals(2, ops.size());
         mockServer.verify();
     }
 }

@@ -127,15 +127,39 @@ public class CloudVmManageControllerTest {
     }
 
     @Test
-    public void adaptorExceptionConvertsToGeneralResponseError() throws Exception {
+    public void adaptorExceptionConvertsToGeneralResponseErrorWithData() throws Exception {
         when(cloudVmService.registerToHostPool(11L, 0))
-                .thenThrow(new CloudAdaptorException(409, "CONFLICT", "SSH登录失败"));
+                .thenThrow(new CloudAdaptorException(409, "CONFLICT", "SSH登录失败",
+                        Collections.<String, Object>singletonMap("ip", "10.228.0.11")));
 
         mockMvc.perform(post("/manage/cloudVm/register").param("vmId", "11").param("useType", "0"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.status").value(409))
-                .andExpect(jsonPath("$.error").value("SSH登录失败"));
+                .andExpect(jsonPath("$.error").value("SSH登录失败"))
+                .andExpect(jsonPath("$.data.ip").value("10.228.0.11"));
+    }
+
+    @Test
+    public void releaseParsesQueryParamRejectsNullBodyElementAndTaskReturns404() throws Exception {
+        when(cloudVmService.submitReleaseTask(eq(Arrays.asList(21L, 22L)), eq(true), eq("admin"))).thenReturn(6001L);
+        mockMvc.perform(post("/manage/cloudVm/release").param("vmIds", "21, 22").param("force", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.taskId").value(6001));
+
+        mockMvc.perform(post("/manage/cloudVm/release")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"vmIds\":[11,null]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.status").value(400));
+
+        when(taskService.getTaskQueueById(9999L)).thenReturn(null);
+        mockMvc.perform(get("/manage/cloudVm/task").param("taskId", "9999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.status").value(404));
     }
 
     @Test

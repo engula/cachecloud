@@ -9,7 +9,6 @@ import com.sohu.cache.web.vo.cloud.CloudOperationVO;
 import com.sohu.cache.web.vo.cloud.CloudVmVO;
 import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
 import com.sohu.cache.web.vo.cloud.CreateVmResult;
-import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Scope;
@@ -210,6 +209,7 @@ public class CloudVmProvisionTask extends BaseTask {
                 cloudVmService.registerToHostPool(vmId, useType);
                 registeredIps.add(vm.getPrivateIp());
                 paramMap.put(TaskConstants.CLOUD_VM_REGISTERED_IPS_KEY, new ArrayList<String>(registeredIps));
+                persistParams();
                 logger.info(marker, "task {} 已将云主机注册入主机池: vmId={}, ip={}", taskId, vmId, vm.getPrivateIp());
             } catch (Exception ex) {
                 logger.error(marker, "task {} 注册云主机到主机池失败: vmId={}, ip={}, reason={}",
@@ -223,16 +223,31 @@ public class CloudVmProvisionTask extends BaseTask {
     public TaskFlowStatusEnum showResult() {
         if (vmIds != null) {
             for (Long vmId : vmIds) {
-                CloudVmVO vm = cloudVmService.getVm(vmId, false);
-                if (vm != null) {
-                    logger.info(marker, "task {} 开通完成: vmId={}, ip={}, zone={}, 规格={}C/{}G/{}G",
-                            taskId, vmId, vm.getPrivateIp(), vm.getZoneId(),
-                            vm.getCpu(), vm.getMemoryGb(), vm.getDiskGb());
+                try {
+                    CloudVmVO vm = cloudVmService.getVm(vmId, false);
+                    if (vm != null) {
+                        logger.info(marker, "task {} 开通完成: vmId={}, ip={}, zone={}, 规格={}C/{}G/{}G",
+                                taskId, vmId, vm.getPrivateIp(), vm.getZoneId(),
+                                vm.getCpu(), vm.getMemoryGb(), vm.getDiskGb());
+                    }
+                } catch (Exception ex) {
+                    logger.warn(marker, "task {} 输出结果摘要时读取云主机信息失败(不影响已入池状态): vmId={}, reason={}",
+                            taskId, vmId, ex.getMessage());
                 }
             }
         }
         logger.info(marker, "task {} 全部云主机已就绪并加入 CacheCloud 主机池（Redis 二进制将在首次部署应用时自动拉取安装）", taskId);
         return TaskFlowStatusEnum.SUCCESS;
+    }
+
+    private void persistParams() {
+        if (taskService != null) {
+            try {
+                taskService.updateParam(taskId, JSON.toJSONString(paramMap));
+            } catch (Exception ex) {
+                logger.warn(marker, "task {} 持久化中间断点参数失败: {}", taskId, ex.getMessage());
+            }
+        }
     }
 
     static Long toLong(Object val) {

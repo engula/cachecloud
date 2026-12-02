@@ -1,5 +1,6 @@
 package com.sohu.cache.task.tasks.cloud;
 
+import com.alibaba.fastjson.JSON;
 import com.sohu.cache.entity.InstanceInfo;
 import com.sohu.cache.entity.MachineInfo;
 import com.sohu.cache.task.BaseTask;
@@ -35,6 +36,7 @@ public class CloudVmReleaseTask extends BaseTask {
     private List<Long> vmIds;
     private boolean force;
     private Set<Long> unregisteredIds;
+    private Set<Long> deletedVmIds;
     private List<Long> operationIds;
 
     private int pollSleepSeconds = 2;
@@ -66,9 +68,11 @@ public class CloudVmReleaseTask extends BaseTask {
         this.force = MapUtils.getBooleanValue(paramMap, TaskConstants.CLOUD_VM_FORCE_KEY, false);
         this.unregisteredIds = new LinkedHashSet<Long>(
                 CloudVmProvisionTask.toLongList(paramMap.get(TaskConstants.CLOUD_VM_UNREGISTERED_IDS_KEY)));
+        this.deletedVmIds = new LinkedHashSet<Long>(
+                CloudVmProvisionTask.toLongList(paramMap.get(TaskConstants.CLOUD_VM_DELETED_IDS_KEY)));
         this.operationIds = CloudVmProvisionTask.toLongList(paramMap.get(TaskConstants.CLOUD_VM_OPERATION_IDS_KEY));
-        logger.info(marker, "task {} init 完成: vmIds={}, force={}, unregistered={}, operationIds={}",
-                taskId, vmIds, force, unregisteredIds, operationIds);
+        logger.info(marker, "task {} init 完成: vmIds={}, force={}, unregistered={}, deletedVmIds={}, operationIds={}",
+                taskId, vmIds, force, unregisteredIds, deletedVmIds, operationIds);
         return TaskFlowStatusEnum.SUCCESS;
     }
 
@@ -103,6 +107,7 @@ public class CloudVmReleaseTask extends BaseTask {
                 cloudVmService.unregisterFromHostPool(vmId);
                 unregisteredIds.add(vmId);
                 paramMap.put(TaskConstants.CLOUD_VM_UNREGISTERED_IDS_KEY, new ArrayList<Long>(unregisteredIds));
+                persistParams();
                 logger.info(marker, "task {} 已将 vmId={} 从主机池注销并回写 REMOVED", taskId, vmId);
             } catch (Exception ex) {
                 logger.error(marker, "task {} 注销主机池失败: vmId={}, reason={}", taskId, vmId, ex.getMessage(), ex);
@@ -113,19 +118,25 @@ public class CloudVmReleaseTask extends BaseTask {
     }
 
     public TaskFlowStatusEnum deleteVm() {
-        if (!operationIds.isEmpty()) {
-            logger.info(marker, "task {} 检测到已提交销毁操作 operationIds={}，跳过重复提交", taskId, operationIds);
-            return TaskFlowStatusEnum.SUCCESS;
-        }
         for (Long vmId : vmIds) {
+            if (deletedVmIds.contains(vmId)) {
+                logger.info(marker, "task {} vmId={} 已在先前步骤提交销毁或跳过，断点续跑跳过", taskId, vmId);
+                continue;
+            }
             CloudVmVO vm = cloudVmService.getVm(vmId, false);
             if (vm == null || "TERMINATED".equals(vm.getStatus())) {
                 logger.info(marker, "task {} vmId={} 已处于 TERMINATED 或不存在，跳过销毁", taskId, vmId);
+                deletedVmIds.add(vmId);
+                paramMap.put(TaskConstants.CLOUD_VM_DELETED_IDS_KEY, new ArrayList<Long>(deletedVmIds));
+                persistParams();
                 continue;
             }
             if (vm.getManaged() != null && vm.getManaged() == 0) {
                 logger.info(marker, "task {} vmId={} 为仅纳管非托管主机(managed=0)，仅完成主机池注销，不执行云端销毁",
                         taskId, vmId);
+                deletedVmIds.add(vmId);
+                paramMap.put(TaskConstants.CLOUD_VM_DELETED_IDS_KEY, new ArrayList<Long>(deletedVmIds));
+                persistParams();
                 continue;
             }
             try {
@@ -133,12 +144,17 @@ public class CloudVmReleaseTask extends BaseTask {
                 if (op != null && op.getId() != null) {
                     operationIds.add(op.getId());
                 }
+                deletedVmIds.add(vmId);
+                paramMap.put(TaskConstants.CLOUD_VM_OPERATION_IDS_KEY, new ArrayList<Long>(operationIds));
+                paramMap.put(TaskConstants.CLOUD_VM_DELETED_IDS_KEY, new ArrayList<Long>(deletedVmIds));
+                persistParams();
             } catch (Exception ex) {
                 logger.error(marker, "task {} 提交销毁云主机失败: vmId={}, reason={}", taskId, vmId, ex.getMessage(), ex);
                 return TaskFlowStatusEnum.ABORT;
             }
         }
         paramMap.put(TaskConstants.CLOUD_VM_OPERATION_IDS_KEY, new ArrayList<Long>(operationIds));
+        paramMap.put(TaskConstants.CLOUD_VM_DELETED_IDS_KEY, new ArrayList<Long>(deletedVmIds));
         logger.info(marker, "task {} 已提交全部销毁操作: operationIds={}", taskId, operationIds);
         return TaskFlowStatusEnum.SUCCESS;
     }
@@ -188,5 +204,15 @@ public class CloudVmReleaseTask extends BaseTask {
     public TaskFlowStatusEnum showResult() {
         logger.info(marker, "task {} 云主机释放完成: vmIds={}, operationIds={}", taskId, vmIds, operationIds);
         return TaskFlowStatusEnum.SUCCESS;
+    }
+
+    private void persistParams() {
+        if (taskService != null) {
+            try {
+                taskService.updateParam(taskId, JSON.toJSONString(paramMap));
+            } catch (Exception ex) {
+                logger.warn(marker, "task {} 持久化中间断点参数失败: {}", taskId, ex.getMessage());
+            }
+        }
     }
 }

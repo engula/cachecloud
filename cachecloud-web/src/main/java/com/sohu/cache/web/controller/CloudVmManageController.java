@@ -183,7 +183,12 @@ public class CloudVmManageController extends BaseController {
             List<Long> targetIds = new ArrayList<Long>();
             boolean effectiveForce = force;
             if (body != null && body.getVmIds() != null && !body.getVmIds().isEmpty()) {
-                targetIds.addAll(body.getVmIds());
+                for (Long id : body.getVmIds()) {
+                    if (id == null) {
+                        throw new CloudAdaptorException(400, "INVALID_PARAM", "vmIds 中不能包含空元素");
+                    }
+                    targetIds.add(id);
+                }
                 effectiveForce = body.isForce();
             } else if (StringUtils.isNotBlank(vmIds)) {
                 for (String part : vmIds.split(",")) {
@@ -253,7 +258,7 @@ public class CloudVmManageController extends BaseController {
             result = GeneralResponse.ok(action.get());
         } catch (CloudAdaptorException ex) {
             logger.warn("云主机接口业务异常: status={}, code={}, message={}", ex.getHttpStatus(), ex.getCode(), ex.getMessage());
-            result = GeneralResponse.error(ex.getHttpStatus(), ex.getMessage());
+            result = new GeneralResponse<Object>(false, ex.getHttpStatus(), ex.getMessage(), ex.getData());
         } catch (Exception ex) {
             logger.error("云主机接口系统异常", ex);
             result = GeneralResponse.error(500, ex.getMessage() != null ? ex.getMessage() : "系统内部错误");

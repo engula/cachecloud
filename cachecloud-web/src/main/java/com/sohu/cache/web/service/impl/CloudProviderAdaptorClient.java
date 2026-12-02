@@ -35,6 +35,7 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
+import java.net.URI;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -60,13 +61,14 @@ public class CloudProviderAdaptorClient {
     // ---- 厂商与凭证（只读脱敏视图） ----
 
     public List<CloudProviderVO> listProviders() {
-        List<CloudProviderVO> list = exchange(HttpMethod.GET, "/v1/providers", null,
+        URI uri = uriBuilder("v1", "providers").build().encode().toUri();
+        List<CloudProviderVO> list = exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudProviderVO>>>() {});
         return list == null ? Collections.<CloudProviderVO>emptyList() : list;
     }
 
     public CloudPageResult<CloudCredentialVO> listCredentials(String providerCode, String authType, int page, int size) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/credentials")
+        UriComponentsBuilder uri = uriBuilder("v1", "credentials")
                 .queryParam("page", page)
                 .queryParam("size", size);
         if (StringUtils.isNotBlank(providerCode)) {
@@ -75,49 +77,53 @@ public class CloudProviderAdaptorClient {
         if (StringUtils.isNotBlank(authType)) {
             uri.queryParam("authType", authType.trim());
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudPageResult<CloudCredentialVO>>>() {});
     }
 
     public CloudCredentialVO getCredential(Long id) {
-        return exchange(HttpMethod.GET, "/v1/credentials/" + id, null,
+        URI uri = uriBuilder("v1", "credentials", requirePathId(id, "credentialId")).build().encode().toUri();
+        return exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudCredentialVO>>() {});
     }
 
     // ---- 元数据 ----
 
     public List<CloudRegionVO> listRegions(Long credentialId) {
-        String path = "/v1/credentials/" + credentialId + "/regions";
-        List<CloudRegionVO> list = exchange(HttpMethod.GET, path, null,
+        URI uri = uriBuilder("v1", "credentials", requirePathId(credentialId, "credentialId"), "regions")
+                .build().encode().toUri();
+        List<CloudRegionVO> list = exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudRegionVO>>>() {});
         return list == null ? Collections.<CloudRegionVO>emptyList() : list;
     }
 
     public List<CloudZoneVO> listZones(Long credentialId, String regionId) {
-        String path = "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/zones";
-        List<CloudZoneVO> list = exchange(HttpMethod.GET, path, null,
+        URI uri = uriBuilder("v1", "credentials", requirePathId(credentialId, "credentialId"),
+                "regions", requirePathSegment(regionId, "regionId"), "zones")
+                .build().encode().toUri();
+        List<CloudZoneVO> list = exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudZoneVO>>>() {});
         return list == null ? Collections.<CloudZoneVO>emptyList() : list;
     }
 
     public List<CloudInstanceSpecVO> listInstanceSpecs(Long credentialId, String regionId, String zoneId) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath(
-                "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/specs");
+        UriComponentsBuilder uri = uriBuilder("v1", "credentials", requirePathId(credentialId, "credentialId"),
+                "regions", requirePathSegment(regionId, "regionId"), "specs");
         if (StringUtils.isNotBlank(zoneId)) {
             uri.queryParam("zoneId", zoneId.trim());
         }
-        List<CloudInstanceSpecVO> list = exchange(HttpMethod.GET, uri.toUriString(), null,
+        List<CloudInstanceSpecVO> list = exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudInstanceSpecVO>>>() {});
         return list == null ? Collections.<CloudInstanceSpecVO>emptyList() : list;
     }
 
     public List<CloudImageVO> listImages(Long credentialId, String regionId, String osType) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath(
-                "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/images");
+        UriComponentsBuilder uri = uriBuilder("v1", "credentials", requirePathId(credentialId, "credentialId"),
+                "regions", requirePathSegment(regionId, "regionId"), "images");
         if (StringUtils.isNotBlank(osType)) {
             uri.queryParam("osType", osType.trim());
         }
-        List<CloudImageVO> list = exchange(HttpMethod.GET, uri.toUriString(), null,
+        List<CloudImageVO> list = exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudImageVO>>>() {});
         return list == null ? Collections.<CloudImageVO>emptyList() : list;
     }
@@ -125,25 +131,26 @@ public class CloudProviderAdaptorClient {
     // ---- 启动配置代理（M4 启用服务端） ----
 
     public LaunchSettingsBundleVO getLaunchSettings(Long credentialId, String regionId, String roleScope) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/launch-settings")
-                .queryParam("credentialId", credentialId)
-                .queryParam("regionId", regionId);
+        UriComponentsBuilder uri = uriBuilder("v1", "launch-settings")
+                .queryParam("credentialId", requirePathId(credentialId, "credentialId"))
+                .queryParam("regionId", requirePathSegment(regionId, "regionId"));
         if (StringUtils.isNotBlank(roleScope)) {
             uri.queryParam("roleScope", roleScope.trim());
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<LaunchSettingsBundleVO>>() {});
     }
 
     public LaunchSettingVO saveLaunchSettings(SaveLaunchSettingRequest req) {
-        return exchange(HttpMethod.PUT, "/v1/launch-settings", req,
+        URI uri = uriBuilder("v1", "launch-settings").build().encode().toUri();
+        return exchange(HttpMethod.PUT, uri, req,
                 new ParameterizedTypeReference<CloudAdaptorResponse<LaunchSettingVO>>() {});
     }
 
     // ---- 网络 ----
 
     public CloudPageResult<CloudVpcVO> listVpcs(Long credentialId, String regionId, String vpcId, int page, int size) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/vpcs")
+        UriComponentsBuilder uri = uriBuilder("v1", "vpcs")
                 .queryParam("page", page)
                 .queryParam("size", size);
         if (credentialId != null) {
@@ -155,12 +162,12 @@ public class CloudProviderAdaptorClient {
         if (StringUtils.isNotBlank(vpcId)) {
             uri.queryParam("vpcId", vpcId.trim());
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudPageResult<CloudVpcVO>>>() {});
     }
 
     public CloudPageResult<CloudSubnetVO> listSubnets(Long credentialId, String regionId, String vpcId, String zoneId, int page, int size) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/subnets")
+        UriComponentsBuilder uri = uriBuilder("v1", "subnets")
                 .queryParam("page", page)
                 .queryParam("size", size);
         if (credentialId != null) {
@@ -175,19 +182,21 @@ public class CloudProviderAdaptorClient {
         if (StringUtils.isNotBlank(zoneId)) {
             uri.queryParam("zoneId", zoneId.trim());
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudPageResult<CloudSubnetVO>>>() {});
     }
 
     // ---- 云主机 ----
 
     public EstimateVmResult estimate(CreateCloudVmRequest req) {
-        return exchange(HttpMethod.POST, "/v1/vms/estimate", req,
+        URI uri = uriBuilder("v1", "vms", "estimate").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri, req,
                 new ParameterizedTypeReference<CloudAdaptorResponse<EstimateVmResult>>() {});
     }
 
     public CreateVmResult createVm(CreateCloudVmRequest req) {
-        return exchange(HttpMethod.POST, "/v1/vms", req,
+        URI uri = uriBuilder("v1", "vms").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri, req,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CreateVmResult>>() {});
     }
 
@@ -200,7 +209,7 @@ public class CloudProviderAdaptorClient {
                                               String hostPoolStatus,
                                               int page,
                                               int size) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/vms")
+        UriComponentsBuilder uri = uriBuilder("v1", "vms")
                 .queryParam("page", page)
                 .queryParam("size", size);
         if (credentialId != null) {
@@ -224,20 +233,22 @@ public class CloudProviderAdaptorClient {
         if (StringUtils.isNotBlank(hostPoolStatus)) {
             uri.queryParam("hostPoolStatus", hostPoolStatus.trim());
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudPageResult<CloudVmVO>>>() {});
     }
 
     public CloudVmVO getVm(Long id, boolean refresh) {
-        String path = UriComponentsBuilder.fromPath("/v1/vms/" + id)
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"))
                 .queryParam("refresh", refresh)
-                .toUriString();
-        return exchange(HttpMethod.GET, path, null,
+                .build().encode().toUri();
+        return exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudVmVO>>() {});
     }
 
     public CloudVmVO getVmByIp(String ip) {
-        return exchange(HttpMethod.GET, "/v1/vms/by-ip/" + ip.trim(), null,
+        URI uri = uriBuilder("v1", "vms", "by-ip", requirePathSegment(ip, "ip"))
+                .build().encode().toUri();
+        return exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudVmVO>>() {});
     }
 
@@ -245,23 +256,27 @@ public class CloudProviderAdaptorClient {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("credentialId", credentialId);
         body.put("regionId", regionId);
-        return exchange(HttpMethod.POST, "/v1/vms/sync", body,
+        URI uri = uriBuilder("v1", "vms", "sync").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri, body,
                 new ParameterizedTypeReference<CloudAdaptorResponse<SyncVmResult>>() {});
     }
 
     public CloudOperationVO startVm(Long id) {
-        return exchange(HttpMethod.POST, "/v1/vms/" + id + "/start", null,
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"), "start").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
 
     public CloudOperationVO stopVm(Long id, boolean force) {
-        return exchange(HttpMethod.POST, "/v1/vms/" + id + "/stop",
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"), "stop").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri,
                 Collections.<String, Object>singletonMap("force", force),
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
 
     public CloudOperationVO rebootVm(Long id, boolean force) {
-        return exchange(HttpMethod.POST, "/v1/vms/" + id + "/reboot",
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"), "reboot").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri,
                 Collections.<String, Object>singletonMap("force", force),
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
@@ -270,12 +285,14 @@ public class CloudProviderAdaptorClient {
         Map<String, Object> body = new LinkedHashMap<String, Object>();
         body.put("force", force);
         body.put("releaseDisks", true);
-        return exchange(HttpMethod.POST, "/v1/vms/" + id + "/delete", body,
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"), "delete").build().encode().toUri();
+        return exchange(HttpMethod.POST, uri, body,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
 
     public CloudVmVO updateHostPool(Long id, String status) {
-        return exchange(HttpMethod.PUT, "/v1/vms/" + id + "/host-pool",
+        URI uri = uriBuilder("v1", "vms", requirePathId(id, "vmId"), "host-pool").build().encode().toUri();
+        return exchange(HttpMethod.PUT, uri,
                 Collections.<String, Object>singletonMap("status", status),
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudVmVO>>() {});
     }
@@ -283,16 +300,17 @@ public class CloudProviderAdaptorClient {
     // ---- 异步操作 ----
 
     public CloudOperationVO getOperation(Long id) {
-        return exchange(HttpMethod.GET, "/v1/operations/" + id, null,
+        URI uri = uriBuilder("v1", "operations", requirePathId(id, "operationId")).build().encode().toUri();
+        return exchange(HttpMethod.GET, uri, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
 
     public CloudOperationVO getOperation(Long id, int waitSeconds) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/operations/" + id);
+        UriComponentsBuilder uri = uriBuilder("v1", "operations", requirePathId(id, "operationId"));
         if (waitSeconds > 0) {
             uri.queryParam("waitSeconds", waitSeconds);
         }
-        return exchange(HttpMethod.GET, uri.toUriString(), null,
+        return exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<CloudOperationVO>>() {});
     }
 
@@ -307,7 +325,7 @@ public class CloudProviderAdaptorClient {
             }
             joined.append(ids.get(i));
         }
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/operations")
+        UriComponentsBuilder uri = uriBuilder("v1", "operations")
                 .queryParam("ids", joined.toString());
         if (waitSeconds > 0) {
             uri.queryParam("waitSeconds", waitSeconds);
@@ -315,22 +333,47 @@ public class CloudProviderAdaptorClient {
         if (StringUtils.isNotBlank(waitFor)) {
             uri.queryParam("waitFor", waitFor.trim());
         }
-        List<CloudOperationVO> list = exchange(HttpMethod.GET, uri.toUriString(), null,
+        List<CloudOperationVO> list = exchange(HttpMethod.GET, uri.build().encode().toUri(), null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudOperationVO>>>() {});
         return list == null ? Collections.<CloudOperationVO>emptyList() : list;
     }
 
     // ---- 统一请求执行与错误解包 ----
 
-    private <T> T exchange(HttpMethod method,
-                           String pathAndQuery,
-                           Object body,
-                           ParameterizedTypeReference<CloudAdaptorResponse<T>> responseType) {
+    private UriComponentsBuilder uriBuilder(String... pathSegments) {
         String base = properties.getBaseUrl();
         if (base == null || base.trim().isEmpty()) {
             throw new CloudAdaptorException(500, "CONFIG_ERROR", "未配置 cachecloud.cloud.adaptor.base-url");
         }
-        String url = (base.endsWith("/") ? base.substring(0, base.length() - 1) : base) + pathAndQuery;
+        String trimmed = base.trim();
+        String cleanBase = trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+        return UriComponentsBuilder.fromHttpUrl(cleanBase).pathSegment(pathSegments);
+    }
+
+    private static String requirePathId(Long id, String paramName) {
+        if (id == null) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", "缺少必要参数: " + paramName);
+        }
+        return String.valueOf(id);
+    }
+
+    private static String requirePathSegment(String value, String paramName) {
+        if (StringUtils.isBlank(value)) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", "缺少必要参数: " + paramName);
+        }
+        String trimmed = value.trim();
+        if (trimmed.indexOf('/') >= 0 || trimmed.indexOf('\\') >= 0
+                || trimmed.indexOf('?') >= 0 || trimmed.indexOf('#') >= 0
+                || trimmed.contains("..")) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", "参数 " + paramName + " 包含非法路径字符");
+        }
+        return trimmed;
+    }
+
+    private <T> T exchange(HttpMethod method,
+                           URI uri,
+                           Object body,
+                           ParameterizedTypeReference<CloudAdaptorResponse<T>> responseType) {
         HttpHeaders headers = new HttpHeaders();
         headers.setAccept(Collections.singletonList(MediaType.APPLICATION_JSON));
         if (body != null) {
@@ -339,7 +382,7 @@ public class CloudProviderAdaptorClient {
         HttpEntity<Object> entity = new HttpEntity<Object>(body, headers);
 
         try {
-            ResponseEntity<String> raw = restTemplate.exchange(url, method, entity, String.class);
+            ResponseEntity<String> raw = restTemplate.exchange(uri, method, entity, String.class);
             int status = raw.getStatusCodeValue();
             String rawBody = raw.getBody();
             if (status >= 200 && status < 300) {
