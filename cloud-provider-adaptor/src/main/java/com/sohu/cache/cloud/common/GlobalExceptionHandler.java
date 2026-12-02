@@ -1,0 +1,85 @@
+package com.sohu.cache.cloud.common;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.validation.BindException;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import javax.validation.ConstraintViolation;
+import javax.validation.ConstraintViolationException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 全局异常处理器，将业务异常、参数校验异常与未知异常统一封装为 ApiResponse
+ */
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiResponse<List<String>>> handleMethodArgumentNotValid(MethodArgumentNotValidException ex) {
+        List<String> problems = new ArrayList<String>();
+        for (FieldError error : ex.getBindingResult().getFieldErrors()) {
+            problems.add(error.getField() + ": " + error.getDefaultMessage());
+        }
+        return ResponseEntity.status(ErrorCode.INVALID_PARAM.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INVALID_PARAM, "参数校验失败: " + String.join("; ", problems), problems));
+    }
+
+    @ExceptionHandler(BindException.class)
+    public ResponseEntity<ApiResponse<List<String>>> handleBindException(BindException ex) {
+        List<String> problems = new ArrayList<String>();
+        for (FieldError error : ex.getBindingResult().getFieldErrors()) {
+            problems.add(error.getField() + ": " + error.getDefaultMessage());
+        }
+        return ResponseEntity.status(ErrorCode.INVALID_PARAM.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INVALID_PARAM, "参数校验失败: " + String.join("; ", problems), problems));
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)
+    public ResponseEntity<ApiResponse<List<String>>> handleConstraintViolation(ConstraintViolationException ex) {
+        List<String> problems = new ArrayList<String>();
+        for (ConstraintViolation<?> violation : ex.getConstraintViolations()) {
+            problems.add(violation.getPropertyPath() + ": " + violation.getMessage());
+        }
+        return ResponseEntity.status(ErrorCode.INVALID_PARAM.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INVALID_PARAM, "参数校验失败: " + String.join("; ", problems), problems));
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotReadable(HttpMessageNotReadableException ex) {
+        return ResponseEntity.status(ErrorCode.INVALID_PARAM.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INVALID_PARAM, "请求体格式错误"));
+    }
+
+    @ExceptionHandler({MissingServletRequestParameterException.class, MethodArgumentTypeMismatchException.class})
+    public ResponseEntity<ApiResponse<Void>> handleMissingOrBadParam(Exception ex) {
+        return ResponseEntity.status(ErrorCode.INVALID_PARAM.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INVALID_PARAM, "请求参数无效: " + ex.getMessage()));
+    }
+
+    @ExceptionHandler(CpaException.class)
+    public ResponseEntity<ApiResponse<Object>> handleCpaException(CpaException ex) {
+        ErrorCode code = ex.getCode() == null ? ErrorCode.INTERNAL_ERROR : ex.getCode();
+        return ResponseEntity.status(code.getHttpStatus())
+                .body(ApiResponse.error(code, ex.getMessage(), ex.getData()));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiResponse<Void>> handleUnexpected(Exception ex) {
+        String requestId = MDC.get(RequestIdFilter.MDC_REQUEST_ID);
+        log.error("未捕获异常 requestId={}", requestId, ex);
+        return ResponseEntity.status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
+                .body(ApiResponse.error(ErrorCode.INTERNAL_ERROR, "服务内部错误"));
+    }
+}
