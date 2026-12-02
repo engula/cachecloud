@@ -1,13 +1,15 @@
 # `com.sohu.cache.cloud.provider`
 
-云厂商抽象层（SPI）、注册表与通用元数据服务。
+云厂商抽象层（SPI）、注册表、客户端缓存、价格目录与通用元数据服务。
 
 ## 类清单
 - `CloudProvider` — 统一云厂商 SPI（元数据、网络、云主机生命周期），屏蔽具体云 SDK 及 Docker 细节。
 - `CredentialAuthType` — 凭证认证类型枚举（`AK_SK`、`STS_TOKEN`、`ASSUME_ROLE`、`RUNTIME_IDENTITY`）。
 - `CallerIdentity` — `verifyCredential` 返回的调用者身份 `{accountId, userId, arn}`。
-- `ProviderException` — 云端或后端调用失败异常，携带错误码、消息、请求 ID 与限流标记，映射为 HTTP 422。
+- `ProviderException` — 云端或后端调用失败异常，携带错误码、消息、请求 ID 与限流标记 `throttling`，映射为 HTTP 422。
 - `CloudProviderRegistry` — 收集全部 `CloudProvider` Bean 按 `code` 分发，未知厂商抛 400 `INVALID_PARAM`。
-- `CredentialClientRegistry` — 按 `(credentialId, cacheKey, type)` 缓存 SDK 客户端并在轮换/驱逐/停机时关闭 `AutoCloseable`。
-- `MetadataService` — 带 Guava TTL 缓存的区域/可用区/规格/镜像查询，并结合 `VmRules` 计算规格 `eligible` 与排序。
-- `MetadataController` — `/v1/providers` 与 `/v1/credentials/{id}/regions/**` 元数据 REST 接口。
+- `CredentialClientRegistry` — 按 `(credentialId, cacheKey, type)` 缓存 SDK 客户端，支持注册驱逐监听器（联动 `MetadataService.invalidate`）并在轮换/驱逐/停机时关闭 `AutoCloseable`。
+- `PriceTable` — 从 `classpath:price-table.json` 或外部路径加载/热重载规格按小时与包月单价。
+- `InstanceCatalogService` — 将 `MetadataService` 返回的规格与 `PriceTable` 单价、`VmRules` `eligible` 规则融合并排序。
+- `MetadataService` — 带 Guava TTL 缓存的区域/可用区/规格/镜像查询，并监听凭证驱逐事件自动失效缓存。
+- `MetadataController` — `/v1/providers`、`/v1/credentials/{id}/regions/**` 与 `/v1/prices/reload` REST 接口。

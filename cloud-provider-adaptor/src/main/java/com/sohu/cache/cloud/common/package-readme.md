@@ -7,5 +7,5 @@
 - `ApiResponse<T>` — 统一 JSON 响应信封 `{success, code, message, data, requestId}`，从 MDC 读取 `requestId`。
 - `CpaException` — 业务与校验异常，携带 `ErrorCode` 与可选结构化 `data`。
 - `PageResult<T>` — 统一分页数据结构 `{total, page, size, items}`。
-- `GlobalExceptionHandler` — `@RestControllerAdvice`，将参数校验、JSON 解析、`CpaException`、`ProviderException`（422 `PROVIDER_ERROR`）及未捕获异常映射为标准 `ApiResponse`（500 不向客户端透传内部异常细节）。
+- `GlobalExceptionHandler` — `@RestControllerAdvice`，将参数校验、JSON 解析、`CpaException`、`ProviderException`（422 `PROVIDER_ERROR`，携带 `{providerCode, providerErrorCode, providerMessage, providerRequestId, throttling}`）、`AsyncRequestTimeoutException`（503 兜底）及未捕获异常映射为标准 `ApiResponse`（500 不向客户端透传内部异常细节）。
 - `RequestIdFilter` — `OncePerRequestFilter`（顺序 `HIGHEST_PRECEDENCE + 20`，位于 `HmacAuthFilter` 之后），生成或透传 `X-Request-Id` 并写入响应头及 MDC（`requestId`、`cpaClient`）。

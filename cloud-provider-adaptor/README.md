@@ -1,6 +1,6 @@
 # cloud-provider-adaptor
 
-独立运行的云厂商适配器服务，为 CacheCloud 提供云凭证管理、区域/可用区/规格/镜像查询、VPC/子网管理以及云主机生命周期管理 HTTP API（`/v1/**`）。
+独立运行的云厂商适配器服务，为 CacheCloud 提供云凭证管理、区域/可用区/规格/价格/镜像查询、运行期默认启动配置、VPC/子网管理、云主机生命周期管理以及异步操作长轮询 HTTP API（`/v1/**`）。
 
 详细设计与实施计划见：
 - [Adaptor 详细设计](../docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md)
@@ -15,7 +15,7 @@
 # 仅构建本模块
 JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cloud-provider-adaptor clean package
 
-# 仅运行本模块单元测试（仅本模块启用了 surefire 测试）
+# 仅运行本模块单元测试
 JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cloud-provider-adaptor test
 
 # 全仓库构建（CI 一致性检查）
@@ -29,17 +29,99 @@ JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -B package
 
 ```bash
 CPA_CREDENTIAL_ENCRYPT_KEY=$(openssl rand -base64 32) \
-CPA_CLIENT_CACHECLOUD_WEB_SECRET=dev \
-CPA_BOOTSTRAP_SSH_PASSWORD=cachecloud-open \
+CPA_CLIENT_CACHECLOUD_WEB_SECRET=<your-local-hmac-secret> \
+CPA_BOOTSTRAP_SSH_PASSWORD=<your-local-ssh-password> \
 java -jar cloud-provider-adaptor/target/cloud-provider-adaptor.jar --spring.profiles.active=local
 ```
 
-3. 健康检查与签名调用示例：
+启用严格同 VPC 网络守卫（`strict`）：
 
 ```bash
-curl -s http://127.0.0.1:8889/actuator/health
-CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/providers
+java -jar cloud-provider-adaptor/target/cloud-provider-adaptor.jar \
+  --spring.profiles.active=local \
+  --cpa.network.enforce-mode=strict \
+  --cpa.network.home.provider-code=docker \
+  --cpa.network.home.region-id=local \
+  --cpa.network.home.vpc-id=vpc-local
 ```
+
+## API 端点总览与示例
+
+所有 `/v1/**` 请求须携带四个 HMAC-SHA256 请求头（`X-CPA-Access-Key`、`X-CPA-Timestamp`、`X-CPA-Nonce`、`X-CPA-Signature`），可使用辅助脚本 `script/cpa-curl.sh` 签名调用（需设置 `CPA_AK` 与 `CPA_SK` 环境变量）：
+
+### 1. 凭证管理（`/v1/credentials`）
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/credentials` | 凭证脱敏分页列表（含 `expiresSoon` 标记） |
+| `GET /v1/credentials/{id}` | 凭证详情（仅返回脱敏摘要） |
+| `POST /v1/credentials` | 新增凭证（支持 `AK_SK`、`STS_TOKEN`、`ASSUME_ROLE`、`RUNTIME_IDENTITY`；`ASSUME_ROLE` 仅本次返回 `generatedExternalId`） |
+| `PUT /v1/credentials/{id}` | 更新名称/描述/STS 令牌或轮换密文（轮换后自动驱逐 SDK 客户端缓存与元数据缓存） |
+| `POST /v1/credentials/{id}/verify` | 实时调用云端验证凭证有效性并返回 `{valid, accountId, userId, arn}` |
+| `POST /v1/credentials/{id}/reset` | 一键重置凭证（清空敏感密文并置为 `DISABLED`，释放旧密钥轮换空间） |
+| `GET /v1/credentials/{id}/assume-role-template` | 生成 AWS IAM / 阿里云 RAM 最小权限策略与含 `sts:ExternalId` 的信任策略模板 |
+| `DELETE /v1/credentials/{id}` | 删除凭证（仍被活跃云主机或 VPC 引用时返回 409） |
+
+```bash
+# 查看凭证列表与验证
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh GET /v1/credentials
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh POST /v1/credentials/1/verify
+```
+
+### 2. 元数据、价格表与运行期启动设置（`/v1/providers`、`/v1/prices`、`/v1/launch-settings`）
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/providers` | 已启用云厂商列表 |
+| `GET /v1/credentials/{id}/regions` | 区域列表（TTL 缓存） |
+| `GET /v1/credentials/{id}/regions/{regionId}/zones` | 可用区列表 |
+| `GET /v1/credentials/{id}/regions/{regionId}/instance-types` | 规格目录（融合 `VmRules` `eligible` 判定与 `price-table.json` 月度单价，支持 `zoneId`、`eligibleOnly`、`minVcpu`、`minMemoryGb`） |
+| `GET /v1/credentials/{id}/regions/{regionId}/images` | 镜像列表（支持 `osType` 过滤） |
+| `POST /v1/prices/reload` | 热加载 `price-table.json` |
+| `GET /v1/launch-settings?credentialId=&regionId=&roleScope=` | 查询运行期默认启动设置与合并后的 `effective` 视图（`DATA/SENTINEL → DEFAULT → YAML`） |
+| `PUT /v1/launch-settings` | 保存运行期默认启动设置（实时强校验可用区、合规规格、镜像与子网） |
+
+```bash
+# 查询规格目录并热加载价格表
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh \
+  GET "/v1/credentials/1/regions/local/instance-types?eligibleOnly=true"
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh POST /v1/prices/reload
+```
+
+### 3. 网络管理（`/v1/vpcs`、`/v1/subnets`）
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/vpcs` / `POST /v1/vpcs/sync` | 分页查询与从云端同步/纳管 VPC（纳管标记 `managed=0`） |
+| `POST /v1/vpcs` / `DELETE /v1/vpcs/{id}` | 异步创建（202；`strict` 模式与本地 Docker 禁止新建）与删除自建 VPC（`managed=0` 返回 409） |
+| `GET /v1/subnets` / `POST /v1/subnets/sync` | 分页查询与同步/纳管子网 |
+| `POST /v1/subnets` / `DELETE /v1/subnets/{id}` | 异步创建（受同 VPC 守卫校验）与删除自建子网 |
+
+```bash
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh \
+  POST /v1/vpcs/sync '{"credentialId":1,"regionId":"local"}'
+CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-curl.sh \
+  POST /v1/subnets/sync '{"credentialId":1,"regionId":"local","vpcId":"vpc-local"}'
+```
+
+### 4. 云主机生命周期（`/v1/vms`）
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /v1/vms/estimate` | 启动前估算：返回推荐/校验后规格、可用区槽位分配 `zoneAssignments`（含 `placementRole`）及 `projectedMonthlyCost` |
+| `POST /v1/vms` | 异步创建云主机（202），支持 `zonePlan` 主从跨区亲和与多组 `runInstances`（部分失败保留已创建实例） |
+| `GET /v1/vms` / `GET /v1/vms/{id}?refresh=false` / `GET /v1/vms/by-ip?ip=` | 分页（支持 `zoneId`、`placementRole`、`status`、`hostPoolStatus`）、详情与按内网 IP 查询 |
+| `POST /v1/vms/sync` | 从云端同步实例状态并纳管外部实例（`managed=0`） |
+| `POST /v1/vms/{id}/{start,stop,reboot}` | 异步启停与重启（202） |
+| `DELETE /v1/vms/{id}?force=false&releaseDisks=true` | 异步销毁（`managed=0` 拒绝；`hostPoolStatus=REGISTERED` 需 `force=true`） |
+| `PATCH /v1/vms/{id}/host-pool` | 回写 CacheCloud 主机池注册状态（`REGISTERED` / `REMOVED`） |
+
+### 5. 异步操作与长轮询（`/v1/operations`）
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/operations/{id}?waitSeconds=0` | 查询单条操作；`waitSeconds` 在 `1..30` 内启用 `DeferredResult` 长轮询，到达终态立即返回，超时返回 200 及最新快照 |
+| `GET /v1/operations?ids=1,2&waitSeconds=0&waitFor=any` | 批量查询或分页列表；长轮询支持 `waitFor=any|all`（必须传 `ids`，超上限返回 400） |
+
+### 6. 本地开发重置（`/v1/local/reset`，仅 `docker.enabled=true` 且 `local*` profile）
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /v1/local/reset` | 清理本地 `cpa-vm-*` 容器并重置 `cloud_vm` / `cloud_operation` / `cloud_vpc` / `cloud_subnet` 测试状态 |
 
 ## 端口与配置
 
@@ -50,24 +132,12 @@ CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh 
 | 数据库 Schema | `cloud_provider_adaptor`（见 `sql/1.0.sql`） |
 | API 文档 | `/swagger-ui.html`、`/v2/api-docs` |
 
-## 依赖基线
+## 统一响应与错误码
 
-M0 阶段（不含云厂商 SDK，无 `log4j-api`）的 `mvn -pl cloud-provider-adaptor dependency:tree` 核心直接依赖：
-
-```text
-com.sohu.tv:cloud-provider-adaptor:jar:1.0-SNAPSHOT
-+- org.springframework.boot:spring-boot-starter-web:jar:2.2.9.RELEASE:compile
-+- org.springframework.boot:spring-boot-starter-validation:jar:2.2.9.RELEASE:compile
-+- org.springframework.boot:spring-boot-starter-jdbc:jar:2.2.9.RELEASE:compile
-+- org.springframework.boot:spring-boot-starter-actuator:jar:2.2.9.RELEASE:compile
-+- org.springframework.boot:spring-boot-starter-logging:jar:2.2.9.RELEASE:compile (log4j-api / log4j-to-slf4j 已排除)
-+- org.mybatis.spring.boot:mybatis-spring-boot-starter:jar:2.1.4:compile
-+- com.zaxxer:HikariCP:jar:3.3.1:compile
-+- mysql:mysql-connector-java:jar:8.0.29:compile
-+- org.projectlombok:lombok:jar:1.18.30:provided
-+- com.google.guava:guava:jar:32.1.2-jre:compile
-+- io.springfox:springfox-swagger2:jar:2.9.2:compile
-+- io.springfox:springfox-swagger-ui:jar:2.9.2:compile
-+- org.springframework.boot:spring-boot-starter-test:jar:2.2.9.RELEASE:test
-\- junit:junit:jar:4.13.1:test
-```
+所有接口均返回 `{success, code, message, data, requestId}`：
+- `400 INVALID_PARAM` — 参数或启动规则校验失败（`data` 包含 `problems[]`）
+- `401 UNAUTHORIZED` / `403 FORBIDDEN` — HMAC 验签、时间窗、Nonce 重放或来源 CIDR 校验失败
+- `404 NOT_FOUND` — 资源不存在
+- `409 CONFLICT` / `CREDENTIAL_EXPIRED` / `CREDENTIAL_EXPIRING` / `VPC_MISMATCH` — 状态冲突、凭证过期/即将过期或跨 VPC 守卫拦截
+- `422 PROVIDER_ERROR` — 云厂商调用失败，`data` 包含 `{providerCode, providerErrorCode, providerMessage, providerRequestId, throttling}`
+- `500 INTERNAL_ERROR` — 未预期内部错误（不向客户端透传内部异常细节）
