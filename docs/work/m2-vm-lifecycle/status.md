@@ -11,7 +11,7 @@
 | M2.4 | Power actions & delete on containers | done | A1 | 125/125 tests |
 | M2.5 | Sync & IP reuse | done | A1 | 125/125 tests |
 | M2.6 | Host-pool write-back & delete guard | done | A1 | 125/125 tests |
-| M2.7 | Local-loop verification script | in-progress | A1 | — |
+| M2.7 | Local-loop verification script | done | A1 | live local-loop.sh pass |
 
 ## Blockers
 - none
