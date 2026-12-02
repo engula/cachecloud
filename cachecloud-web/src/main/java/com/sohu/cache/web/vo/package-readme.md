@@ -41,7 +41,7 @@ Data carriers with no behaviour beyond Lombok accessors and a few derived fields
 |---|---|
 | `MachineEnv` | Container parameters (`overcommit_memory`, `swappines`, THP enable/defrag, `nproc`) and host parameters (`somaxconn`, `fsync_delay_times`, `nproc_threads`, `sshPass`, `unlimit_used`/`unlimit`, `diskUsed`, `instanceNum`); static `checkContainer(env)`/`checkHost(env)` compare them with hard-coded expected values and return a `CheckEnum` value; `getDefaultEnv()` is the all-`-1` placeholder shown when collection failed. |
 | `AlertConfig` | `value`/`info` pair with explicit `equals`/`hashCode`; used by `InstanceAlertValueController.distinctUsedGlobalAlert`. |
-| `GeneralResponse<T>` | JSON envelope `success`/`status`/`error`/`data` with `ok()`/`ok(data)`/`error(status, error)`; used by `LoginController.loginCheck` and `AppScrollRestartController`. |
+| `GeneralResponse<T>` | JSON envelope `success`/`status`/`error`/`data` with `ok()`/`ok(data)`/`error(status, error)`; used by `LoginController.loginCheck`, `AppScrollRestartController`, and `CloudVmManageController`. Sub-package `cloud/` holds all `cloud-provider-adaptor` request/VO models (see `cloud/package-readme.md`). |
 
 ## How it's wired
 Plain POJOs: Lombok `@Data` everywhere except `AlertConfig` (hand-written accessors). Not Spring beans and not MyBatis alias types; the only one referenced from a mapper is `AppUserVo`, spelled out fully-qualified as the `resultType` of `AppUserDao.getUserWithBizList` (it lies outside `typeAliasesPackage`). `GeneralResponse` is serialised with fastjson `JSONObject.toJSONString` in `AppScrollRestartController` and via `@ResponseBody` in `LoginController.loginCheck`; the check-result objects are serialised with fastjson into the assist Redis.

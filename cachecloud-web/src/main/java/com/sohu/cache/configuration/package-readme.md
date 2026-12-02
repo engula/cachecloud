@@ -15,6 +15,7 @@ Small `@Configuration` classes, picked up by the `@SpringBootApplication` scan, 
 | `AppClientReportBean` | Defines `DealClientReportService` (`DealClientReportServiceImpl`, `initMethod = "init"`, which assembles the client-report async pool). |
 | `FreemakerCustomConfig` | Rewrites the auto-configured Freemarker `configuration` bean: template exceptions ignored (`IGNORE_HANDLER`), `useAdaptersForContainers` on. |
 | `WebAntPathConfig` | `WebMvcConfigurer` enabling suffix pattern matching and path-extension content negotiation. |
+| `CloudAdaptorProperties` / `CloudAdaptorConfig` | Binds `cachecloud.cloud.adaptor.*` and defines `cloudAdaptorRestTemplate` with HMAC-SHA256 `HmacRequestInterceptor` (signing raw path without query string) and non-throwing `ResponseErrorHandler`. |
 
 ## How it's wired
 All classes are `@Configuration` discovered by component scan; no XML entry references them. Their beans are consumed as follows:

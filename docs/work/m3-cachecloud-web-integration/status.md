@@ -9,8 +9,8 @@
 | M3.2 | CloudVmService mapping & guards | done | A1 | 21/21 web tests |
 | M3.3 | Task jobs (`CloudVmProvisionTask` / `CloudVmReleaseTask`) | done | A1 | 25/25 web tests |
 | M3.4 | Controller & wiring | done | A1 | 29/29 web + 136/136 cpa tests |
-| M3.5 | Redis binaries repository (`cpa-dev-repo`) | in-progress | A1 | — |
-| M3.6 | End-to-end local loop (steps 1–8) | todo | — | — |
+| M3.5 | Redis binaries repository (`cpa-dev-repo`) | done | A1 | wget + redis-server v=6.2.4 ok |
+| M3.6 | End-to-end local loop (steps 1–8) | in-progress | A1 | — |
 | M3.7 | Docs & footprint review + Agent 2 sign-off | todo | — | — |
 
 ## Blockers

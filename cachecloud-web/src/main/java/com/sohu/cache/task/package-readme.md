@@ -3,7 +3,7 @@
 Module: `cachecloud-web` · Task-flow engine: a persisted queue of step-wise jobs that deploy, operate on and diagnose Redis applications.
 
 ## Purpose
-Defines what a "task" is — a `task_queue` row that names a prototype `BaseTask` bean and is executed as an ordered list of steps recorded in `task_step_flow` — and the `TaskService` API that controllers and parent tasks use to enqueue work. Touch this package when adding a task type, changing how steps are sequenced or resumed, or changing how progress and logs are persisted. Sub-packages: `com.sohu.cache.task.constant`, `com.sohu.cache.task.entity`, `com.sohu.cache.task.impl`, `com.sohu.cache.task.tasks` (with `.analysis`, `.daily`, `.diagnosticTask`, `.install`, `.resource`), `com.sohu.cache.task.util`.
+Defines what a "task" is — a `task_queue` row that names a prototype `BaseTask` bean and is executed as an ordered list of steps recorded in `task_step_flow` — and the `TaskService` API that controllers and parent tasks use to enqueue work. Touch this package when adding a task type, changing how steps are sequenced or resumed, or changing how progress and logs are persisted. Sub-packages: `com.sohu.cache.task.constant`, `com.sohu.cache.task.entity`, `com.sohu.cache.task.impl`, `com.sohu.cache.task.tasks` (with `.analysis`, `.cloud`, `.daily`, `.diagnosticTask`, `.install`, `.resource`), `com.sohu.cache.task.util`.
 
 ## Key classes
 | Class | Role |

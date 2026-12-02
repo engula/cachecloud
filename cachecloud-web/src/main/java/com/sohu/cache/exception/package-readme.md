@@ -10,6 +10,7 @@ Holds the module's only application-defined exceptions. `SSHException` is the si
 |---|---|
 | `SSHException` | Thrown by `SSHService`, `SSHTemplate`, `SSHUtil` and their callers when a remote session cannot be obtained or arguments are invalid. Four standard constructors. |
 | `IllegalParamException` | Invalid parameter. Its only `throw` is in `SSHUtil.getMachineInfo` for a blank `ip`, immediately wrapped into `SSHException`. |
+| `CloudAdaptorException` | Unchecked (`RuntimeException`) structured error carrying `httpStatus`, `code`, `message`, and `data` from `cloud-provider-adaptor` calls or `CloudVmService` guards; translated to `GeneralResponse.error` by `CloudVmManageController`. |
 
 ## How it's wired
 Plain classes; no Spring involvement.

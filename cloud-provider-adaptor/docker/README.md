@@ -27,8 +27,14 @@ docker compose -f cloud-provider-adaptor/docker/docker-compose.yml up -d
 > ```
 
 ### Redis 二进制包仓库（`cpa-dev-repo`）
-- 将 `system_resource` 表引用的 `<name>-make.tar.gz` 放入 `cloud-provider-adaptor/docker/repo/redis/` 目录。
-- 在 `cachecloud_open.system_resource` 中将仓库地址（`type=1`）设为 `http://cpa-dev-repo`（末尾不带 `/redis`，部署脚本会自动拼接 `/redis/`）。
+- 执行以下命令在 Ubuntu 22.04 容器内编译并生成与 `cpa-dev-vm:ubuntu-22.04` glibc 兼容的 `redis-6.2.4-make.tar.gz`（写入 `cloud-provider-adaptor/docker/repo/redis/`，已由 `.gitignore` 忽略二进制包）：
+  ```bash
+  bash cloud-provider-adaptor/docker/build-redis-pkg.sh 6.2.4
+  ```
+- 在 `cachecloud_open.system_resource` 中将仓库地址（`type=1`）设为 `http://cpa-dev-repo`（末尾不带 `/redis`，部署脚本会自动拼接 `/redis/`）：
+  ```sql
+  UPDATE cachecloud_open.system_resource SET url = 'http://cpa-dev-repo' WHERE type = 1;
+  ```
 
 ## 3. 启动适配器（local 模式）
 

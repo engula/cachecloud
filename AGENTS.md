@@ -12,9 +12,11 @@ Redis management platform (Standalone/Sentinel/Cluster). Java 8, Spring Boot 2.2
 
 ## Tests
 
-- `cachecloud-web` and `cachecloud-custom` have no `src/test`, and surefire defaults to `<skipTests>true</skipTests>` in the root pom.
-- **`cloud-provider-adaptor` is the only module with unit tests** (JUnit 4 + Mockito, `maven-surefire-plugin` 2.22.2 with `<skipTests>false</skipTests>`):
+- `cachecloud-custom` has no `src/test`, and surefire defaults to `<skipTests>true</skipTests>` in the root pom.
+- **`cloud-provider-adaptor`** runs full JUnit 4 + Mockito unit tests (`maven-surefire-plugin` 2.22.2, `<skipTests>false</skipTests>`):
   `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cloud-provider-adaptor test`
+- **`cachecloud-web`** runs scoped JUnit 4 + Mockito unit tests strictly for the cloud integration classes (`**/cloud/**/*Test.java`, `**/web/util/HmacSignerTest.java`, `**/Cloud*Test.java`, `surefire-junit47` 2.22.2, `<skipTests>false</skipTests>`):
+  `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cachecloud-web test`
 - No linter/formatter config exists.
 
 ## Modules and extension points
@@ -54,4 +56,5 @@ Any feature or bug fix on `cloud-provider-adaptor` (new module) or on the cachec
 1. `docs/ai-workflow/README.md`, then `docs/ai-workflow/constitution.md` — required before touching that code (stage model, Agent 1 / Agent 2 roles, TDD rules, hard constraints).
 2. `docs/plans/2026-12-01-milestones.md` — what to build next (local dev model first, M0 → M3), each task with design references and its verification.
 3. Source of truth, in order: design docs `docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md` and `docs/design/2026-12-01-cachecloud-cloud-vm-integration-detailed-design.md` → plan `docs/plans/2026-12-01-cloud-provider-adaptor-plan.md` → milestone tasks → `docs/work/<slug>/` task cards → code. Code never silently contradicts the design; change the design first.
-4. Features follow `docs/ai-workflow/feature-workflow.md`, bugs `docs/ai-workflow/bugfix-workflow.md`; every stage leaves an artifact under `docs/work/<slug>/`. Tests are TDD (JUnit 4 + Mockito), enabled only in `cloud-provider-adaptor` (`docs/ai-workflow/tdd-conventions.md`). Milestone M0 (secure skeleton) is implemented; next milestones follow `docs/plans/2026-12-01-milestones.md`.
+4. Features follow `docs/ai-workflow/feature-workflow.md`, bugs `docs/ai-workflow/bugfix-workflow.md`; every stage leaves an artifact under `docs/work/<slug>/`. Tests are TDD (JUnit 4 + Mockito), enabled in `cloud-provider-adaptor` and scoped to the cloud integration classes in `cachecloud-web` (`docs/ai-workflow/tdd-conventions.md`).
+5. **Co-located integration (`cachecloud-web` ↔ `cloud-provider-adaptor`)**: both run on the same host (loopback `127.0.0.1:8081`, HMAC-SHA256 via `cachecloud.cloud.adaptor.*` in `application-{local,test,online,open}.yml`). Admin JSON endpoints live under `/manage/cloudVm/*` (`CloudVmManageController`, guarded by `ManageUserLoginInterceptor` in `spring/spring-mvc.xml`); async workflows run via `CloudVmProvisionTask` / `CloudVmReleaseTask` (`task/tasks/cloud/`). Milestones M0–M3 are implemented; next milestones follow `docs/plans/2026-12-01-milestones.md`.
