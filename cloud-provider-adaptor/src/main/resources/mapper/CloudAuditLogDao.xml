@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.sohu.cache.cloud.credential.dao.CloudAuditLogDao">
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO cloud_audit_log (
+            client_key, action, resource_type, resource_id, detail, client_ip, request_id
+        ) VALUES (
+            #{clientKey}, #{action}, #{resourceType}, #{resourceId}, #{detail}, #{clientIp}, #{requestId}
+        )
+    </insert>
+
+    <select id="selectPage" resultType="com.sohu.cache.cloud.credential.entity.CloudAuditLog">
+        SELECT id, client_key, action, resource_type, resource_id, detail, client_ip, request_id, create_time
+        FROM cloud_audit_log
+        <where>
+            <if test="resourceType != null and resourceType != ''">
+                AND resource_type = #{resourceType}
+            </if>
+            <if test="resourceId != null and resourceId != ''">
+                AND resource_id = #{resourceId}
+            </if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+</mapper>

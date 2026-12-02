@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
@@ -18,6 +19,7 @@ import java.util.Set;
  * 校验日志与异常消息仅输出配置项名称，绝不输出任何密钥明文或密文值。
  */
 @Component
+@Order(0)
 public class StartupValidator implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(StartupValidator.class);

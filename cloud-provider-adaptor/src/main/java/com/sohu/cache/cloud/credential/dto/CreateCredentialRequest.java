@@ -1,0 +1,40 @@
+package com.sohu.cache.cloud.credential.dto;
+
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import lombok.Data;
+import lombok.ToString;
+
+import javax.validation.constraints.NotBlank;
+import javax.validation.constraints.NotNull;
+import javax.validation.constraints.Size;
+
+/**
+ * 创建云凭证请求（toString 排除全部敏感字段，严禁日志打印明文密钥）
+ */
+@Data
+@ToString(exclude = {"accessKeyId", "accessKeySecret", "securityToken", "externalId", "sessionPolicy"})
+public class CreateCredentialRequest {
+
+    @NotBlank(message = "凭证名称不能为空")
+    @Size(max = 64, message = "凭证名称长度不能超过64")
+    private String name;
+
+    @NotBlank(message = "云厂商编码不能为空")
+    @Size(max = 32, message = "云厂商编码长度不能超过32")
+    private String providerCode;
+
+    @NotNull(message = "认证类型不能为空")
+    private CredentialAuthType authType;
+
+    private String accessKeyId;
+    private String accessKeySecret;
+    private String securityToken;
+    private String roleArn;
+    private String roleSessionName;
+    private String externalId;
+    private Integer roleSessionDurationSeconds;
+    private String sessionPolicy;
+    private String baseSource;
+    private String accountAlias;
+    private String extraJson;
+}
