@@ -16,3 +16,8 @@
 6. **Important** — Unit test gaps (`FAMILY_NOT_ALLOWED`, `NOT_AVAILABLE_IN_ZONE`, `LocalController` `JdbcTemplate` DB update, `CredentialService` duplicate name/disabled/404/paging clamps, `CredentialMasker` short strings) and stale `status.md`.
    - **Fixed**: All tests added (total 91 tests, 0 failures) and `status.md` + `common/config` readmes updated.
 7. **Minor** — Added `@ToString(exclude = "externalId")` on `CreateCredentialResponse`, `Collections.unmodifiableList` in `MetadataService`, and `"subnet-devnet"` alias normalization in `DockerCloudProvider.matches`.
+
+## Round 2 delta re-review (`cbc65ad..bd24ebc`)
+- **Agent:** Agent 2 (fresh `research` subagent) · **Date:** 2026-12-01
+- Verified all 7 Round-1 items fixed with zero regressions and 91/91 unit tests passing.
+- **SPEC:** ✅ compliant · **Ready:** Yes

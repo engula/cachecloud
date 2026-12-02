@@ -23,3 +23,4 @@
 
 ## Follow-ups
 - Proceed to Milestone M2 (VM lifecycle on the local cloud: operations engine, poller, SSH probe, VM API, `local-loop.sh`).
+- M4 reminder: set `baseFromRuntime(true)` in `CredentialService.toPlainDto` for `RUNTIME_IDENTITY` / `ASSUME_ROLE(RUNTIME)` create-time verification.
