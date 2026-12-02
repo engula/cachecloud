@@ -16,3 +16,8 @@
 6. **Important** — Stale `status.md` / `design-delta.md` and `/csrf` alignment in `spec.md`.
    - **Fixed**: Updated all workflow docs.
 7. **Minor** — Deferred `CachedBodyRequestWrapper` instantiation until after `nonceCache.putIfAbsent`, rejected malformed CIDR with >1 `/`, wrapped `IllegalArgumentException` in `SecretFingerprint.buildKey`, and overrode `read(byte[], int, int)` in `CachedBodyRequestWrapper`.
+
+## Round 2 delta re-review (`63796ef..4b9293b`)
+- **Agent:** Agent 2 (fresh `research` subagent) · **Date:** 2026-12-01
+- Verified all 7 Round-1 items fixed with zero regressions and 47/47 unit tests passing.
+- **SPEC:** ✅ compliant · **Ready:** Yes
