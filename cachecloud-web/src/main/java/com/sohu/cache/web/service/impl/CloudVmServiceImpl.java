@@ -442,6 +442,23 @@ public class CloudVmServiceImpl implements CloudVmService {
         }
     }
 
+    @Override
+    public long submitProvisionTask(CreateCloudVmRequest req, String userName) {
+        ProvisionPreview preview = preview(req);
+        if (!preview.getProblems().isEmpty()) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", StringUtils.join(preview.getProblems(), "; "));
+        }
+        return taskService.addCloudVmProvisionTask(req, userName, -1L);
+    }
+
+    @Override
+    public long submitReleaseTask(List<Long> vmIds, boolean force, String userName) {
+        if (vmIds == null || vmIds.isEmpty()) {
+            throw new CloudAdaptorException(400, "INVALID_PARAM", "vmIds 不能为空");
+        }
+        return taskService.addCloudVmReleaseTask(vmIds, force, userName, -1L);
+    }
+
     private String checkHomeVpc(String targetVpcId, String targetRegionId) {
         String homeVpc = properties.getHomeVpcId();
         if (StringUtils.isBlank(homeVpc)) {

@@ -1616,4 +1616,27 @@ public class TaskServiceImpl implements TaskService {
         return generateAndSaveTaskQueue(-1, className, param, "", -1);
     }
 
+    @Override
+    public long addCloudVmProvisionTask(com.sohu.cache.web.vo.cloud.CreateCloudVmRequest req, String userName, long parentTaskId) {
+        Map<String, Object> paramMap = new HashMap<String, Object>();
+        paramMap.put(TaskConstants.CLOUD_VM_REQUEST_KEY, JSONObject.toJSONString(req));
+        paramMap.put(TaskConstants.USER_INFO_KEY, userName);
+        String param = JSONObject.toJSONString(paramMap);
+        String importantInfo = "cloudVm provision: cred=" + req.getCredentialId()
+                + ", region=" + req.getRegionId()
+                + ", count=" + (req.getCount() == null ? 1 : req.getCount());
+        return generateAndSaveTaskQueue(-1, TaskConstants.CLOUD_VM_PROVISION_CLASS, param, importantInfo, parentTaskId);
+    }
+
+    @Override
+    public long addCloudVmReleaseTask(List<Long> vmIds, boolean force, String userName, long parentTaskId) {
+        Map<String, Object> paramMap = new HashMap<String, Object>();
+        paramMap.put(TaskConstants.CLOUD_VM_IDS_KEY, vmIds);
+        paramMap.put(TaskConstants.CLOUD_VM_FORCE_KEY, force);
+        paramMap.put(TaskConstants.USER_INFO_KEY, userName);
+        String param = JSONObject.toJSONString(paramMap);
+        String importantInfo = "cloudVm release: vmIds=" + vmIds + ", force=" + force;
+        return generateAndSaveTaskQueue(-1, TaskConstants.CLOUD_VM_RELEASE_CLASS, param, importantInfo, parentTaskId);
+    }
+
 }

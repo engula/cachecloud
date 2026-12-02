@@ -588,6 +588,21 @@ public class TaskConstants {
     public final static String PACK_COMPILE_TASK = PackCompileTask.class.getSimpleName();
 
     /**
+     * 云主机开通与释放任务相关参数键、超时时间及任务类名
+     */
+    public final static String CLOUD_VM_REQUEST_KEY = "cloudVmRequest";
+    public final static String CLOUD_VM_OPERATION_ID_KEY = "operationId";
+    public final static String CLOUD_VM_OPERATION_IDS_KEY = "operationIds";
+    public final static String CLOUD_VM_IDS_KEY = "vmIds";
+    public final static String CLOUD_VM_REGISTERED_IPS_KEY = "registeredIps";
+    public final static String CLOUD_VM_UNREGISTERED_IDS_KEY = "unregistered";
+    public final static String CLOUD_VM_FORCE_KEY = "force";
+    public final static int CLOUD_VM_PROVISION_TIMEOUT = 1800;
+    public final static int CLOUD_VM_RELEASE_TIMEOUT = 600;
+    public final static String CLOUD_VM_PROVISION_CLASS = "CloudVmProvisionTask";
+    public final static String CLOUD_VM_RELEASE_CLASS = "CloudVmReleaseTask";
+
+    /**
      * 最大内存限制(MB)
      */
     public final static int MAX_MEMORY_LIMIT = 1024 * 10;

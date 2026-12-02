@@ -815,4 +815,14 @@ public interface TaskService {
 
     long addResourceCompileTask(Integer resourceId, Integer repositoryId, String containerIp, AppUser userInfo);
 
+    /**
+     * 提交云主机开通并注册主机池任务
+     */
+    long addCloudVmProvisionTask(com.sohu.cache.web.vo.cloud.CreateCloudVmRequest req, String userName, long parentTaskId);
+
+    /**
+     * 提交云主机安全下线并销毁任务
+     */
+    long addCloudVmReleaseTask(List<Long> vmIds, boolean force, String userName, long parentTaskId);
+
 }

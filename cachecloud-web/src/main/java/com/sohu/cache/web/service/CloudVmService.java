@@ -83,4 +83,8 @@ public interface CloudVmService {
     MachineInfo toMachineInfo(CloudVmVO vm, String roomName, int useType);
 
     void notifyMachineRemoved(String ip);
+
+    long submitProvisionTask(CreateCloudVmRequest req, String userName);
+
+    long submitReleaseTask(List<Long> vmIds, boolean force, String userName);
 }
