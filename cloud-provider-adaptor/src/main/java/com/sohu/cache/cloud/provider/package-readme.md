@@ -13,3 +13,9 @@
 - `InstanceCatalogService` — 将 `MetadataService` 返回的规格与 `PriceTable` 单价、`VmRules` `eligible` 规则融合并排序。
 - `MetadataService` — 带 Guava TTL 缓存的区域/可用区/规格/镜像查询，并监听凭证驱逐事件自动失效缓存。
 - `MetadataController` — `/v1/providers`、`/v1/credentials/{id}/regions/**` 与 `/v1/prices/reload` REST 接口。
+
+## 子包
+- `aliyun/` — 阿里云 ECS/VPC/STS 实现（`AliyunClientFactory`、`AliyunModelMapper`、`AliyunCloudProvider`）
+- `docker/` — 本地开发 Docker 容器仿真实现（仅 `local*` profile）
+- `mock/` — 无外网内存模拟云实现（仅 `cpa.mock.enabled=true`）
+- `model/` — 与云厂商 SDK 解耦的归一化请求/响应模型

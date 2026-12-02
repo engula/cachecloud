@@ -1,0 +1,30 @@
+# `com.sohu.cache.cloud.provider.aliyun`
+
+阿里云（Alibaba Cloud）ECS / VPC / STS 云厂商适配器实现（Milestone M5，对应详细设计 §3.8、§3.10、§3.14、§3.17）。
+
+## 类清单
+- `AliyunClientFactory` — 依据 `CredentialAuthType` 构造 `com.aliyun.credentials.Client`（`AK_SK`→`access_key`、`STS_TOKEN`→`sts`、`ASSUME_ROLE`→`ram_role_arn`、`RUNTIME_IDENTITY`→默认链 `new Client()`），通过 `CredentialClientRegistry` 按 `(credentialId, secretKeyHash, scope)` 缓存区域级 `ecs20140526.Client`、`vpc20160428.Client` 及全局 `sts20150401.Client`。
+- `AliyunModelMapper` — 纯函数映射器：ECS 状态表（含 `DELETE_VM` 下 `Stopping→TERMINATING` 消歧）、内存 MiB→GB 向上取整、规格族/架构（含倚天 `ecs.*y.*` ARM64 回退识别）、镜像 OS 归一化、CallerIdentity 以及限流错误码判定。
+- `AliyunCloudProvider` — `@Component("aliyunCloudProvider")`，`code()="aliyun"`，通过统一 `invoke()` 将 `TeaException` / `TeaUnretryableException` 映射为 `ProviderException`（HTTP 422，保留 `providerRequestId` 与 `throttling` 标记）。
+
+## 阿里云专有行为与限制（M5.5）
+1. **RunInstances 显式凭据规则（§3.17）：** 阿里云 ECS 创建实例要求提供显式登录凭据。当 `RunVmRequest.sshKeyPairName` 已绑定时传入 `KeyPairName`；当未配置公钥（如纯密码模式）时，自动生成一次性 24 位随机复杂密码（含大写、小写、数字、特殊字符）传入 `Password` 并在调用后即刻丢弃（绝不落库或打印日志），CacheCloud 统一通过 `CloudInitUserData` 创建的 `cachecloud-open` 账户登录。
+2. **`ASSUME_ROLE` + `baseSource=RUNTIME` 限制（plan §16 #6）：** `credentials-java` 的 `ram_role_arn` 需基础 AK/SK，v1 明确拒绝阿里云 `baseSource=RUNTIME`（返回 `400 INVALID_PARAM`），跨账号请使用 `baseSource=STORED` 并配合 `GET /v1/credentials/{id}/assume-role-template` 获取 RAM 最小权限与 `sts:ExternalId` 信任策略模板。
+3. **状态机与 `Starting` 状态：** `Pending→PENDING`、`Starting→STARTING`、`Running→RUNNING`、`Stopping→STOPPING`（销毁动作下映射 `TERMINATING`）、`Stopped→STOPPED`；实测销毁后实例从 `DescribeInstances` 消失即视为 `TERMINATED`。
+4. **停机不收费与强制销毁：** `stopInstance` 显式传 `StoppedMode=StopCharging`；`deleteInstance` 传 `Force=true`。
+5. **限流错误码：** `Throttling`、`Throttling.User`、`Throttling.API`、`Throttling.System`、`RequestLimitExceeded`、`FlowControl`、`ServiceUnavailable` 均映射 `throttling=true`，驱动 `OperationPoller` 跳过本轮 tick 而非误判操作失败。
+6. **SSH 密钥对防覆盖：** `ensureSshKeyPair` 比对 OpenSSH 公钥 MD5 指纹；同名同指纹直接复用，同名异指纹自动派生 `<keyPairName>-<sha256前8位>` 导入，绝不覆盖或删除既有密钥对。
+
+## 依赖基线（Java 8 兼容，无 `log4j-api`、无 Kotlin）
+- `com.aliyun:ecs20140526:8.12.0`
+- `com.aliyun:vpc20160428:8.5.1`
+- `com.aliyun:sts20150401:1.2.0`
+- `com.aliyun:credentials-java:1.0.8`
+- 传递依赖：`com.aliyun:tea:1.4.1`、`com.aliyun:tea-openapi:0.3.20`、`com.squareup.okhttp3:okhttp:3.14.9`（Java 8 字节码，major version 51）。
+
+## 真实账号冒烟测试手册（需运维提供测试账号）
+1. 准备独立测试账号与至少 1 个专有网络 VPC 及 vSwitch；在 `cpa.network.home.*` 配置运维机所在主网（或 `test` 环境下使用 `warn` 模式）。
+2. 创建 `AK_SK` 凭证（`POST /v1/credentials`）与 `ASSUME_ROLE` (`baseSource=STORED`) 凭证，确认 `POST /v1/credentials/{id}/verify` 返回 RAM 身份 ARN，且 `GET /v1/credentials/{id}/regions/{regionId}/specs?zoneId=...` 返回可用区规格。
+3. 调用 `POST /v1/vms` 创建 1 台 `ecs.g7.large` 实例，使用 `GET /v1/operations/{opId}?waitSeconds=30` 等待到达 `SUCCESS`（含 22 端口探活）。
+4. 使用 CacheCloud 全局 RSA 私钥（`keypair` 模式）或密码（`password` 模式）验证 `ssh cachecloud-open@<privateIp>` 登录成功且 `/opt/cachecloud`、`/data/redis` 属主正确。
+5. 依次执行 `stop` → `start` → `delete`，确认 `StoppedMode=StopCharging` 生效且销毁后实例从云端消失、`cloud_vm.status=TERMINATED`。

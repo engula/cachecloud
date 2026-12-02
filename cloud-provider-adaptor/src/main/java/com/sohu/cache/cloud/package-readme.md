@@ -10,7 +10,7 @@
 - `config/` — `cpa.*` 配置绑定、`VmRules`、启动自检校验、Swagger 与单线程调度配置
 - `crypto/` — AES-256-GCM 凭证加解密与不可逆指纹计算
 - `security/` — HMAC-SHA256 签名校验、重放缓存、可重读请求体包装与认证过滤器
-- `provider/` — 统一云厂商 SPI、归一化模型、注册表、客户端缓存、价格目录、元数据服务及 `mock/`、`docker/` 后端实现
+- `provider/` — 统一云厂商 SPI、归一化模型、注册表、客户端缓存、价格目录、元数据服务及 `aliyun/`、`mock/`、`docker/` 后端实现
 - `credential/` — 云凭证持久化、加密、脱敏、验证/重置/AssumeRole 模板、审计与本地 Docker 种子初始化
 - `network/` — VPC/子网同步纳管、异步创建删除与 `/v1/vpcs`、`/v1/subnets` 接口
 - `operation/` — 异步操作记录、并发互斥引擎、长轮询等待注册表、后台定时轮询器与 `/v1/operations` 接口

@@ -155,6 +155,7 @@ public class VmService {
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
                 req, launch.spec, launch.regionId, launch.vpcId, firstSubnet.getZoneId(), firstSubnet.getSubnetId());
         String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
+        String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode(), req.getSshMode());
 
         int totalDiskGb = launch.systemDiskGb + launch.dataDiskGb;
         String namePrefix = isBlank(req.getNamePrefix()) ? "cpa-vm-" : req.getNamePrefix().trim();
@@ -227,6 +228,7 @@ public class VmService {
                         runReq.setSystemDiskGb(launch.systemDiskGb);
                         runReq.setDataDiskGb(launch.dataDiskGb);
                         runReq.setAssignPublicIp(Boolean.TRUE.equals(req.getAssignPublicIp()));
+                        runReq.setUserData(userDataBase64);
                         runReq.setSshKeyPairName(keyPair != null ? keyPair.getName() : null);
                         runReq.setChargeType(launch.chargeType);
                         runReq.setPlacementRole(group.placementRole);

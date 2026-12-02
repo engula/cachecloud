@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.docker.DockerCloudProvider;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
 import com.sohu.cache.cloud.provider.model.InstanceSpec;
 import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
@@ -39,6 +40,16 @@ public class VmBootstrapService {
 
     public SshKeyPairRef ensureSshKeyPair(CloudCredential credential, String regionId) {
         return sshKeyPairService.ensure(credential, regionId);
+    }
+
+    /**
+     * 为真实云厂商生成 Base64 编码的 cloud-init user-data（本地 Docker 模式返回 null，改由容器环境变量注入）
+     */
+    public String renderUserDataBase64(String providerCode, String sshModeOverride) {
+        if (DockerCloudProvider.CODE.equalsIgnoreCase(providerCode)) {
+            return null;
+        }
+        return CloudInitUserData.renderBase64(properties.getBootstrap(), sshModeOverride);
     }
 
     public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, String subnetCidr) {

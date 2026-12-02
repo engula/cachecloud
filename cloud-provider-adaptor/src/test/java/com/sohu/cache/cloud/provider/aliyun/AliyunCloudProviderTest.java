@@ -1,0 +1,380 @@
+package com.sohu.cache.cloud.provider.aliyun;
+
+import com.aliyun.ecs20140526.models.AuthorizeSecurityGroupRequest;
+import com.aliyun.ecs20140526.models.CreateSecurityGroupRequest;
+import com.aliyun.ecs20140526.models.CreateSecurityGroupResponse;
+import com.aliyun.ecs20140526.models.CreateSecurityGroupResponseBody;
+import com.aliyun.ecs20140526.models.DeleteInstanceRequest;
+import com.aliyun.ecs20140526.models.DescribeAvailableResourceRequest;
+import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponse;
+import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponseBody;
+import com.aliyun.ecs20140526.models.DescribeInstanceTypesRequest;
+import com.aliyun.ecs20140526.models.DescribeInstanceTypesResponse;
+import com.aliyun.ecs20140526.models.DescribeInstanceTypesResponseBody;
+import com.aliyun.ecs20140526.models.DescribeInstancesRequest;
+import com.aliyun.ecs20140526.models.DescribeInstancesResponse;
+import com.aliyun.ecs20140526.models.DescribeInstancesResponseBody;
+import com.aliyun.ecs20140526.models.DescribeKeyPairsRequest;
+import com.aliyun.ecs20140526.models.DescribeKeyPairsResponse;
+import com.aliyun.ecs20140526.models.DescribeKeyPairsResponseBody;
+import com.aliyun.ecs20140526.models.DescribeRegionsRequest;
+import com.aliyun.ecs20140526.models.DescribeRegionsResponse;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeRequest;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeResponse;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeResponseBody;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupsRequest;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupsResponse;
+import com.aliyun.ecs20140526.models.DescribeSecurityGroupsResponseBody;
+import com.aliyun.ecs20140526.models.ImportKeyPairRequest;
+import com.aliyun.ecs20140526.models.ImportKeyPairResponse;
+import com.aliyun.ecs20140526.models.ImportKeyPairResponseBody;
+import com.aliyun.ecs20140526.models.RebootInstanceRequest;
+import com.aliyun.ecs20140526.models.RunInstancesRequest;
+import com.aliyun.ecs20140526.models.RunInstancesResponse;
+import com.aliyun.ecs20140526.models.RunInstancesResponseBody;
+import com.aliyun.ecs20140526.models.StartInstanceRequest;
+import com.aliyun.ecs20140526.models.StopInstanceRequest;
+import com.aliyun.sts20150401.models.GetCallerIdentityResponse;
+import com.aliyun.sts20150401.models.GetCallerIdentityResponseBody;
+import com.aliyun.tea.TeaException;
+import com.aliyun.vpc20160428.models.CreateVSwitchRequest;
+import com.aliyun.vpc20160428.models.CreateVSwitchResponse;
+import com.aliyun.vpc20160428.models.CreateVSwitchResponseBody;
+import com.aliyun.vpc20160428.models.CreateVpcRequest;
+import com.aliyun.vpc20160428.models.CreateVpcResponse;
+import com.aliyun.vpc20160428.models.CreateVpcResponseBody;
+import com.sohu.cache.cloud.provider.CallerIdentity;
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import com.sohu.cache.cloud.provider.ProviderException;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.InstanceSpec;
+import com.sohu.cache.cloud.provider.model.RunVmRequest;
+import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
+import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
+import com.sohu.cache.cloud.provider.model.VmInstance;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * AliyunCloudProvider 单元测试（全 Mock SDK 客户端）：
+ * 覆盖 STS/回退校验、可用区规格、VPC/vSwitch、安全组幂等授权、SSH 密钥对复用与版本后缀防覆盖、
+ * RunInstances 显式凭据规则（KeyPairName vs 一次性随机 Password）、启停删与限流异常映射
+ */
+public class AliyunCloudProviderTest {
+
+    private AliyunClientFactory clientFactory;
+    private com.aliyun.ecs20140526.Client ecsClient;
+    private com.aliyun.vpc20160428.Client vpcClient;
+    private com.aliyun.sts20150401.Client stsClient;
+    private AliyunCloudProvider provider;
+    private CloudCredential cred;
+
+    @Before
+    public void setUp() {
+        clientFactory = mock(AliyunClientFactory.class);
+        ecsClient = mock(com.aliyun.ecs20140526.Client.class);
+        vpcClient = mock(com.aliyun.vpc20160428.Client.class);
+        stsClient = mock(com.aliyun.sts20150401.Client.class);
+        when(clientFactory.ecsClient(any(CloudCredential.class), anyString())).thenReturn(ecsClient);
+        when(clientFactory.vpcClient(any(CloudCredential.class), anyString())).thenReturn(vpcClient);
+        when(clientFactory.stsClient(any(CloudCredential.class))).thenReturn(stsClient);
+
+        provider = new AliyunCloudProvider(clientFactory);
+        cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("aliyun");
+        cred.setAuthType(CredentialAuthType.AK_SK);
+    }
+
+    @Test
+    public void verifyCredentialUsesStsAndFallsBackToDescribeRegionsOnNonAuthStsError() throws Exception {
+        GetCallerIdentityResponse okResp = new GetCallerIdentityResponse()
+                .setBody(new GetCallerIdentityResponseBody()
+                        .setAccountId("1234567890123456")
+                        .setUserId("u-1")
+                        .setArn("acs:ram::1234567890123456:user/cachecloud"));
+        when(stsClient.getCallerIdentity()).thenReturn(okResp);
+
+        CallerIdentity id = provider.verifyCredential(cred);
+        assertThat(id.getAccountId()).isEqualTo("1234567890123456");
+        assertThat(id.getArn()).contains("cachecloud");
+
+        // STS 非鉴权失败（如无 STS 权限）-> 回退 DescribeRegions 成功
+        TeaException stsNoPerm = teaException("NoPermission", "No STS permission", "req-sts-1");
+        when(stsClient.getCallerIdentity()).thenThrow(stsNoPerm);
+        when(ecsClient.describeRegions(any(DescribeRegionsRequest.class))).thenReturn(new DescribeRegionsResponse());
+        CallerIdentity fallback = provider.verifyCredential(cred);
+        assertThat(fallback).isNotNull();
+
+        // STS 明确鉴权失败（InvalidAccessKeyId）-> 不回退直接抛出 422 ProviderException
+        TeaException authErr = teaException("InvalidAccessKeyId.NotFound", "AK invalid", "req-sts-2");
+        org.mockito.Mockito.doThrow(authErr).when(stsClient).getCallerIdentity();
+        assertThatThrownBy(() -> provider.verifyCredential(cred))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "InvalidAccessKeyId.NotFound".equals(((ProviderException) e).getProviderErrorCode())
+                        && !((ProviderException) e).isThrottling());
+    }
+
+    @Test
+    public void listInstanceSpecsForZoneFiltersByDescribeAvailableResource() throws Exception {
+        DescribeAvailableResourceResponse availResp = new DescribeAvailableResourceResponse()
+                .setBody(new DescribeAvailableResourceResponseBody()
+                        .setAvailableZones(new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZones()
+                                .setAvailableZone(Collections.singletonList(
+                                        new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZone()
+                                                .setAvailableResources(new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZoneAvailableResources()
+                                                        .setAvailableResource(Collections.singletonList(
+                                                                new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZoneAvailableResourcesAvailableResource()
+                                                                        .setSupportedResources(new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZoneAvailableResourcesAvailableResourceSupportedResources()
+                                                                                .setSupportedResource(Arrays.asList(
+                                                                                        new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZoneAvailableResourcesAvailableResourceSupportedResourcesSupportedResource()
+                                                                                                .setValue("ecs.g7.large").setStatus("Available").setStatusCategory("WithStock"),
+                                                                                        new DescribeAvailableResourceResponseBody.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZoneAvailableResourcesAvailableResourceSupportedResourcesSupportedResource()
+                                                                                                .setValue("ecs.g7.soldout").setStatus("Available").setStatusCategory("WithoutStock")
+                                                                                ))))))))));
+        when(ecsClient.describeAvailableResource(any(DescribeAvailableResourceRequest.class))).thenReturn(availResp);
+
+        DescribeInstanceTypesResponse typesResp = new DescribeInstanceTypesResponse()
+                .setBody(new DescribeInstanceTypesResponseBody()
+                        .setInstanceTypes(new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypes()
+                                .setInstanceType(Collections.singletonList(
+                                        new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType()
+                                                .setInstanceTypeId("ecs.g7.large")
+                                                .setInstanceTypeFamily("ecs.g7")
+                                                .setCpuCoreCount(2)
+                                                .setMemorySize(8.0f)
+                                                .setCpuArchitecture("X86")))));
+        when(ecsClient.describeInstanceTypes(any(DescribeInstanceTypesRequest.class))).thenReturn(typesResp);
+
+        List<InstanceSpec> specs = provider.listInstanceSpecs(cred, "cn-hangzhou", "cn-hangzhou-h");
+        assertThat(specs).hasSize(1);
+        assertThat(specs.get(0).getInstanceType()).isEqualTo("ecs.g7.large");
+        assertThat(specs.get(0).isAvailableInZone()).isTrue();
+
+        ArgumentCaptor<DescribeInstanceTypesRequest> cap = ArgumentCaptor.forClass(DescribeInstanceTypesRequest.class);
+        verify(ecsClient).describeInstanceTypes(cap.capture());
+        assertThat(cap.getValue().getInstanceTypes()).containsExactly("ecs.g7.large");
+    }
+
+    @Test
+    public void ensureSecurityGroupIsIdempotentAndAuthorizesOnlyMissingIngressRules() throws Exception {
+        when(ecsClient.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+                .thenReturn(new DescribeSecurityGroupsResponse().setBody(new DescribeSecurityGroupsResponseBody()));
+        when(ecsClient.createSecurityGroup(any(CreateSecurityGroupRequest.class)))
+                .thenReturn(new CreateSecurityGroupResponse()
+                        .setBody(new CreateSecurityGroupResponseBody().setSecurityGroupId("sg-bp1")));
+
+        // 已有 10.0.0.1/32 tcp 22/22 规则，不应重复授权
+        DescribeSecurityGroupAttributeResponse attrResp = new DescribeSecurityGroupAttributeResponse()
+                .setBody(new DescribeSecurityGroupAttributeResponseBody()
+                        .setPermissions(new DescribeSecurityGroupAttributeResponseBody.DescribeSecurityGroupAttributeResponseBodyPermissions()
+                                .setPermission(Collections.singletonList(
+                                        new DescribeSecurityGroupAttributeResponseBody.DescribeSecurityGroupAttributeResponseBodyPermissionsPermission()
+                                                .setIpProtocol("tcp")
+                                                .setPortRange("22/22")
+                                                .setSourceCidrIp("10.0.0.1/32")
+                                                .setPolicy("Accept")))));
+        when(ecsClient.describeSecurityGroupAttribute(any(DescribeSecurityGroupAttributeRequest.class))).thenReturn(attrResp);
+
+        SecurityGroupSpec spec = new SecurityGroupSpec(
+                "cachecloud-redis-sg",
+                Collections.singletonList("10.0.0.1/32"),
+                Collections.singletonList("10.0.0.1/32"),
+                "10.0.1.0/24");
+
+        String sgId = provider.ensureSecurityGroup(cred, "cn-hangzhou", "vpc-bp1", spec);
+        assertThat(sgId).isEqualTo("sg-bp1");
+
+        ArgumentCaptor<AuthorizeSecurityGroupRequest> authCap = ArgumentCaptor.forClass(AuthorizeSecurityGroupRequest.class);
+        // 跳过已存在的 SSH 规则，仅授权 Redis(6379/65535) 和 子网内互通(all -1/-1) 共 2 条
+        verify(ecsClient, times(2)).authorizeSecurityGroup(authCap.capture());
+        assertThat(authCap.getAllValues()).extracting(AuthorizeSecurityGroupRequest::getPortRange)
+                .containsExactlyInAnyOrder("6379/65535", "-1/-1");
+    }
+
+    @Test
+    public void ensureSshKeyPairReusesMatchingFingerprintAndVersionsOnCollisionWithoutOverwriting() throws Exception {
+        String pubKey = "ssh-rsa " + Base64.getEncoder().encodeToString("unit-test-rsa-key-body".getBytes(StandardCharsets.UTF_8)) + " ops@cachecloud";
+        String expectedMd5 = AliyunCloudProvider.sshPublicKeyMd5Hex(pubKey);
+
+        // 1. 同名且指纹匹配 -> 直接复用不导入
+        DescribeKeyPairsResponse matchResp = new DescribeKeyPairsResponse()
+                .setBody(new DescribeKeyPairsResponseBody()
+                        .setKeyPairs(new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairs()
+                                .setKeyPair(Collections.singletonList(
+                                        new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair()
+                                                .setKeyPairName("cachecloud-web")
+                                                .setKeyPairFingerPrint(expectedMd5)))));
+        when(ecsClient.describeKeyPairs(any(DescribeKeyPairsRequest.class))).thenReturn(matchResp);
+
+        SshKeyPairRef reused = provider.ensureSshKeyPair(cred, "cn-hangzhou", "cachecloud-web", pubKey);
+        assertThat(reused.getName()).isEqualTo("cachecloud-web");
+        assertThat(reused.isImported()).isFalse();
+        verify(ecsClient, never()).importKeyPair(any(ImportKeyPairRequest.class));
+
+        // 2. 同名但指纹不同 -> 派生 cachecloud-web-<fp8> 并导入，绝不覆盖旧密钥
+        DescribeKeyPairsResponse conflictResp = new DescribeKeyPairsResponse()
+                .setBody(new DescribeKeyPairsResponseBody()
+                        .setKeyPairs(new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairs()
+                                .setKeyPair(Collections.singletonList(
+                                        new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair()
+                                                .setKeyPairName("cachecloud-web")
+                                                .setKeyPairFingerPrint("00000000000000000000000000000000")))));
+        when(ecsClient.describeKeyPairs(any(DescribeKeyPairsRequest.class)))
+                .thenReturn(conflictResp)
+                .thenReturn(new DescribeKeyPairsResponse().setBody(new DescribeKeyPairsResponseBody()));
+        when(ecsClient.importKeyPair(any(ImportKeyPairRequest.class)))
+                .thenReturn(new ImportKeyPairResponse().setBody(new ImportKeyPairResponseBody().setKeyPairFingerPrint(expectedMd5)));
+
+        SshKeyPairRef versioned = provider.ensureSshKeyPair(cred, "cn-hangzhou", "cachecloud-web", pubKey);
+        assertThat(versioned.getName()).startsWith("cachecloud-web-");
+        assertThat(versioned.getName()).isNotEqualTo("cachecloud-web");
+        assertThat(versioned.isImported()).isTrue();
+    }
+
+    @Test
+    public void runInstancesAppliesKeyPairOrDiscardedRandomPasswordAndLifecycleMethodsWork() throws Exception {
+        when(ecsClient.runInstances(any(RunInstancesRequest.class)))
+                .thenReturn(new RunInstancesResponse()
+                        .setBody(new RunInstancesResponseBody()
+                                .setInstanceIdSets(new RunInstancesResponseBody.RunInstancesResponseBodyInstanceIdSets()
+                                        .setInstanceIdSet(Arrays.asList("i-bp1", "i-bp2")))));
+
+        // 1. 绑定 KeyPairName（不传 Password）
+        RunVmRequest withKey = new RunVmRequest();
+        withKey.setRegionId("cn-hangzhou");
+        withKey.setZoneId("cn-hangzhou-h");
+        withKey.setSubnetId("vsw-bp1");
+        withKey.setSecurityGroupId("sg-bp1");
+        withKey.setInstanceType("ecs.g7.large");
+        withKey.setImageId("ubuntu_22_04");
+        withKey.setCount(2);
+        withKey.setNamePrefix("redis-node-");
+        withKey.setSystemDiskGb(40);
+        withKey.setDataDiskGb(100);
+        withKey.setAssignPublicIp(true);
+        withKey.setSshKeyPairName("cachecloud-web");
+        withKey.setUserData("I2Nsb3VkLWNvbmZpZw==");
+        Map<String, String> tags = new LinkedHashMap<String, String>();
+        tags.put("cpa:zone", "cn-hangzhou-h");
+        tags.put("cpa:role", "primary");
+        withKey.setTags(tags);
+
+        List<String> ids = provider.runInstances(cred, withKey, "cpa-op-1-g1-cn-hangzhou-h-PRIMARY");
+        assertThat(ids).containsExactly("i-bp1", "i-bp2");
+
+        ArgumentCaptor<RunInstancesRequest> runCap = ArgumentCaptor.forClass(RunInstancesRequest.class);
+        verify(ecsClient).runInstances(runCap.capture());
+        RunInstancesRequest sent1 = runCap.getValue();
+        assertThat(sent1.getKeyPairName()).isEqualTo("cachecloud-web");
+        assertThat(sent1.getPassword()).isNull();
+        assertThat(sent1.getSystemDisk().getSize()).isEqualTo("40");
+        assertThat(sent1.getDataDisk()).hasSize(1);
+        assertThat(sent1.getDataDisk().get(0).getSize()).isEqualTo(100);
+        assertThat(sent1.getInternetMaxBandwidthOut()).isEqualTo(5);
+        assertThat(sent1.getUserData()).isEqualTo("I2Nsb3VkLWNvbmZpZw==");
+        assertThat(sent1.getClientToken()).isEqualTo("cpa-op-1-g1-cn-hangzhou-h-PRIMARY");
+        assertThat(sent1.getUniqueSuffix()).isTrue();
+        assertThat(sent1.getTag()).hasSize(2);
+
+        // 2. 无 KeyPairName 时按阿里云显式凭据规则生成 24 位随机复杂密码
+        RunVmRequest noKey = new RunVmRequest();
+        noKey.setRegionId("cn-hangzhou");
+        noKey.setZoneId("cn-hangzhou-h");
+        noKey.setSubnetId("vsw-bp1");
+        noKey.setSecurityGroupId("sg-bp1");
+        noKey.setInstanceType("ecs.g7.large");
+        noKey.setImageId("ubuntu_22_04");
+        noKey.setCount(1);
+        provider.runInstances(cred, noKey, "cpa-op-2-g1");
+
+        ArgumentCaptor<RunInstancesRequest> runCap2 = ArgumentCaptor.forClass(RunInstancesRequest.class);
+        verify(ecsClient, times(2)).runInstances(runCap2.capture());
+        RunInstancesRequest sent2 = runCap2.getAllValues().get(1);
+        assertThat(sent2.getKeyPairName()).isNull();
+        assertThat(sent2.getPassword()).hasSize(24);
+        assertThat(sent2.getPassword()).matches(".*[A-Z].*");
+        assertThat(sent2.getPassword()).matches(".*[a-z].*");
+        assertThat(sent2.getPassword()).matches(".*[0-9].*");
+        assertThat(sent2.getPassword()).matches(".*[!@#%^&*_\\-+=].*");
+
+        // 3. 启停/重启/销毁与 VPC/vSwitch 创建
+        provider.startInstance(cred, "cn-hangzhou", "i-bp1");
+        verify(ecsClient).startInstance(any(StartInstanceRequest.class));
+
+        provider.stopInstance(cred, "cn-hangzhou", "i-bp1", true);
+        ArgumentCaptor<StopInstanceRequest> stopCap = ArgumentCaptor.forClass(StopInstanceRequest.class);
+        verify(ecsClient).stopInstance(stopCap.capture());
+        assertThat(stopCap.getValue().getForceStop()).isTrue();
+        assertThat(stopCap.getValue().getStoppedMode()).isEqualTo("StopCharging");
+
+        provider.rebootInstance(cred, "cn-hangzhou", "i-bp1", false);
+        verify(ecsClient).rebootInstance(any(RebootInstanceRequest.class));
+
+        provider.deleteInstance(cred, "cn-hangzhou", "i-bp1");
+        ArgumentCaptor<DeleteInstanceRequest> delCap = ArgumentCaptor.forClass(DeleteInstanceRequest.class);
+        verify(ecsClient).deleteInstance(delCap.capture());
+        assertThat(delCap.getValue().getForce()).isTrue();
+
+        when(vpcClient.createVpc(any(CreateVpcRequest.class)))
+                .thenReturn(new CreateVpcResponse().setBody(new CreateVpcResponseBody().setVpcId("vpc-new")));
+        when(vpcClient.createVSwitch(any(CreateVSwitchRequest.class)))
+                .thenReturn(new CreateVSwitchResponse().setBody(new CreateVSwitchResponseBody().setVSwitchId("vsw-new")));
+        assertThat(provider.createVpc(cred, "cn-hangzhou", "my-vpc", "10.0.0.0/16", "desc")).isEqualTo("vpc-new");
+        assertThat(provider.createSubnet(cred, "cn-hangzhou", "cn-hangzhou-h", "vpc-new", "sub-h", "10.0.1.0/24"))
+                .isEqualTo("vsw-new");
+    }
+
+    @Test
+    public void translatesThrottlingTeaExceptionWithThrottlingTrueAndRequestId() throws Exception {
+        when(ecsClient.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenThrow(teaException("Throttling.User", "Request was denied due to user flow control", "req-thr-99"));
+
+        assertThatThrownBy(() -> provider.listInstances(cred, "cn-hangzhou", null))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> {
+                    ProviderException pe = (ProviderException) e;
+                    return "aliyun".equals(pe.getProviderCode())
+                            && "Throttling.User".equals(pe.getProviderErrorCode())
+                            && "req-thr-99".equals(pe.getProviderRequestId())
+                            && pe.isThrottling();
+                });
+
+        // getInstance 找不到返回 null
+        when(ecsClient.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()));
+        VmInstance missing = provider.getInstance(cred, "cn-hangzhou", "i-gone");
+        assertThat(missing).isNull();
+    }
+
+    private static TeaException teaException(String code, String message, String requestId) {
+        TeaException ex = new TeaException();
+        ex.setCode(code);
+        ex.setMessage(message);
+        Map<String, Object> data = new HashMap<String, Object>();
+        data.put("RequestId", requestId);
+        ex.setData(data);
+        return ex;
+    }
+}

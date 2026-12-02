@@ -14,6 +14,7 @@
 - `NetworkGuard` — 同 VPC 网络可达性守卫（`strict`/`warn`/`off`），在任何计费云 API 调用前阻断跨 VPC 误操作（409 `VPC_MISMATCH`）并在启动期自检宿主机元数据。
 - `SshProbe` — TCP 22 端口可达性探测（`mock` 厂商直接短路返回 `true`）。
 - `SshKeyPairService` — 按 `(credentialId, regionId, keyPairName, 公钥指纹)` 幂等导入并缓存 SSH 密钥对，日志仅输出指纹。
-- `VmBootstrapService` — 幂等确保默认安全组（自动放行主网 `home.privateIp/32`）、委托密钥对服务、按白名单字段构建无敏感信息的 `request_json`。
+- `CloudInitUserData` — 为真实云厂商生成 `#cloud-config`（`password` / `keypair` 模式、创建 `cachecloud-open` 用户与目录、内核参数）并 Base64 编码，绝不打印明文密码。
+- `VmBootstrapService` — 幂等确保默认安全组（自动放行主网 `home.privateIp/32`）、委托密钥对服务、为非 Docker 云厂商渲染 `CloudInitUserData`、按白名单字段构建无敏感信息的 `request_json`。
 - `VmService` — 启动校验与估算、按 `(zoneId, subnetId, placementRole)` 分组创建（含 `cpa:zone`/`cpa:role`/`cpa:affinity-group` 标签与部分失败保留）、分页/详情/按 IP 查询、同步纳管、启停重启/销毁保护及主机池状态回写。
 - `VmController` — `/v1/vms/**` REST 接口（异步动作返回 202，查询与回写返回 200）。
