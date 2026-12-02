@@ -8,15 +8,19 @@ import com.sohu.cache.cloud.common.PageResult;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.config.VmRules;
 import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.network.NetworkService;
 import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.operation.OperationService;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.InstanceCatalogService;
 import com.sohu.cache.cloud.provider.MetadataService;
+import com.sohu.cache.cloud.provider.PriceTable;
 import com.sohu.cache.cloud.provider.ProviderException;
 import com.sohu.cache.cloud.provider.docker.DockerCloudProvider;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.Image;
 import com.sohu.cache.cloud.provider.model.InstanceSpec;
 import com.sohu.cache.cloud.provider.model.RunVmRequest;
 import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
@@ -24,15 +28,18 @@ import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
 import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
+import com.sohu.cache.cloud.vm.dto.LaunchSettingVO;
 import com.sohu.cache.cloud.vm.dto.SyncVmRequest;
 import com.sohu.cache.cloud.vm.dto.SyncVmResponse;
 import com.sohu.cache.cloud.vm.dto.VmVO;
 import com.sohu.cache.cloud.vm.entity.CloudVm;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -41,19 +48,18 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * 云主机生命周期服务：创建/估算、查询/刷新、全量同步纳管、开机/关机/重启/销毁与主机池状态回写
+ * 云主机生命周期服务：创建/估算（含多可用区主从亲和规划与启动规则校验）、查询/刷新、全量同步纳管、开机/关机/重启/销毁与主机池状态回写
  */
 @Service
 public class VmService {
 
     private static final Logger log = LoggerFactory.getLogger(VmService.class);
-    private static final Set<String> VALID_ROLES = new HashSet<String>(
-            Arrays.asList("PRIMARY", "REPLICA", "SENTINEL", "ANY"));
     private static final Set<String> VALID_HOST_POOL_STATUSES = new HashSet<String>(
             Arrays.asList("REGISTERED", "REMOVED"));
 
@@ -61,11 +67,52 @@ public class VmService {
     private final CredentialService credentialService;
     private final CloudProviderRegistry providerRegistry;
     private final MetadataService metadataService;
+    private final InstanceCatalogService catalogService;
+    private final NetworkService networkService;
+    private final LaunchSettingService launchSettingService;
+    private final ZonePlanner zonePlanner;
+    private final LaunchRequestValidator launchValidator;
+    private final InstanceSpecSelector specSelector;
+    private final PriceTable priceTable;
     private final OperationService operationService;
     private final VmBootstrapService bootstrapService;
     private final VmRules vmRules;
     private final CpaProperties properties;
     private final ObjectMapper objectMapper;
+
+    @Autowired
+    public VmService(CloudVmDao vmDao,
+                     CredentialService credentialService,
+                     CloudProviderRegistry providerRegistry,
+                     MetadataService metadataService,
+                     InstanceCatalogService catalogService,
+                     NetworkService networkService,
+                     LaunchSettingService launchSettingService,
+                     ZonePlanner zonePlanner,
+                     LaunchRequestValidator launchValidator,
+                     InstanceSpecSelector specSelector,
+                     PriceTable priceTable,
+                     OperationService operationService,
+                     VmBootstrapService bootstrapService,
+                     VmRules vmRules,
+                     CpaProperties properties) {
+        this.vmDao = vmDao;
+        this.credentialService = credentialService;
+        this.providerRegistry = providerRegistry;
+        this.metadataService = metadataService;
+        this.catalogService = catalogService;
+        this.networkService = networkService;
+        this.launchSettingService = launchSettingService;
+        this.zonePlanner = zonePlanner == null ? new ZonePlanner() : zonePlanner;
+        this.launchValidator = launchValidator == null ? new LaunchRequestValidator() : launchValidator;
+        this.specSelector = specSelector == null ? new InstanceSpecSelector() : specSelector;
+        this.priceTable = priceTable;
+        this.operationService = operationService;
+        this.bootstrapService = bootstrapService;
+        this.vmRules = vmRules;
+        this.properties = properties;
+        this.objectMapper = new ObjectMapper();
+    }
 
     public VmService(CloudVmDao vmDao,
                      CredentialService credentialService,
@@ -75,39 +122,34 @@ public class VmService {
                      VmBootstrapService bootstrapService,
                      VmRules vmRules,
                      CpaProperties properties) {
-        this.vmDao = vmDao;
-        this.credentialService = credentialService;
-        this.providerRegistry = providerRegistry;
-        this.metadataService = metadataService;
-        this.operationService = operationService;
-        this.bootstrapService = bootstrapService;
-        this.vmRules = vmRules;
-        this.properties = properties;
-        this.objectMapper = new ObjectMapper();
+        this(vmDao, credentialService, providerRegistry, metadataService, null, null, null,
+                new ZonePlanner(), new LaunchRequestValidator(), new InstanceSpecSelector(), null,
+                operationService, bootstrapService, vmRules, properties);
     }
 
     public EstimateVmResponse estimate(CreateVmRequest req) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, false);
-        List<EstimateVmResponse.ZoneAssignment> assignments = new ArrayList<EstimateVmResponse.ZoneAssignment>(launch.count);
-        for (int i = 0; i < launch.count; i++) {
+        List<EstimateVmResponse.ZoneAssignment> assignments =
+                new ArrayList<EstimateVmResponse.ZoneAssignment>(launch.slots.size());
+        for (ResolvedSlot slot : launch.slots) {
             assignments.add(new EstimateVmResponse.ZoneAssignment(
-                    i, launch.placementRole, i, launch.subnet.getZoneId(), launch.subnet.getSubnetId()));
+                    slot.slotIndex, slot.placementRole, slot.shardIndex,
+                    slot.subnet.getZoneId(), slot.subnet.getSubnetId()));
         }
-        Double monthly = launch.spec.getMonthlyEstimate() != null
-                ? launch.spec.getMonthlyEstimate() * launch.count
-                : null;
+        Double monthly = computeProjectedMonthlyCost(launch);
         return new EstimateVmResponse(launch.spec, assignments, monthly);
     }
 
     public OperationVO create(CreateVmRequest req, String createdBy) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, true);
         SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
+        Subnet firstSubnet = launch.slots.get(0).subnet;
         String sgId = isBlank(req.getSecurityGroupId())
                 ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
-                launch.vpcId, launch.subnet.getCidrBlock())
+                launch.vpcId, firstSubnet.getCidrBlock())
                 : req.getSecurityGroupId().trim();
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
-                req, launch.spec, launch.regionId, launch.vpcId, launch.subnet.getZoneId(), launch.subnet.getSubnetId());
+                req, launch.spec, launch.regionId, launch.vpcId, firstSubnet.getZoneId(), firstSubnet.getSubnetId());
         String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
 
         int totalDiskGb = launch.systemDiskGb + launch.dataDiskGb;
@@ -123,20 +165,22 @@ public class VmService {
                 safeRequestJson,
                 createdBy,
                 op -> {
-                    List<Long> vmIds = new ArrayList<Long>(launch.count);
-                    for (int i = 0; i < launch.count; i++) {
+                    // 1. 按规划槽位预插全部 PENDING cloud_vm 行并按 (zoneId, subnetId, placementRole) 分组
+                    List<Long> allVmIds = new ArrayList<Long>(launch.slots.size());
+                    Map<String, LaunchGroup> groups = new LinkedHashMap<String, LaunchGroup>();
+                    for (ResolvedSlot slot : launch.slots) {
                         CloudVm vm = new CloudVm();
                         vm.setCredentialId(launch.credential.getId());
                         vm.setProviderCode(launch.credential.getProviderCode());
                         vm.setRegionId(launch.regionId);
-                        vm.setZoneId(launch.subnet.getZoneId());
+                        vm.setZoneId(slot.subnet.getZoneId());
                         vm.setInstanceId(null);
                         vm.setCreateOperationId(op.getId());
-                        vm.setInstanceName(namePrefix + (i + 1));
+                        vm.setInstanceName(namePrefix + (slot.slotIndex + 1));
                         vm.setInstanceType(launch.spec.getInstanceType());
-                        vm.setImageId(req.getImageId().trim());
+                        vm.setImageId(launch.resolvedImageId);
                         vm.setVpcId(launch.vpcId);
-                        vm.setSubnetId(launch.subnet.getSubnetId());
+                        vm.setSubnetId(slot.subnet.getSubnetId());
                         vm.setStatus(VmStatus.PENDING.name());
                         vm.setTargetStatus(VmStatus.RUNNING.name());
                         vm.setChargeType(launch.chargeType);
@@ -144,83 +188,125 @@ public class VmService {
                         vm.setMemoryGb(launch.spec.getMemoryGb());
                         vm.setDiskGb(totalDiskGb);
                         vm.setOsType(req.getOsType());
-                        vm.setPlacementRole(launch.placementRole);
+                        vm.setPlacementRole(slot.placementRole);
                         vm.setHostPoolStatus("NOT_REGISTERED");
                         vm.setManaged(1);
                         vm.setExtraJson(extraJson);
                         vmDao.insert(vm);
-                        vmIds.add(vm.getId());
+                        allVmIds.add(vm.getId());
+
+                        String gKey = slot.subnet.getZoneId() + "|" + slot.subnet.getSubnetId() + "|" + slot.placementRole;
+                        LaunchGroup group = groups.get(gKey);
+                        if (group == null) {
+                            group = new LaunchGroup(slot.subnet.getZoneId(), slot.subnet.getSubnetId(), slot.placementRole);
+                            groups.put(gKey, group);
+                        }
+                        group.vmIds.add(vm.getId());
                     }
 
-                    RunVmRequest runReq = new RunVmRequest();
-                    runReq.setRegionId(launch.regionId);
-                    runReq.setZoneId(launch.subnet.getZoneId());
-                    runReq.setInstanceType(launch.spec.getInstanceType());
-                    runReq.setImageId(req.getImageId().trim());
-                    runReq.setVpcId(launch.vpcId);
-                    runReq.setSubnetId(launch.subnet.getSubnetId());
-                    runReq.setSecurityGroupId(sgId);
-                    runReq.setCount(launch.count);
-                    runReq.setNamePrefix(namePrefix);
-                    runReq.setSystemDiskGb(launch.systemDiskGb);
-                    runReq.setDataDiskGb(launch.dataDiskGb);
-                    runReq.setAssignPublicIp(Boolean.TRUE.equals(req.getAssignPublicIp()));
-                    runReq.setSshKeyPairName(keyPair != null ? keyPair.getName() : null);
-                    runReq.setChargeType(launch.chargeType);
-                    runReq.setPlacementRole(launch.placementRole);
-                    runReq.setAffinityGroup(req.getAffinityGroup());
-                    runReq.setOsType(req.getOsType());
-                    runReq.setVmIds(vmIds);
-                    runReq.setTags(req.getTags());
+                    // 2. 逐组调用云厂商 runInstances；若后续分组失败，保留已创建的实例行并清理未创建的空行
+                    List<Long> createdVmIds = new ArrayList<Long>(allVmIds.size());
+                    List<String> createdInstanceIds = new ArrayList<String>(allVmIds.size());
+                    for (LaunchGroup group : groups.values()) {
+                        RunVmRequest runReq = new RunVmRequest();
+                        runReq.setRegionId(launch.regionId);
+                        runReq.setZoneId(group.zoneId);
+                        runReq.setInstanceType(launch.spec.getInstanceType());
+                        runReq.setImageId(launch.resolvedImageId);
+                        runReq.setVpcId(launch.vpcId);
+                        runReq.setSubnetId(group.subnetId);
+                        runReq.setSecurityGroupId(sgId);
+                        runReq.setCount(group.vmIds.size());
+                        runReq.setNamePrefix(namePrefix);
+                        runReq.setSystemDiskGb(launch.systemDiskGb);
+                        runReq.setDataDiskGb(launch.dataDiskGb);
+                        runReq.setAssignPublicIp(Boolean.TRUE.equals(req.getAssignPublicIp()));
+                        runReq.setSshKeyPairName(keyPair != null ? keyPair.getName() : null);
+                        runReq.setChargeType(launch.chargeType);
+                        runReq.setPlacementRole(group.placementRole);
+                        runReq.setAffinityGroup(req.getAffinityGroup());
+                        runReq.setOsType(req.getOsType());
+                        runReq.setVmIds(group.vmIds);
 
-                    String clientToken = "cpa-op-" + op.getId() + "-" + launch.subnet.getZoneId() + "-" + launch.placementRole;
-                    List<String> instanceIds;
-                    try {
-                        instanceIds = launch.provider.runInstances(launch.credential, runReq, clientToken);
-                    } catch (RuntimeException ex) {
-                        vmDao.deleteByIds(vmIds);
-                        throw ex;
-                    }
+                        Map<String, String> tags = new LinkedHashMap<String, String>();
+                        if (req.getTags() != null) {
+                            tags.putAll(req.getTags());
+                        }
+                        tags.put("cpa:zone", group.zoneId);
+                        tags.put("cpa:role", group.placementRole.toLowerCase());
+                        if (!isBlank(req.getAffinityGroup())) {
+                            tags.put("cpa:affinity-group", req.getAffinityGroup().trim());
+                        }
+                        runReq.setTags(tags);
 
-                    int returned = instanceIds == null ? 0 : instanceIds.size();
-                    if (returned != vmIds.size()) {
-                        int keptCount = Math.min(returned, vmIds.size());
-                        List<Long> keptVmIds = new ArrayList<Long>(keptCount);
-                        List<String> keptInstanceIds = new ArrayList<String>(keptCount);
-                        for (int i = 0; i < keptCount; i++) {
+                        String clientToken = "cpa-op-" + op.getId() + "-" + group.zoneId + "-" + group.placementRole;
+                        List<String> instanceIds;
+                        try {
+                            instanceIds = launch.provider.runInstances(launch.credential, runReq, clientToken);
+                        } catch (RuntimeException ex) {
+                            cleanupUnbackedAndHandlePartial(allVmIds, createdVmIds, createdInstanceIds, ex);
+                            throw ex;
+                        }
+
+                        int returned = instanceIds == null ? 0 : instanceIds.size();
+                        if (returned != group.vmIds.size()) {
+                            int keptCount = Math.min(returned, group.vmIds.size());
+                            for (int i = 0; i < keptCount; i++) {
+                                CloudVm patch = new CloudVm();
+                                patch.setId(group.vmIds.get(i));
+                                patch.setInstanceId(instanceIds.get(i));
+                                vmDao.updateSelective(patch);
+                                createdVmIds.add(group.vmIds.get(i));
+                                createdInstanceIds.add(instanceIds.get(i));
+                            }
+                            ProviderException mismatch = new ProviderException(launch.credential.getProviderCode(),
+                                    "InstanceCountMismatch",
+                                    "云厂商返回实例数量不匹配: 期望 " + group.vmIds.size() + "，实际 " + returned);
+                            cleanupUnbackedAndHandlePartial(allVmIds, createdVmIds, createdInstanceIds, mismatch);
+                            throw mismatch;
+                        }
+
+                        for (int i = 0; i < group.vmIds.size(); i++) {
                             CloudVm patch = new CloudVm();
-                            patch.setId(vmIds.get(i));
+                            patch.setId(group.vmIds.get(i));
                             patch.setInstanceId(instanceIds.get(i));
                             vmDao.updateSelective(patch);
-                            keptVmIds.add(vmIds.get(i));
-                            keptInstanceIds.add(instanceIds.get(i));
+                            createdVmIds.add(group.vmIds.get(i));
+                            createdInstanceIds.add(instanceIds.get(i));
                         }
-                        if (!keptVmIds.isEmpty()) {
-                            vmDao.clearTargetStatusByIds(keptVmIds);
-                        }
-                        if (keptCount < vmIds.size()) {
-                            List<Long> unbacked = new ArrayList<Long>(vmIds.subList(keptCount, vmIds.size()));
-                            vmDao.deleteByIds(unbacked);
-                        }
-                        String partialJson = keptVmIds.isEmpty() ? null : buildCreateResultJson(keptVmIds, keptInstanceIds);
-                        ProviderException mismatch = new ProviderException(launch.credential.getProviderCode(),
-                                "InstanceCountMismatch",
-                                "云厂商返回实例数量不匹配: 期望 " + vmIds.size() + "，实际 " + returned);
-                        throw OperationService.partialFailure(mismatch, partialJson);
                     }
 
-                    for (int i = 0; i < vmIds.size(); i++) {
-                        CloudVm patch = new CloudVm();
-                        patch.setId(vmIds.get(i));
-                        patch.setInstanceId(instanceIds.get(i));
-                        vmDao.updateSelective(patch);
-                    }
-
-                    String singleResourceId = vmIds.size() == 1 ? instanceIds.get(0) : null;
-                    String resultJson = buildCreateResultJson(vmIds, instanceIds);
-                    return OperationService.SyncOutcome.batch(singleResourceId, vmIds, resultJson);
+                    String singleResourceId = createdVmIds.size() == 1 ? createdInstanceIds.get(0) : null;
+                    String resultJson = buildCreateResultJson(createdVmIds, createdInstanceIds);
+                    return OperationService.SyncOutcome.batch(singleResourceId, createdVmIds, resultJson);
                 }
         );
+    }
+
+    private void cleanupUnbackedAndHandlePartial(List<Long> allVmIds,
+                                                 List<Long> createdVmIds,
+                                                 List<String> createdInstanceIds,
+                                                 RuntimeException ex) {
+        Set<Long> createdSet = new HashSet<Long>(createdVmIds);
+        List<Long> unbacked = new ArrayList<Long>();
+        for (Long id : allVmIds) {
+            if (!createdSet.contains(id)) {
+                unbacked.add(id);
+            }
+        }
+        if (!unbacked.isEmpty()) {
+            vmDao.deleteByIds(unbacked);
+        }
+        if (!createdVmIds.isEmpty()) {
+            vmDao.clearTargetStatusByIds(createdVmIds);
+        }
+        if (ex instanceof ProviderException && !createdVmIds.isEmpty()) {
+            String partialJson = buildCreateResultJson(createdVmIds, createdInstanceIds);
+            throw OperationService.partialFailure((ProviderException) ex, partialJson);
+        }
+        if (ex instanceof ProviderException && createdVmIds.isEmpty() && "InstanceCountMismatch".equals(((ProviderException) ex).getProviderErrorCode())) {
+            throw OperationService.partialFailure((ProviderException) ex, null);
+        }
     }
 
     public PageResult<VmVO> page(Long credentialId,
@@ -495,125 +581,233 @@ public class VmService {
         return toVo(vm);
     }
 
-    private ResolvedLaunch validateAndResolveLaunch(CreateVmRequest req, boolean requireImage) {
-        List<String> errors = new ArrayList<String>();
-        int count = req.getCount() == null ? 1 : req.getCount();
-        if (count < 1 || count > 10) {
-            errors.add("count 必须在 1 到 10 之间");
-        }
-        String chargeType = isBlank(req.getChargeType()) ? "PostPaid" : req.getChargeType().trim();
-        if (!"PostPaid".equals(chargeType)) {
-            errors.add("当前仅支持按量付费 PostPaid，不支持 " + chargeType);
-        }
-        String role = isBlank(req.getPlacementRole()) ? "ANY" : req.getPlacementRole().trim();
-        if (!VALID_ROLES.contains(role)) {
-            errors.add("placementRole 不合法: " + role);
-        }
-        if (requireImage && isBlank(req.getImageId())) {
-            errors.add("imageId 不能为空");
-        }
-        int systemDiskGb = req.getSystemDiskGb() == null
-                ? properties.getDocker().getDiskGb()
-                : req.getSystemDiskGb();
-        int dataDiskGb = req.getDataDiskGb() == null ? 0 : req.getDataDiskGb();
-        if (systemDiskGb < vmRules.getMinDiskGb() || systemDiskGb > vmRules.getMaxDiskGb()) {
-            errors.add("systemDiskGb 必须在 " + vmRules.getMinDiskGb() + " 到 " + vmRules.getMaxDiskGb() + " 之间");
-        }
-        if (dataDiskGb < 0 || dataDiskGb > vmRules.getMaxDiskGb()) {
-            errors.add("dataDiskGb 必须在 0 到 " + vmRules.getMaxDiskGb() + " 之间");
-        }
-        if (!errors.isEmpty()) {
-            throw new CpaException(ErrorCode.INVALID_PARAM, String.join("; ", errors));
-        }
-
-        CloudCredential cred = credentialService.loadDto(req.getCredentialId());
+    private ResolvedLaunch validateAndResolveLaunch(CreateVmRequest req, boolean forCreate) {
+        CloudCredential cred = forCreate
+                ? credentialService.loadDtoForWrite(req.getCredentialId())
+                : credentialService.loadDto(req.getCredentialId());
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
 
         String regionId = req.getRegionId().trim();
         String vpcId = req.getVpcId().trim();
 
-        // 实时校验子网归属 VPC
-        List<Subnet> vpcSubnets = provider.listSubnets(cred, regionId, vpcId, null);
-        Subnet matchedSubnet = matchSubnet(cred.getProviderCode(), vpcSubnets, req.getSubnetId(), req.getZoneId());
-        if (matchedSubnet == null) {
-            throw new CpaException(ErrorCode.INVALID_PARAM,
-                    "子网不属于指定 VPC 或不存在: vpcId=" + vpcId + ", subnetId=" + req.getSubnetId());
-        }
+        // 1. 合并运行期启动默认配置（不覆盖调用方显式传参）
+        String effectiveRoleHint = req.getZonePlan() != null ? "DATA" : req.getPlacementRole();
+        LaunchSettingVO effSetting = launchSettingService == null
+                ? null
+                : launchSettingService.resolveEffective(cred.getId(), cred.getProviderCode(), regionId, effectiveRoleHint);
 
-        // 按目录与 VmRules 校验或选择实例规格
-        List<InstanceSpec> catalog = metadataService.listInstanceSpecs(
-                cred.getId(), regionId, matchedSubnet.getZoneId());
-        InstanceSpec spec = resolveSpec(cred.getProviderCode(), catalog, req.getInstanceType());
+        CreateVmRequest effectiveReq = copyWithDefaults(req, effSetting);
+        int count = effectiveReq.getCount() == null ? 1 : effectiveReq.getCount();
+        String chargeType = isBlank(effectiveReq.getChargeType()) ? "PostPaid" : effectiveReq.getChargeType().trim();
+        int systemDiskGb = effectiveReq.getSystemDiskGb() == null
+                ? properties.getDocker().getDiskGb()
+                : effectiveReq.getSystemDiskGb();
+        int dataDiskGb = effectiveReq.getDataDiskGb() == null ? 0 : effectiveReq.getDataDiskGb();
+        effectiveReq.setSystemDiskGb(systemDiskGb);
+        effectiveReq.setDataDiskGb(dataDiskGb);
 
-        return new ResolvedLaunch(cred, provider, regionId, vpcId, matchedSubnet, spec, count, chargeType, role, systemDiskGb, dataDiskGb);
-    }
+        // 2. 加载 VPC 下子网（优先 DB，缺失时回落云厂商实时列表）
+        Map<String, Subnet> subnetsById = loadSubnetsForVpc(cred, provider, regionId, vpcId);
 
-    private Subnet matchSubnet(String providerCode, List<Subnet> vpcSubnets, String subnetId, String zoneId) {
-        if (vpcSubnets == null || vpcSubnets.isEmpty()) {
-            return null;
-        }
-        String trimmedSub = subnetId == null ? "" : subnetId.trim();
-        String trimmedZone = zoneId == null ? "" : zoneId.trim();
+        // 3. 规划每个实例槽位的 (zoneId, subnetId, placementRole)
+        String defaultZone = effSetting == null ? null : effSetting.getZoneId();
+        List<ZonePlanner.VmPlacementSlot> plannedSlots = zonePlanner.planSlots(
+                count,
+                effectiveReq.getZonePlan(),
+                effectiveReq.getZoneId(),
+                effectiveReq.getSubnetId(),
+                effectiveReq.getZoneSubnets(),
+                effectiveReq.getPlacementRole(),
+                defaultZone);
 
-        // Docker 模式下支持 subnet-devnet 别名映射到指定可用区（或首个可用区）子网
-        if (DockerCloudProvider.CODE.equals(providerCode) && "subnet-devnet".equals(trimmedSub)) {
-            if (!trimmedZone.isEmpty()) {
-                for (Subnet s : vpcSubnets) {
-                    if (trimmedZone.equals(s.getZoneId())) {
-                        return s;
+        // Docker 模式下允许 subnet-devnet 别名按槽位可用区映射至具体子网
+        for (ZonePlanner.VmPlacementSlot slot : plannedSlots) {
+            if (DockerCloudProvider.CODE.equals(cred.getProviderCode()) && "subnet-devnet".equals(slot.getSubnetId())) {
+                Subnet matched = matchDockerAliasSubnet(subnetsById, slot.getZoneId());
+                if (matched != null) {
+                    slot.setSubnetId(matched.getSubnetId());
+                    if (isBlank(slot.getZoneId())) {
+                        slot.setZoneId(matched.getZoneId());
                     }
                 }
-                return null;
             }
-            return vpcSubnets.get(0);
         }
 
-        if (trimmedSub.isEmpty()) {
-            return null;
-        }
-        for (Subnet s : vpcSubnets) {
-            if (trimmedSub.equals(s.getSubnetId())) {
-                if (!trimmedZone.isEmpty() && !trimmedZone.equals(s.getZoneId())) {
-                    return null;
+        // 4. 加载目标区域的可用区集合、各规划可用区规格目录与镜像列表
+        Set<String> validZones = new LinkedHashSet<String>();
+        List<Zone> zones = metadataService.listZones(cred.getId(), regionId);
+        if (zones != null) {
+            for (Zone z : zones) {
+                if (z != null && !isBlank(z.getZoneId())) {
+                    validZones.add(z.getZoneId());
                 }
-                return s;
             }
         }
-        return null;
+        Set<String> queryZones = new LinkedHashSet<String>();
+        for (ZonePlanner.VmPlacementSlot slot : plannedSlots) {
+            Subnet sub = LaunchRequestValidator.resolveSubnet(subnetsById, slot.getSubnetId());
+            String z = !isBlank(slot.getZoneId()) ? slot.getZoneId() : (sub == null ? "" : sub.getZoneId());
+            queryZones.add(z == null ? "" : z);
+        }
+        if (queryZones.isEmpty()) {
+            queryZones.add("");
+        }
+        Map<String, List<InstanceSpec>> catalogByZone = new LinkedHashMap<String, List<InstanceSpec>>();
+        for (String z : queryZones) {
+            List<InstanceSpec> specs = catalogService != null
+                    ? catalogService.list(cred.getId(), regionId, isBlank(z) ? null : z)
+                    : metadataService.listInstanceSpecs(cred.getId(), regionId, isBlank(z) ? null : z);
+            catalogByZone.put(z, specs);
+        }
+        List<Image> images = metadataService.listImages(cred.getId(), regionId, null);
+
+        // 5. 全量校验（estimate 允许省略 imageId；create 必须提供有效 imageId）
+        if (!forCreate && isBlank(effectiveReq.getImageId())) {
+            effectiveReq.setImageId(images != null && !images.isEmpty() ? images.get(0).getImageId() : "placeholder-for-estimate");
+        }
+        List<String> problems = launchValidator.validate(
+                effectiveReq, plannedSlots, catalogByZone, images, subnetsById, validZones, vmRules);
+        if (!problems.isEmpty()) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, String.join("; ", problems),
+                    Collections.<String, Object>singletonMap("problems", problems));
+        }
+
+        // 6. 解析实例规格（显式指定或通过 InstanceSpecSelector 默认链选择）
+        String primaryCatalogZone = queryZones.iterator().next();
+        List<InstanceSpec> primaryCatalog = catalogByZone.get(primaryCatalogZone);
+        InstanceSpecSelector.SelectionResult sel = specSelector.select(
+                primaryCatalog,
+                effectiveReq.getInstanceType(),
+                effSetting == null ? null : effSetting.getInstanceType(),
+                null,
+                vmRules.defaultInstanceType(cred.getProviderCode()),
+                vmRules);
+        if (!sel.isOk()) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, sel.getMessage());
+        }
+        InstanceSpec spec = sel.getSpec();
+
+        // 若多可用区部署且规格由选择器自动选出，再确认该规格在所有规划可用区均合规
+        for (Map.Entry<String, List<InstanceSpec>> entry : catalogByZone.entrySet()) {
+            InstanceSpecSelector.SelectionResult zoneCheck = specSelector.select(
+                    entry.getValue(), spec.getInstanceType(), null, vmRules);
+            if (!zoneCheck.isOk()) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "可用区 " + entry.getKey() + " " + zoneCheck.getMessage());
+            }
+        }
+
+        // 镜像 ID 归一化（支持按名称解析回真实 imageId）并校验自动选出规格与镜像架构匹配
+        String resolvedImageId = effectiveReq.getImageId().trim();
+        Image matchedImg = LaunchRequestValidator.findImage(images, resolvedImageId);
+        if (matchedImg != null) {
+            resolvedImageId = matchedImg.getImageId();
+            if (!isBlank(matchedImg.getArch()) && !isBlank(spec.getArch())
+                    && !matchedImg.getArch().equalsIgnoreCase(spec.getArch())) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "镜像架构(" + matchedImg.getArch() + ")与实例规格 " + spec.getInstanceType()
+                                + " 架构(" + spec.getArch() + ")不匹配");
+            }
+        }
+
+        List<ResolvedSlot> resolvedSlots = new ArrayList<ResolvedSlot>(plannedSlots.size());
+        for (ZonePlanner.VmPlacementSlot slot : plannedSlots) {
+            Subnet sub = LaunchRequestValidator.resolveSubnet(subnetsById, slot.getSubnetId());
+            resolvedSlots.add(new ResolvedSlot(slot.getSlotIndex(), slot.getPlacementRole(), slot.getShardIndex(), sub));
+        }
+
+        return new ResolvedLaunch(cred, provider, regionId, vpcId, resolvedSlots, spec,
+                resolvedImageId, chargeType, systemDiskGb, dataDiskGb);
     }
 
-    private InstanceSpec resolveSpec(String providerCode, List<InstanceSpec> catalog, String requestedType) {
-        if (catalog == null || catalog.isEmpty()) {
-            throw new CpaException(ErrorCode.INVALID_PARAM, "目标可用区无可查询实例规格");
+    private Double computeProjectedMonthlyCost(ResolvedLaunch launch) {
+        if (priceTable != null) {
+            Double fromTable = priceTable.projectedMonthlyCost(
+                    launch.credential.getProviderCode(), launch.regionId,
+                    launch.spec.getInstanceType(), launch.slots.size());
+            if (fromTable != null) {
+                return fromTable;
+            }
         }
-        if (!isBlank(requestedType)) {
-            String target = requestedType.trim();
-            for (InstanceSpec s : catalog) {
-                if (target.equals(s.getInstanceType())) {
-                    if (!s.isEligible()) {
-                        throw new CpaException(ErrorCode.INVALID_PARAM,
-                                "实例规格不符合准入规则(" + s.getIneligibleReason() + "): " + target);
-                    }
+        return launch.spec.getMonthlyEstimate() != null
+                ? Math.round(launch.spec.getMonthlyEstimate() * launch.slots.size() * 100.0) / 100.0
+                : null;
+    }
+
+    private Map<String, Subnet> loadSubnetsForVpc(CloudCredential cred, CloudProvider provider, String regionId, String vpcId) {
+        if (networkService != null) {
+            return networkService.loadSubnetsByVpc(cred, regionId, vpcId);
+        }
+        Map<String, Subnet> map = new LinkedHashMap<String, Subnet>();
+        List<Subnet> live = provider.listSubnets(cred, regionId, vpcId, null);
+        if (live != null) {
+            for (Subnet s : live) {
+                if (s != null && !isBlank(s.getSubnetId())) {
+                    map.put(s.getSubnetId(), s);
+                }
+            }
+        }
+        return map;
+    }
+
+    private static Subnet matchDockerAliasSubnet(Map<String, Subnet> subnetsById, String zoneId) {
+        if (subnetsById == null || subnetsById.isEmpty()) {
+            return null;
+        }
+        if (!isBlank(zoneId)) {
+            for (Subnet s : subnetsById.values()) {
+                if (zoneId.trim().equals(s.getZoneId())) {
                     return s;
                 }
             }
-            throw new CpaException(ErrorCode.INVALID_PARAM, "实例规格不存在: " + target);
+            return null;
         }
+        return subnetsById.values().iterator().next();
+    }
 
-        String defaultType = vmRules.defaultInstanceType(providerCode);
-        if (!isBlank(defaultType)) {
-            for (InstanceSpec s : catalog) {
-                if (defaultType.equals(s.getInstanceType()) && s.isEligible()) {
-                    return s;
-                }
-            }
-        }
-        for (InstanceSpec s : catalog) {
-            if (s.isEligible()) {
-                return s;
-            }
-        }
-        throw new CpaException(ErrorCode.INVALID_PARAM, "目标可用区无满足准入规则的实例规格");
+    private static CreateVmRequest copyWithDefaults(CreateVmRequest src, LaunchSettingVO defaults) {
+        CreateVmRequest copy = new CreateVmRequest();
+        copy.setCredentialId(src.getCredentialId());
+        copy.setRegionId(src.getRegionId());
+        copy.setVpcId(src.getVpcId());
+        copy.setSecurityGroupId(src.getSecurityGroupId());
+        copy.setCount(src.getCount());
+        copy.setNamePrefix(src.getNamePrefix());
+        copy.setChargeType(src.getChargeType());
+        copy.setAssignPublicIp(src.getAssignPublicIp());
+        copy.setSshMode(src.getSshMode());
+        copy.setOsType(src.getOsType());
+        copy.setPlacementRole(src.getPlacementRole());
+        copy.setAffinityGroup(src.getAffinityGroup());
+        copy.setTags(src.getTags());
+        copy.setZoneSubnets(src.getZoneSubnets());
+
+        boolean hasExplicitZoneSpec = src.getZonePlan() != null
+                || (src.getZoneSubnets() != null && !src.getZoneSubnets().isEmpty())
+                || !isBlank(src.getZoneId())
+                || !isBlank(src.getSubnetId());
+
+        copy.setZonePlan(src.getZonePlan() != null
+                ? src.getZonePlan()
+                : (!hasExplicitZoneSpec && defaults != null ? defaults.getZonePlan() : null));
+        copy.setZoneId(!isBlank(src.getZoneId())
+                ? src.getZoneId()
+                : (!hasExplicitZoneSpec && defaults != null ? defaults.getZoneId() : null));
+        copy.setSubnetId(!isBlank(src.getSubnetId())
+                ? src.getSubnetId()
+                : (!hasExplicitZoneSpec && defaults != null ? defaults.getSubnetId() : null));
+        copy.setInstanceType(!isBlank(src.getInstanceType())
+                ? src.getInstanceType()
+                : (defaults != null ? defaults.getInstanceType() : null));
+        copy.setImageId(!isBlank(src.getImageId())
+                ? src.getImageId()
+                : (defaults != null ? defaults.getImageId() : null));
+        copy.setSystemDiskGb(src.getSystemDiskGb() != null
+                ? src.getSystemDiskGb()
+                : (defaults != null ? defaults.getSystemDiskGb() : null));
+        copy.setDataDiskGb(src.getDataDiskGb() != null
+                ? src.getDataDiskGb()
+                : (defaults != null ? defaults.getDataDiskGb() : null));
+        return copy;
     }
 
     private void applyProviderInstance(CloudVm vm, VmInstance inst) {
@@ -730,16 +924,42 @@ public class VmService {
         return s == null || s.trim().isEmpty();
     }
 
+    private static final class ResolvedSlot {
+        final int slotIndex;
+        final String placementRole;
+        final int shardIndex;
+        final Subnet subnet;
+
+        ResolvedSlot(int slotIndex, String placementRole, int shardIndex, Subnet subnet) {
+            this.slotIndex = slotIndex;
+            this.placementRole = placementRole;
+            this.shardIndex = shardIndex;
+            this.subnet = subnet;
+        }
+    }
+
+    private static final class LaunchGroup {
+        final String zoneId;
+        final String subnetId;
+        final String placementRole;
+        final List<Long> vmIds = new ArrayList<Long>();
+
+        LaunchGroup(String zoneId, String subnetId, String placementRole) {
+            this.zoneId = zoneId;
+            this.subnetId = subnetId;
+            this.placementRole = placementRole;
+        }
+    }
+
     private static final class ResolvedLaunch {
         final CloudCredential credential;
         final CloudProvider provider;
         final String regionId;
         final String vpcId;
-        final Subnet subnet;
+        final List<ResolvedSlot> slots;
         final InstanceSpec spec;
-        final int count;
+        final String resolvedImageId;
         final String chargeType;
-        final String placementRole;
         final int systemDiskGb;
         final int dataDiskGb;
 
@@ -747,22 +967,20 @@ public class VmService {
                        CloudProvider provider,
                        String regionId,
                        String vpcId,
-                       Subnet subnet,
+                       List<ResolvedSlot> slots,
                        InstanceSpec spec,
-                       int count,
+                       String resolvedImageId,
                        String chargeType,
-                       String placementRole,
                        int systemDiskGb,
                        int dataDiskGb) {
             this.credential = credential;
             this.provider = provider;
             this.regionId = regionId;
             this.vpcId = vpcId;
-            this.subnet = subnet;
+            this.slots = slots;
             this.spec = spec;
-            this.count = count;
+            this.resolvedImageId = resolvedImageId;
             this.chargeType = chargeType;
-            this.placementRole = placementRole;
             this.systemDiskGb = systemDiskGb;
             this.dataDiskGb = dataDiskGb;
         }

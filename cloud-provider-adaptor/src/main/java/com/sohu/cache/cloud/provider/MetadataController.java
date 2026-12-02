@@ -5,26 +5,40 @@ import com.sohu.cache.cloud.provider.model.Image;
 import com.sohu.cache.cloud.provider.model.InstanceSpec;
 import com.sohu.cache.cloud.provider.model.Region;
 import com.sohu.cache.cloud.provider.model.Zone;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 云厂商及目录元数据查询接口
+ * 云厂商、目录元数据与静态价格表接口
  */
 @RestController
 @RequestMapping("/v1")
 public class MetadataController {
 
     private final MetadataService metadataService;
+    private final InstanceCatalogService catalogService;
+    private final PriceTable priceTable;
+
+    @Autowired
+    public MetadataController(MetadataService metadataService,
+                              InstanceCatalogService catalogService,
+                              PriceTable priceTable) {
+        this.metadataService = metadataService;
+        this.catalogService = catalogService;
+        this.priceTable = priceTable;
+    }
 
     public MetadataController(MetadataService metadataService) {
-        this.metadataService = metadataService;
+        this(metadataService, null, null);
     }
 
     @GetMapping("/providers")
@@ -46,6 +60,9 @@ public class MetadataController {
     public ApiResponse<List<InstanceSpec>> listSpecs(@PathVariable Long id,
                                                      @PathVariable String regionId,
                                                      @RequestParam(required = false) String zoneId) {
+        if (catalogService != null) {
+            return ApiResponse.ok(catalogService.list(id, regionId, zoneId));
+        }
         return ApiResponse.ok(metadataService.listInstanceSpecs(id, regionId, zoneId));
     }
 
@@ -54,5 +71,11 @@ public class MetadataController {
                                                @PathVariable String regionId,
                                                @RequestParam(required = false) String osType) {
         return ApiResponse.ok(metadataService.listImages(id, regionId, osType));
+    }
+
+    @PostMapping("/prices/reload")
+    public ApiResponse<Map<String, Object>> reloadPrices() {
+        int entries = priceTable == null ? 0 : priceTable.reload();
+        return ApiResponse.ok(Collections.<String, Object>singletonMap("entries", entries));
     }
 }

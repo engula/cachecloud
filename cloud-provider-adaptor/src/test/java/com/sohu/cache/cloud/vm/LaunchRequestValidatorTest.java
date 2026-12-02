@@ -1,0 +1,104 @@
+package com.sohu.cache.cloud.vm;
+
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.config.VmRules;
+import com.sohu.cache.cloud.provider.model.Image;
+import com.sohu.cache.cloud.provider.model.InstanceSpec;
+import com.sohu.cache.cloud.provider.model.Subnet;
+import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
+import com.sohu.cache.cloud.vm.dto.SaveLaunchSettingRequest;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * LaunchRequestValidator 纯逻辑单元测试：覆盖一次性汇总全部问题、子网-可用区一致性、STRICT 反亲和与默认项保存校验
+ */
+public class LaunchRequestValidatorTest {
+
+    private final LaunchRequestValidator validator = new LaunchRequestValidator();
+    private final VmRules rules = new VmRules(new CpaProperties.Vm());
+
+    @Test
+    public void collectsAllProblemsAtOnceForInvalidLaunchRequest() {
+        CreateVmRequest req = new CreateVmRequest();
+        req.setRegionId("local");
+        req.setVpcId("vpc-local");
+        req.setCount(15);
+        req.setChargeType("PrePaid");
+        req.setSystemDiskGb(5);
+        req.setNamePrefix("-bad-prefix");
+        req.setInstanceType("dev-1vcpu-2gb");
+        req.setImageId("missing-image");
+
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-2"); // 子网与可用区不匹配
+        zp.setReplicaZoneIds(Collections.singletonList("devnet-1")); // STRICT 下与主可用区重合
+        zp.setReplicaSubnetIds(Collections.singletonList("subnet-devnet-2"));
+        zp.setAffinityMode("STRICT_ROLE_ZONE");
+        req.setZonePlan(zp);
+
+        List<ZonePlanner.VmPlacementSlot> slots = new ZonePlanner().planSlots(2, zp, null, null, null, null, null);
+        Map<String, List<InstanceSpec>> catalog = new HashMap<String, List<InstanceSpec>>();
+        catalog.put("devnet-1", Collections.singletonList(ineligibleSpec("dev-1vcpu-2gb", 1, "BELOW_FLOOR")));
+        Map<String, Subnet> subnets = new HashMap<String, Subnet>();
+        subnets.put("subnet-devnet-2", new Subnet("subnet-devnet-2", "vpc-local", "devnet-2", "sub2", "172.28.0.0/24", 100));
+        Set<String> validZones = new HashSet<String>(Arrays.asList("devnet-1", "devnet-2"));
+        List<Image> images = Collections.singletonList(new Image("cpa-dev-vm:ubuntu-22.04", "Ubuntu 22.04", "ubuntu", "22.04", "x86_64"));
+
+        List<String> problems = validator.validate(req, slots, catalog, images, subnets, validZones, rules);
+
+        assertThat(problems.size()).isGreaterThanOrEqualTo(6);
+        assertThat(problems).anyMatch(p -> p.contains("count"));
+        assertThat(problems).anyMatch(p -> p.contains("PostPaid"));
+        assertThat(problems).anyMatch(p -> p.contains("STRICT_ROLE_ZONE"));
+        assertThat(problems).anyMatch(p -> p.contains("不一致"));
+        assertThat(problems).anyMatch(p -> p.contains("dev-1vcpu-2gb"));
+        assertThat(problems).anyMatch(p -> p.contains("missing-image"));
+    }
+
+    @Test
+    public void rejectsImageArchMismatchAndValidatesLaunchDefaults() {
+        SaveLaunchSettingRequest bad = new SaveLaunchSettingRequest();
+        bad.setCredentialId(1L);
+        bad.setRegionId("local");
+        bad.setRoleScope("DATA");
+        bad.setInstanceType("dev-2vcpu-4gb");
+        bad.setImageId("img-arm");
+        bad.setZoneId("devnet-1");
+
+        InstanceSpec x86 = new InstanceSpec();
+        x86.setInstanceType("dev-2vcpu-4gb");
+        x86.setCpu(2);
+        x86.setMemoryMb(4096);
+        x86.setArch("x86_64");
+        x86.setEligible(true);
+
+        Map<String, List<InstanceSpec>> catalog = Collections.singletonMap("devnet-1", Collections.singletonList(x86));
+        List<Image> images = Collections.singletonList(new Image("img-arm", "Ubuntu ARM", "ubuntu", "22.04", "arm64"));
+        Set<String> validZones = Collections.singleton("devnet-1");
+
+        List<String> problems = validator.validateLaunchDefaults(bad, catalog, images, Collections.<String, Subnet>emptyMap(), validZones, rules);
+        assertThat(problems).anyMatch(p -> p.contains("架构"));
+    }
+
+    private static InstanceSpec ineligibleSpec(String type, int cpu, String reason) {
+        InstanceSpec s = new InstanceSpec();
+        s.setInstanceType(type);
+        s.setCpu(cpu);
+        s.setMemoryMb(2048);
+        s.setArch("x86_64");
+        s.setEligible(false);
+        s.setIneligibleReason(reason);
+        return s;
+    }
+}

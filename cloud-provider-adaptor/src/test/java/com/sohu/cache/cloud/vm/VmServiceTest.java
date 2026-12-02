@@ -119,6 +119,7 @@ public class VmServiceTest {
         cred.setProviderCode("docker");
         cred.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
         when(credentialService.loadDto(1L)).thenReturn(cred);
+        when(credentialService.loadDtoForWrite(1L)).thenReturn(cred);
         when(providerRegistry.get("docker")).thenReturn(provider);
 
         Subnet s1 = new Subnet("subnet-devnet-1", "vpc-local", "devnet-1", "subnet-devnet-1", "10.228.0.0/24", 240);
@@ -472,6 +473,43 @@ public class VmServiceTest {
         req.setNamePrefix("redis-node-");
         req.setChargeType("PostPaid");
         return req;
+    }
+
+    @Test
+    public void createWithZonePlanGroupsRunInstancesByZoneAndRoleAndAttachesTags() {
+        CreateVmRequest req = new CreateVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setVpcId("vpc-local");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(2);
+        req.setNamePrefix("redis-ha-");
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-1");
+        zp.setReplicaZoneIds(Collections.singletonList("devnet-2"));
+        zp.setReplicaSubnetIds(Collections.singletonList("subnet-devnet-2"));
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("STRICT_ROLE_ZONE");
+        req.setZonePlan(zp);
+
+        when(metadataService.listInstanceSpecs(1L, "local", "devnet-2")).thenReturn(
+                Collections.singletonList(spec("dev-2vcpu-4gb", 2, 4096, "x86_64", true, null)));
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-primary"))
+                .thenReturn(Collections.singletonList("cid-replica"));
+
+        OperationVO op = vmService.create(req, "cachecloud-web");
+
+        assertEquals(2, op.getVmIds().size());
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        assertEquals("PRIMARY", runCap.getAllValues().get(0).getPlacementRole());
+        assertEquals("devnet-1", runCap.getAllValues().get(0).getZoneId());
+        assertEquals("primary", runCap.getAllValues().get(0).getTags().get("cpa:role"));
+        assertEquals("REPLICA", runCap.getAllValues().get(1).getPlacementRole());
+        assertEquals("devnet-2", runCap.getAllValues().get(1).getZoneId());
+        assertEquals("replica", runCap.getAllValues().get(1).getTags().get("cpa:role"));
     }
 
     private CloudVm existingVm(Long id, String instanceId, String status, String hostPoolStatus, int managed) {

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.sohu.cache.cloud.vm.dao.CloudLaunchSettingDao">
+
+    <sql id="baseColumns">
+        id, credential_id, provider_code, region_id, role_scope, instance_type,
+        image_id, zone_id, subnet_id, zone_plan_json, system_disk_gb, data_disk_gb,
+        updated_by, create_time, update_time
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO cloud_launch_setting (
+            credential_id, provider_code, region_id, role_scope, instance_type,
+            image_id, zone_id, subnet_id, zone_plan_json, system_disk_gb, data_disk_gb, updated_by
+        ) VALUES (
+            #{credentialId}, #{providerCode}, #{regionId}, #{roleScope}, #{instanceType},
+            #{imageId}, #{zoneId}, #{subnetId}, #{zonePlanJson}, #{systemDiskGb}, #{dataDiskGb}, #{updatedBy}
+        )
+    </insert>
+
+    <update id="updateById">
+        UPDATE cloud_launch_setting
+        SET instance_type = #{instanceType},
+            image_id = #{imageId},
+            zone_id = #{zoneId},
+            subnet_id = #{subnetId},
+            zone_plan_json = #{zonePlanJson},
+            system_disk_gb = #{systemDiskGb},
+            data_disk_gb = #{dataDiskGb},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectOne" resultType="com.sohu.cache.cloud.vm.entity.CloudLaunchSetting">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_launch_setting
+        WHERE credential_id = #{credentialId}
+          AND region_id = #{regionId}
+          AND role_scope = #{roleScope}
+        LIMIT 1
+    </select>
+
+    <select id="selectByCredentialAndRegion" resultType="com.sohu.cache.cloud.vm.entity.CloudLaunchSetting">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_launch_setting
+        WHERE credential_id = #{credentialId}
+          AND region_id = #{regionId}
+        ORDER BY FIELD(role_scope, 'DEFAULT', 'DATA', 'SENTINEL'), id ASC
+    </select>
+
+</mapper>

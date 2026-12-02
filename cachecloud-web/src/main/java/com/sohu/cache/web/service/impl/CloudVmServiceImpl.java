@@ -179,7 +179,7 @@ public class CloudVmServiceImpl implements CloudVmService {
             return preview;
         }
 
-        // 2. 按厂商默认配置预填缺失项（不覆盖显式传参）
+        // 2. 先读取适配器运行期保存的 launch-settings（最优匹配 DATA/SENTINEL/DEFAULT），再按 YAML 兜底补齐缺失项
         String providerCode = null;
         if (req.getCredentialId() != null) {
             try {
@@ -193,6 +193,9 @@ public class CloudVmServiceImpl implements CloudVmService {
                 }
                 preview.getProblems().add(ex.getMessage());
                 return preview;
+            }
+            if (StringUtils.isNotBlank(req.getRegionId())) {
+                applySavedLaunchSettings(req);
             }
         }
         applyLaunchDefaults(req, providerCode);
@@ -503,6 +506,53 @@ public class CloudVmServiceImpl implements CloudVmService {
                     + "), 无法访问其中主机; 如已配置VPC对等连接请加入 cachecloud.cloud.adaptor.allowed-vpc-ids";
         }
         return null;
+    }
+
+    private void applySavedLaunchSettings(CreateCloudVmRequest req) {
+        try {
+            String roleScope = resolveRoleScope(req);
+            LaunchSettingsBundleVO bundle = client.getLaunchSettings(req.getCredentialId(), req.getRegionId(), roleScope);
+            LaunchSettingVO eff = bundle == null ? null : bundle.getEffective();
+            if (eff == null) {
+                return;
+            }
+            if (StringUtils.isBlank(req.getInstanceType()) && StringUtils.isNotBlank(eff.getInstanceType())) {
+                req.setInstanceType(eff.getInstanceType());
+            }
+            if (StringUtils.isBlank(req.getImageId()) && StringUtils.isNotBlank(eff.getImageId())) {
+                req.setImageId(eff.getImageId());
+            }
+            boolean hasMultiZonePlan = req.getZonePlan() != null
+                    || (req.getZoneSubnets() != null && !req.getZoneSubnets().isEmpty());
+            if (!hasMultiZonePlan && StringUtils.isBlank(req.getZoneId()) && StringUtils.isNotBlank(eff.getZoneId())) {
+                req.setZoneId(eff.getZoneId());
+            }
+            if (!hasMultiZonePlan && StringUtils.isBlank(req.getSubnetId()) && StringUtils.isNotBlank(eff.getSubnetId())) {
+                req.setSubnetId(eff.getSubnetId());
+            }
+            if (req.getSystemDiskGb() == null && eff.getSystemDiskGb() != null) {
+                req.setSystemDiskGb(eff.getSystemDiskGb());
+            }
+            if (req.getDataDiskGb() == null && eff.getDataDiskGb() != null) {
+                req.setDataDiskGb(eff.getDataDiskGb());
+            }
+        } catch (Exception ex) {
+            logger.debug("读取适配器运行期启动配置失败，回落至本地 YAML 默认项: {}", ex.getMessage());
+        }
+    }
+
+    private static String resolveRoleScope(CreateCloudVmRequest req) {
+        if (req.getZonePlan() != null) {
+            return "DATA";
+        }
+        String role = req.getPlacementRole();
+        if ("PRIMARY".equalsIgnoreCase(role) || "REPLICA".equalsIgnoreCase(role) || "DATA".equalsIgnoreCase(role)) {
+            return "DATA";
+        }
+        if ("SENTINEL".equalsIgnoreCase(role)) {
+            return "SENTINEL";
+        }
+        return "DEFAULT";
     }
 
     private void applyLaunchDefaults(CreateCloudVmRequest req, String providerCode) {
