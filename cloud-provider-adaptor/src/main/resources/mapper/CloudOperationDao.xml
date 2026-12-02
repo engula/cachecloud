@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.sohu.cache.cloud.operation.dao.CloudOperationDao">
+
+    <sql id="baseColumns">
+        id, credential_id, provider_code, region_id, resource_type, resource_id,
+        action, status, target_status, provider_request_id, provider_task_id,
+        request_json, result_json, error_code, error_message, created_by,
+        create_time, update_time, finish_time
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO cloud_operation (
+            credential_id, provider_code, region_id, resource_type, resource_id,
+            action, status, target_status, provider_request_id, provider_task_id,
+            request_json, result_json, error_code, error_message, created_by, finish_time
+        ) VALUES (
+            #{credentialId}, #{providerCode}, #{regionId}, #{resourceType}, #{resourceId},
+            #{action}, #{status}, #{targetStatus}, #{providerRequestId}, #{providerTaskId},
+            #{requestJson}, #{resultJson}, #{errorCode}, #{errorMessage}, #{createdBy}, #{finishTime}
+        )
+    </insert>
+
+    <update id="updateAfterSubmit">
+        UPDATE cloud_operation
+        SET status = #{status},
+            resource_id = #{resourceId},
+            provider_request_id = #{providerRequestId},
+            provider_task_id = #{providerTaskId},
+            result_json = #{resultJson},
+            finish_time = #{finishTime}
+        WHERE id = #{id}
+    </update>
+
+    <update id="updateStatus">
+        UPDATE cloud_operation
+        SET status = #{status},
+            error_code = #{errorCode},
+            error_message = #{errorMessage},
+            result_json = COALESCE(#{resultJson}, result_json),
+            finish_time = #{finishTime}
+        WHERE id = #{id}
+    </update>
+
+    <update id="touch">
+        UPDATE cloud_operation
+        SET update_time = CURRENT_TIMESTAMP
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectById" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectByIds" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        ORDER BY id ASC
+    </select>
+
+    <select id="selectRunning" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE status = 'RUNNING'
+        ORDER BY update_time ASC
+        LIMIT #{limit}
+    </select>
+
+    <select id="selectPage" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        <where>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="resourceType != null and resourceType != ''">
+                AND resource_type = #{resourceType}
+            </if>
+            <if test="resourceId != null and resourceId != ''">
+                AND resource_id = #{resourceId}
+            </if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+    <select id="countPage" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_operation
+        <where>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="resourceType != null and resourceType != ''">
+                AND resource_type = #{resourceType}
+            </if>
+            <if test="resourceId != null and resourceId != ''">
+                AND resource_id = #{resourceId}
+            </if>
+        </where>
+    </select>
+
+    <select id="countRunningByResource" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_operation
+        WHERE resource_type = #{resourceType}
+          AND resource_id = #{resourceId}
+          AND status IN ('PENDING', 'RUNNING')
+    </select>
+
+    <select id="isRunning" resultType="int">
+        SELECT COUNT(1)
+        FROM cloud_operation
+        WHERE id = #{id}
+          AND status IN ('PENDING', 'RUNNING')
+    </select>
+
+</mapper>

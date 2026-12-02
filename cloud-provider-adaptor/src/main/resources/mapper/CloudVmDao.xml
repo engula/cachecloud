@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.sohu.cache.cloud.vm.dao.CloudVmDao">
+
+    <sql id="baseColumns">
+        id, credential_id, provider_code, region_id, zone_id, instance_id,
+        create_operation_id, instance_name, instance_type, image_id, vpc_id,
+        subnet_id, private_ip, public_ip, status, target_status, charge_type,
+        cpu, memory_gb, disk_gb, os_type, placement_role, host_pool_status,
+        managed, extra_json, create_time, update_time
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO cloud_vm (
+            credential_id, provider_code, region_id, zone_id, instance_id,
+            create_operation_id, instance_name, instance_type, image_id, vpc_id,
+            subnet_id, private_ip, public_ip, status, target_status, charge_type,
+            cpu, memory_gb, disk_gb, os_type, placement_role, host_pool_status,
+            managed, extra_json
+        ) VALUES (
+            #{credentialId}, #{providerCode}, #{regionId}, #{zoneId}, #{instanceId},
+            #{createOperationId}, #{instanceName}, #{instanceType}, #{imageId}, #{vpcId},
+            #{subnetId}, #{privateIp}, #{publicIp}, #{status}, #{targetStatus}, #{chargeType},
+            #{cpu}, #{memoryGb}, #{diskGb}, #{osType}, #{placementRole}, #{hostPoolStatus},
+            #{managed}, #{extraJson}
+        )
+    </insert>
+
+    <update id="updateSelective">
+        UPDATE cloud_vm
+        <set>
+            <if test="instanceId != null">instance_id = #{instanceId},</if>
+            <if test="instanceName != null">instance_name = #{instanceName},</if>
+            <if test="instanceType != null">instance_type = #{instanceType},</if>
+            <if test="imageId != null">image_id = #{imageId},</if>
+            <if test="vpcId != null">vpc_id = #{vpcId},</if>
+            <if test="subnetId != null">subnet_id = #{subnetId},</if>
+            <if test="zoneId != null">zone_id = #{zoneId},</if>
+            <if test="privateIp != null">private_ip = #{privateIp},</if>
+            <if test="publicIp != null">public_ip = #{publicIp},</if>
+            <if test="status != null">status = #{status},</if>
+            <if test="targetStatus != null">target_status = #{targetStatus},</if>
+            <if test="cpu != null">cpu = #{cpu},</if>
+            <if test="memoryGb != null">memory_gb = #{memoryGb},</if>
+            <if test="diskGb != null">disk_gb = #{diskGb},</if>
+            <if test="osType != null">os_type = #{osType},</if>
+            <if test="placementRole != null">placement_role = #{placementRole},</if>
+            <if test="hostPoolStatus != null">host_pool_status = #{hostPoolStatus},</if>
+            <if test="extraJson != null">extra_json = #{extraJson},</if>
+        </set>
+        WHERE id = #{id}
+    </update>
+
+    <update id="updateStatusByIds">
+        UPDATE cloud_vm
+        SET status = #{status},
+            target_status = #{targetStatus}
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </update>
+
+    <update id="clearTargetStatusByIds">
+        UPDATE cloud_vm
+        SET target_status = NULL
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </update>
+
+    <update id="updateHostPoolStatus">
+        UPDATE cloud_vm
+        SET host_pool_status = #{hostPoolStatus}
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectById" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectByIds" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+        ORDER BY id ASC
+    </select>
+
+    <select id="selectByCreateOperationId" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE create_operation_id = #{createOperationId}
+        ORDER BY id ASC
+    </select>
+
+    <select id="selectByPrivateIp" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE private_ip = #{privateIp}
+          AND status &lt;&gt; 'TERMINATED'
+        ORDER BY id DESC
+        LIMIT 1
+    </select>
+
+    <select id="selectByCloudId" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND instance_id = #{instanceId}
+        LIMIT 1
+    </select>
+
+    <select id="selectByCredentialAndRegion" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        WHERE credential_id = #{credentialId}
+          AND region_id = #{regionId}
+        ORDER BY id DESC
+    </select>
+
+    <select id="selectPage" resultType="com.sohu.cache.cloud.vm.entity.CloudVm">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_vm
+        <where>
+            <if test="credentialId != null">
+                AND credential_id = #{credentialId}
+            </if>
+            <if test="regionId != null and regionId != ''">
+                AND region_id = #{regionId}
+            </if>
+            <if test="zoneId != null and zoneId != ''">
+                AND zone_id = #{zoneId}
+            </if>
+            <if test="placementRole != null and placementRole != ''">
+                AND placement_role = #{placementRole}
+            </if>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="ip != null and ip != ''">
+                AND private_ip = #{ip}
+            </if>
+            <if test="hostPoolStatus != null and hostPoolStatus != ''">
+                AND host_pool_status = #{hostPoolStatus}
+            </if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+    <select id="countPage" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_vm
+        <where>
+            <if test="credentialId != null">
+                AND credential_id = #{credentialId}
+            </if>
+            <if test="regionId != null and regionId != ''">
+                AND region_id = #{regionId}
+            </if>
+            <if test="zoneId != null and zoneId != ''">
+                AND zone_id = #{zoneId}
+            </if>
+            <if test="placementRole != null and placementRole != ''">
+                AND placement_role = #{placementRole}
+            </if>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="ip != null and ip != ''">
+                AND private_ip = #{ip}
+            </if>
+            <if test="hostPoolStatus != null and hostPoolStatus != ''">
+                AND host_pool_status = #{hostPoolStatus}
+            </if>
+        </where>
+    </select>
+
+    <delete id="deleteByIds">
+        DELETE FROM cloud_vm
+        WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">
+            #{id}
+        </foreach>
+    </delete>
+
+</mapper>

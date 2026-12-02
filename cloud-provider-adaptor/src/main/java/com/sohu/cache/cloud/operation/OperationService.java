@@ -1,0 +1,284 @@
+package com.sohu.cache.cloud.operation;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
+import com.sohu.cache.cloud.common.PageResult;
+import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
+import com.sohu.cache.cloud.operation.dto.OperationVO;
+import com.sohu.cache.cloud.operation.entity.CloudOperation;
+import com.sohu.cache.cloud.provider.ProviderException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.List;
+import java.util.function.Function;
+
+/**
+ * 异步操作引擎：负责并发互斥检查、PENDING->RUNNING/SUCCESS/FAILED 状态流转与查询
+ */
+@Service
+public class OperationService {
+
+    public static final String STATUS_PENDING = "PENDING";
+    public static final String STATUS_RUNNING = "RUNNING";
+    public static final String STATUS_SUCCESS = "SUCCESS";
+    public static final String STATUS_FAILED = "FAILED";
+
+    private final CloudOperationDao operationDao;
+    private final Clock clock;
+    private final ObjectMapper objectMapper;
+
+    @Autowired
+    public OperationService(CloudOperationDao operationDao) {
+        this(operationDao, Clock.systemUTC());
+    }
+
+    public OperationService(CloudOperationDao operationDao, Clock clock) {
+        this.operationDao = operationDao;
+        this.clock = clock;
+        this.objectMapper = new ObjectMapper();
+    }
+
+    public boolean hasRunning(String resourceType, String resourceId, Long createOperationId) {
+        if (resourceId != null && !resourceId.isEmpty()
+                && operationDao.countRunningByResource(resourceType, resourceId) > 0) {
+            return true;
+        }
+        return createOperationId != null && operationDao.isRunning(createOperationId) > 0;
+    }
+
+    /**
+     * 提交异步操作：检查同资源并发互斥 -> 插入 PENDING -> 执行同步调用 -> 回填结果并转 RUNNING（或直接 SUCCESS）
+     */
+    public OperationVO submit(OperationAction action,
+                              Long credentialId,
+                              String providerCode,
+                              String regionId,
+                              String resourceId,
+                              Long createOperationId,
+                              String safeRequestJson,
+                              String createdBy,
+                              Function<CloudOperation, SyncOutcome> syncPart) {
+        if (hasRunning(action.getResourceType(), resourceId, createOperationId)) {
+            throw new CpaException(ErrorCode.CONFLICT, "该资源存在进行中的操作，请等待完成后重试");
+        }
+
+        Date now = Date.from(clock.instant());
+        CloudOperation op = new CloudOperation();
+        op.setCredentialId(credentialId);
+        op.setProviderCode(providerCode);
+        op.setRegionId(regionId);
+        op.setResourceType(action.getResourceType());
+        op.setResourceId(resourceId);
+        op.setAction(action.name());
+        op.setStatus(STATUS_PENDING);
+        op.setTargetStatus(action.getTargetStatus());
+        op.setRequestJson(truncate(safeRequestJson, 4096));
+        op.setCreatedBy(createdBy);
+        op.setCreateTime(now);
+        op.setUpdateTime(now);
+        operationDao.insert(op);
+
+        try {
+            SyncOutcome outcome = syncPart.apply(op);
+            String finalResourceId = outcome != null ? outcome.getResourceId() : resourceId;
+            String providerReqId = outcome != null ? outcome.getProviderRequestId() : null;
+            String providerTaskId = outcome != null ? outcome.getProviderTaskId() : null;
+            String resultJson = outcome != null ? truncate(outcome.getResultJson(), 4096) : null;
+
+            String nextStatus = action.isPolledOnCreate() ? STATUS_RUNNING : STATUS_SUCCESS;
+            Date finishTime = action.isPolledOnCreate() ? null : Date.from(clock.instant());
+
+            operationDao.updateAfterSubmit(op.getId(), nextStatus, finalResourceId,
+                    providerReqId, providerTaskId, resultJson, finishTime);
+
+            op.setStatus(nextStatus);
+            op.setResourceId(finalResourceId);
+            op.setProviderRequestId(providerReqId);
+            op.setProviderTaskId(providerTaskId);
+            op.setResultJson(resultJson);
+            op.setFinishTime(finishTime);
+
+            OperationVO vo = toVo(op);
+            if (outcome != null && outcome.getVmIds() != null && !outcome.getVmIds().isEmpty()) {
+                vo.setVmIds(outcome.getVmIds());
+            }
+            return vo;
+        } catch (ProviderException ex) {
+            Date finishTime = Date.from(clock.instant());
+            operationDao.updateStatus(op.getId(), STATUS_FAILED,
+                    truncate(ex.getProviderErrorCode(), 64),
+                    truncate(ex.getProviderMessage(), 1024),
+                    null, finishTime);
+            throw ex;
+        } catch (RuntimeException ex) {
+            Date finishTime = Date.from(clock.instant());
+            operationDao.updateStatus(op.getId(), STATUS_FAILED,
+                    ErrorCode.INTERNAL_ERROR.name(),
+                    truncate(ex.getMessage(), 1024),
+                    null, finishTime);
+            throw ex;
+        }
+    }
+
+    public OperationVO get(Long id) {
+        CloudOperation op = operationDao.selectById(id);
+        if (op == null) {
+            throw new CpaException(ErrorCode.NOT_FOUND, "操作记录不存在: " + id);
+        }
+        return toVo(op);
+    }
+
+    public List<OperationVO> listByIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<CloudOperation> rows = operationDao.selectByIds(ids);
+        List<OperationVO> result = new ArrayList<OperationVO>(rows.size());
+        for (CloudOperation row : rows) {
+            result.add(toVo(row));
+        }
+        return result;
+    }
+
+    public PageResult<OperationVO> page(String status, String resourceType, String resourceId, int page, int size) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.min(200, Math.max(1, size));
+        int offset = (safePage - 1) * safeSize;
+
+        long total = operationDao.countPage(status, resourceType, resourceId);
+        List<CloudOperation> rows = total == 0
+                ? Collections.<CloudOperation>emptyList()
+                : operationDao.selectPage(status, resourceType, resourceId, offset, safeSize);
+        List<OperationVO> items = new ArrayList<OperationVO>(rows.size());
+        for (CloudOperation row : rows) {
+            items.add(toVo(row));
+        }
+        return PageResult.of(total, safePage, safeSize, items);
+    }
+
+    public void markSuccess(Long operationId, String resultJson) {
+        operationDao.updateStatus(operationId, STATUS_SUCCESS, null, null,
+                truncate(resultJson, 4096), Date.from(clock.instant()));
+    }
+
+    public void markFailed(Long operationId, String errorCode, String errorMessage, String resultJson) {
+        operationDao.updateStatus(operationId, STATUS_FAILED,
+                truncate(errorCode, 64), truncate(errorMessage, 1024),
+                truncate(resultJson, 4096), Date.from(clock.instant()));
+    }
+
+    public void touch(Long operationId) {
+        operationDao.touch(operationId);
+    }
+
+    public OperationVO toVo(CloudOperation op) {
+        OperationVO vo = new OperationVO();
+        vo.setId(op.getId());
+        vo.setCredentialId(op.getCredentialId());
+        vo.setProviderCode(op.getProviderCode());
+        vo.setRegionId(op.getRegionId());
+        vo.setResourceType(op.getResourceType());
+        vo.setResourceId(op.getResourceId());
+        vo.setAction(op.getAction());
+        vo.setStatus(op.getStatus());
+        vo.setTargetStatus(op.getTargetStatus());
+        vo.setVmIds(extractVmIds(op.getResultJson()));
+        vo.setProviderRequestId(op.getProviderRequestId());
+        vo.setProviderTaskId(op.getProviderTaskId());
+        vo.setErrorCode(op.getErrorCode());
+        vo.setErrorMessage(op.getErrorMessage());
+        vo.setCreatedBy(op.getCreatedBy());
+        vo.setCreateTime(op.getCreateTime());
+        vo.setUpdateTime(op.getUpdateTime());
+        vo.setFinishTime(op.getFinishTime());
+        return vo;
+    }
+
+    private List<Long> extractVmIds(String resultJson) {
+        if (resultJson == null || resultJson.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(resultJson);
+            JsonNode arr = root.path("vmIds");
+            if (!arr.isArray()) {
+                return null;
+            }
+            List<Long> ids = new ArrayList<Long>(arr.size());
+            for (JsonNode n : arr) {
+                if (n.canConvertToLong()) {
+                    ids.add(n.asLong());
+                }
+            }
+            return ids;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s == null || s.length() <= maxLen) {
+            return s;
+        }
+        return s.substring(0, maxLen);
+    }
+
+    /**
+     * 同步阶段返回结果
+     */
+    public static final class SyncOutcome {
+        private final String resourceId;
+        private final List<Long> vmIds;
+        private final String providerRequestId;
+        private final String providerTaskId;
+        private final String resultJson;
+
+        public SyncOutcome(String resourceId,
+                           List<Long> vmIds,
+                           String providerRequestId,
+                           String providerTaskId,
+                           String resultJson) {
+            this.resourceId = resourceId;
+            this.vmIds = vmIds;
+            this.providerRequestId = providerRequestId;
+            this.providerTaskId = providerTaskId;
+            this.resultJson = resultJson;
+        }
+
+        public static SyncOutcome single(String resourceId) {
+            return new SyncOutcome(resourceId, null, null, null, null);
+        }
+
+        public static SyncOutcome batch(String resourceId, List<Long> vmIds, String resultJson) {
+            return new SyncOutcome(resourceId, vmIds, null, null, resultJson);
+        }
+
+        public String getResourceId() {
+            return resourceId;
+        }
+
+        public List<Long> getVmIds() {
+            return vmIds;
+        }
+
+        public String getProviderRequestId() {
+            return providerRequestId;
+        }
+
+        public String getProviderTaskId() {
+            return providerTaskId;
+        }
+
+        public String getResultJson() {
+            return resultJson;
+        }
+    }
+}
