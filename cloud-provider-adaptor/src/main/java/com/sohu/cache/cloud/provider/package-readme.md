@@ -16,6 +16,7 @@
 
 ## 子包
 - `aliyun/` — 阿里云 ECS/VPC/STS 实现（`AliyunClientFactory`、`AliyunModelMapper`、`AliyunCloudProvider`）
+- `aws/` — AWS EC2/VPC/STS 实现（`AwsClientFactory`、`AwsModelMapper`、`AwsCloudProvider`）
 - `docker/` — 本地开发 Docker 容器仿真实现（仅 `local*` profile）
 - `mock/` — 无外网内存模拟云实现（仅 `cpa.mock.enabled=true`）
 - `model/` — 与云厂商 SDK 解耦的归一化请求/响应模型

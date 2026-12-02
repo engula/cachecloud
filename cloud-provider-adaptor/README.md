@@ -2,6 +2,14 @@
 
 独立运行的云厂商适配器服务，为 CacheCloud 提供云凭证管理、区域/可用区/规格/价格/镜像查询、运行期默认启动配置、VPC/子网管理、云主机生命周期管理以及异步操作长轮询 HTTP API（`/v1/**`）。
 
+内置后端实现：
+- `aliyun` — 阿里云 ECS / VPC / STS（Java 8 OpenAPI SDK v2，详见 `provider/aliyun/package-readme.md`）
+- `aws` — AWS EC2 / VPC / STS（AWS SDK for Java 2.29.52，`UrlConnectionHttpClient`，详见 `provider/aws/package-readme.md`）
+- `docker` — 本地开发容器仿真（仅 `local*` profile）
+- `mock` — 无外网内存模拟云（仅 `local`/`test` 且 `cpa.mock.enabled=true`，`online` 禁用）
+
+生产同机部署与安全加固（systemd 单元、环境文件权限、`strict` 网络守卫与日志脱敏）见 [`deploy/README.md`](deploy/README.md)。
+
 详细设计与实施计划见：
 - [Adaptor 详细设计](../docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md)
 - [CacheCloud 集成详细设计](../docs/design/2026-12-01-cachecloud-cloud-vm-integration-detailed-design.md)
