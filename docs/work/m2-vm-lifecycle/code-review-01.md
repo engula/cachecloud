@@ -17,5 +17,9 @@
 9. **[Important] Hardcoded default secret fallback in `script/local-loop.sh`:** Required `CPA_SK` via environment variable (`:?`), added `EXIT` cleanup trap for temp file, matched `local-docker` credential by name, and switched error text to Chinese.
 10. **[Important] Unit test coverage gaps:** Added missing endpoint/error/log-hygiene tests across `OperationControllerTest`, `VmControllerTest`, `VmServiceTest`, `SshKeyPairServiceTest` (125 → 136 tests).
 
-## Round 2 (Delta Review)
-- Pending fresh Agent 2 delta review after fix commit.
+## Round 2 (Delta Review — `82bdd7c..fb6c712`)
+- **Agent:** Agent 2 M2 Delta Reviewer (fresh `research` subagent)
+- **Date:** 2026-12-01
+- **Verification:** Fresh `mvn -pl cloud-provider-adaptor test` → `Tests run: 136, Failures: 0, Errors: 0, Skipped: 0`; `bash -n cloud-provider-adaptor/script/local-loop.sh` → exit 0.
+- **Findings verified:** 10 / 10 Round 1 findings resolved (1 Critical + 9 Important), 0 new Critical/Important issues introduced.
+- **Verdict:** `SPEC: ✅ compliant` · `Ready: Yes`
