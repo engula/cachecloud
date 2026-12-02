@@ -67,7 +67,7 @@ public class HmacAuthFilter extends OncePerRequestFilter {
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         String path = request.getRequestURI();
-        if (isBypassPath(path)) {
+        if (isBypassPath(request, path)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -79,14 +79,6 @@ public class HmacAuthFilter extends OncePerRequestFilter {
         }
 
         if (request.getContentLengthLong() > CachedBodyRequestWrapper.MAX_BODY_BYTES) {
-            writeError(request, response, 413, ErrorCode.INVALID_PARAM, "请求体超过1MiB限制");
-            return;
-        }
-
-        CachedBodyRequestWrapper wrapper;
-        try {
-            wrapper = new CachedBodyRequestWrapper(request);
-        } catch (CachedBodyRequestWrapper.PayloadTooLargeException ex) {
             writeError(request, response, 413, ErrorCode.INVALID_PARAM, "请求体超过1MiB限制");
             return;
         }
@@ -116,13 +108,22 @@ public class HmacAuthFilter extends OncePerRequestFilter {
         }
 
         long nowSeconds = clock.instant().getEpochSecond();
-        if (Math.abs(nowSeconds - timestamp) > securityConfig.getClockSkewSeconds()) {
+        long skew = securityConfig.getClockSkewSeconds();
+        if (timestamp < nowSeconds - skew || timestamp > nowSeconds + skew) {
             writeUnauthorized(request, response, "timestamp expired");
             return;
         }
 
         if (!nonceCache.putIfAbsent(accessKey, nonce)) {
             writeUnauthorized(request, response, "nonce reused");
+            return;
+        }
+
+        CachedBodyRequestWrapper wrapper;
+        try {
+            wrapper = new CachedBodyRequestWrapper(request);
+        } catch (CachedBodyRequestWrapper.PayloadTooLargeException ex) {
+            writeError(request, response, 413, ErrorCode.INVALID_PARAM, "请求体超过1MiB限制");
             return;
         }
 
@@ -137,8 +138,19 @@ public class HmacAuthFilter extends OncePerRequestFilter {
         filterChain.doFilter(wrapper, response);
     }
 
-    private boolean isBypassPath(String path) {
-        if (path == null) {
+    private boolean isBypassPath(HttpServletRequest request, String path) {
+        if (!isSafeBypassTarget(path)) {
+            return false;
+        }
+        String servletPath = request.getServletPath();
+        if (servletPath != null && !servletPath.isEmpty() && !isSafeBypassTarget(servletPath)) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isSafeBypassTarget(String path) {
+        if (path == null || hasTraversalOrPathParam(path)) {
             return false;
         }
         return "/actuator".equals(path)
@@ -150,6 +162,17 @@ public class HmacAuthFilter extends OncePerRequestFilter {
                 || path.startsWith("/webjars/")
                 || "/csrf".equals(path)
                 || "/error".equals(path);
+    }
+
+    private boolean hasTraversalOrPathParam(String path) {
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("..")
+                || lower.contains(";")
+                || lower.contains("\\")
+                || lower.contains("%2e")
+                || lower.contains("%2f")
+                || lower.contains("%3b")
+                || lower.contains("%5c");
     }
 
     private boolean isClientIpAllowed(String remoteAddr) {
@@ -174,6 +197,9 @@ public class HmacAuthFilter extends OncePerRequestFilter {
         }
         try {
             String[] parts = cidr.trim().split("/");
+            if (parts.length > 2) {
+                return false;
+            }
             InetAddress target = InetAddress.getByName(ip);
             InetAddress network = InetAddress.getByName(parts[0]);
             byte[] targetBytes = target.getAddress();

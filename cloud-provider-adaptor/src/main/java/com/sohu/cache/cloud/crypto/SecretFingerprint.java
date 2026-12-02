@@ -69,7 +69,12 @@ public class SecretFingerprint {
         if (base64Key == null || base64Key.trim().isEmpty()) {
             throw new IllegalStateException("缺少配置项 cpa.credential.encrypt-key");
         }
-        byte[] keyBytes = Base64.getDecoder().decode(base64Key.trim());
+        byte[] keyBytes;
+        try {
+            keyBytes = Base64.getDecoder().decode(base64Key.trim());
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalStateException("配置项 cpa.credential.encrypt-key 不是合法的 Base64 编码");
+        }
         if (keyBytes.length != 32) {
             throw new IllegalStateException("配置项 cpa.credential.encrypt-key 解码后长度必须为 32 字节");
         }

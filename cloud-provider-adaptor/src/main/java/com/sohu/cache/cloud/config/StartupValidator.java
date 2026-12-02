@@ -115,17 +115,13 @@ public class StartupValidator implements ApplicationRunner {
         if (profiles == null || profiles.length == 0) {
             profiles = environment.getDefaultProfiles();
         }
-        boolean localProfile = false;
-        if (profiles != null) {
-            for (String profile : profiles) {
-                if (profile != null && profile.startsWith("local")) {
-                    localProfile = true;
-                    break;
-                }
-            }
-        }
-        if (!localProfile) {
+        if (profiles == null || profiles.length == 0) {
             throw new IllegalStateException("配置项 cpa.docker.enabled 仅允许在 local* 环境下启用");
+        }
+        for (String profile : profiles) {
+            if (profile == null || !profile.startsWith("local")) {
+                throw new IllegalStateException("配置项 cpa.docker.enabled 仅允许在 local* 环境下启用");
+            }
         }
     }
 

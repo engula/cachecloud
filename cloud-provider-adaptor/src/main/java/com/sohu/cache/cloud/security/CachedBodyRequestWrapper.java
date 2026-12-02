@@ -54,6 +54,11 @@ public class CachedBodyRequestWrapper extends HttpServletRequestWrapper {
             public int read() {
                 return bais.read();
             }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return bais.read(b, off, len);
+            }
         };
     }
 

@@ -14,6 +14,6 @@
 - Java 8 API only; verified on JDK 11 locally (target 1.8).
 
 ## Docs to update
-- [ ] `cloud-provider-adaptor/README.md` (with `dependency:tree`)
-- [ ] `package-readme.md` for `cloud`, `common`, `config`, `crypto`, `security`
-- [ ] `AGENTS.md` (module entry, ports 8081/8889, tests enabled only in `cloud-provider-adaptor`)
+- [x] `cloud-provider-adaptor/README.md` (with `dependency:tree`)
+- [x] `package-readme.md` for `cloud`, `common`, `config`, `crypto`, `security`
+- [x] `AGENTS.md` (module entry, ports 8081/8889, tests enabled only in `cloud-provider-adaptor`)

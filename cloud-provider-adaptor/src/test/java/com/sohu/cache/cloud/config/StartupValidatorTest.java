@@ -4,8 +4,10 @@ import com.sohu.cache.cloud.security.ClientKey;
 import org.junit.Test;
 import org.springframework.mock.env.MockEnvironment;
 
+import java.util.Arrays;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -145,5 +147,77 @@ public class StartupValidatorTest {
 
         assertThatCode(() -> new StartupValidator(props, env).validate())
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void refusesDockerModeWhenLocalAndOnlineProfilesCoexist() {
+        CpaProperties props = validLocalProperties();
+        props.getDocker().setEnabled(true);
+        MockEnvironment env = new MockEnvironment();
+        env.setActiveProfiles("local", "online");
+
+        assertThatThrownBy(() -> new StartupValidator(props, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cpa.docker.enabled");
+    }
+
+    @Test
+    public void refusesInvalidBase64EncryptKeyDuplicateClientAndMissingAwsRegions() {
+        MockEnvironment env = new MockEnvironment();
+        env.setActiveProfiles("local");
+
+        CpaProperties badB64 = validLocalProperties();
+        badB64.getCredential().setEncryptKey("!!!not-base64!!!");
+        assertThatThrownBy(() -> new StartupValidator(badB64, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cpa.credential.encrypt-key")
+                .hasMessageNotContaining("!!!not-base64!!!");
+
+        CpaProperties blankSecret = validLocalProperties();
+        blankSecret.getSecurity().getClients().get(0).setSecretKey("");
+        assertThatThrownBy(() -> new StartupValidator(blankSecret, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("secret-key");
+
+        CpaProperties dupClients = validLocalProperties();
+        ClientKey c1 = new ClientKey();
+        c1.setAccessKey("dup");
+        c1.setSecretKey("s1");
+        ClientKey c2 = new ClientKey();
+        c2.setAccessKey("dup");
+        c2.setSecretKey("s2");
+        dupClients.getSecurity().setClients(Arrays.asList(c1, c2));
+        assertThatThrownBy(() -> new StartupValidator(dupClients, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("dup");
+
+        CpaProperties noAwsDefault = validLocalProperties();
+        noAwsDefault.getProvider().getAws().setDefaultRegion("");
+        assertThatThrownBy(() -> new StartupValidator(noAwsDefault, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cpa.provider.aws.default-region");
+
+        CpaProperties noAwsSts = validLocalProperties();
+        noAwsSts.getProvider().getAws().setStsRegion("");
+        assertThatThrownBy(() -> new StartupValidator(noAwsSts, env).validate())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cpa.provider.aws.sts-region");
+    }
+
+    @Test
+    public void masksSecretsInClientKeyAndCpaPropertiesToString() {
+        CpaProperties props = validLocalProperties();
+        props.getBootstrap().setSshPassword("distinct-test-ssh-pwd");
+        props.getBootstrap().setSshPublicKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQunit-test-pub");
+
+        String clientStr = props.getSecurity().getClients().get(0).toString();
+        String propsStr = props.toString();
+
+        assertThat(clientStr).doesNotContain("unit-test-secret-key").contains("****");
+        assertThat(propsStr)
+                .doesNotContain(TEST_KEY_32)
+                .doesNotContain("unit-test-secret-key")
+                .doesNotContain("distinct-test-ssh-pwd")
+                .doesNotContain("unit-test-pub");
     }
 }

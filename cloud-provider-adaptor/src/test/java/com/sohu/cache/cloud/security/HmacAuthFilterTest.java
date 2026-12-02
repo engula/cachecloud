@@ -79,14 +79,65 @@ public class HmacAuthFilterTest {
 
     @Test
     public void acceptsTimestampAtExactWindowBoundary() throws Exception {
-        MockHttpServletRequest req = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH - 300, "n-boundary");
-        MockHttpServletResponse res = new MockHttpServletResponse();
-        MockFilterChain chain = new MockFilterChain();
+        MockHttpServletRequest pastBoundary = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH - 300, "n-boundary-past");
+        MockHttpServletResponse res1 = new MockHttpServletResponse();
+        MockFilterChain chain1 = new MockFilterChain();
+        filter.doFilter(pastBoundary, res1, chain1);
+        assertThat(res1.getStatus()).isEqualTo(200);
+        assertThat(chain1.getRequest()).isNotNull();
 
-        filter.doFilter(req, res, chain);
+        MockHttpServletRequest futureBoundary = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH + 300, "n-boundary-future");
+        MockHttpServletResponse res2 = new MockHttpServletResponse();
+        MockFilterChain chain2 = new MockFilterChain();
+        filter.doFilter(futureBoundary, res2, chain2);
+        assertThat(res2.getStatus()).isEqualTo(200);
+        assertThat(chain2.getRequest()).isNotNull();
+    }
 
-        assertThat(res.getStatus()).isEqualTo(200);
-        assertThat(chain.getRequest()).isNotNull();
+    @Test
+    public void rejectsFutureExpiredNonNumericAndOverflowTimestamps() throws Exception {
+        MockHttpServletRequest futureExpired = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH + 301, "n-future-exp");
+        MockHttpServletResponse res1 = new MockHttpServletResponse();
+        filter.doFilter(futureExpired, res1, new MockFilterChain());
+        assertThat(res1.getStatus()).isEqualTo(401);
+        assertThat(res1.getContentAsString()).contains("timestamp expired");
+
+        MockHttpServletRequest nonNumeric = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, "n-nan");
+        nonNumeric.removeHeader(HmacAuthFilter.HEADER_TIMESTAMP);
+        nonNumeric.addHeader(HmacAuthFilter.HEADER_TIMESTAMP, "not-a-number");
+        MockHttpServletResponse res2 = new MockHttpServletResponse();
+        filter.doFilter(nonNumeric, res2, new MockFilterChain());
+        assertThat(res2.getStatus()).isEqualTo(401);
+        assertThat(res2.getContentAsString()).contains("timestamp expired");
+
+        // 防止 Math.abs(now - ts) 在 Long.MIN_VALUE 时符号溢出绕过时间窗口
+        long overflowTs = FIXED_EPOCH - Long.MIN_VALUE;
+        MockHttpServletRequest overflowReq = signedRequest("GET", "/v1/providers", null, new byte[0], overflowTs, "n-overflow");
+        MockHttpServletResponse res3 = new MockHttpServletResponse();
+        filter.doFilter(overflowReq, res3, new MockFilterChain());
+        assertThat(res3.getStatus()).isEqualTo(401);
+        assertThat(res3.getContentAsString()).contains("timestamp expired");
+    }
+
+    @Test
+    public void doesNotBypassPathTraversalOrSemicolonDisguisedUrls() throws Exception {
+        String[] maliciousPaths = {
+                "/actuator/..;/v1/providers",
+                "/webjars/../v1/credentials",
+                "/swagger-resources/%2e%2e/v1/vms",
+                "/actuator/%2E%2E;/v1/providers",
+                "/webjars/foo\\..\\..\\v1/providers"
+        };
+        for (String path : maliciousPaths) {
+            MockHttpServletRequest req = new MockHttpServletRequest("GET", path);
+            MockHttpServletResponse res = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+
+            filter.doFilter(req, res, chain);
+
+            assertThat(res.getStatus()).as("malicious path %s must not bypass HMAC", path).isEqualTo(401);
+            assertThat(chain.getRequest()).as("malicious path %s must not reach chain", path).isNull();
+        }
     }
 
     @Test
