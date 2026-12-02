@@ -46,7 +46,7 @@ public class AwsClientFactory {
         requireCredential(credential);
         String effectiveRegion = isBlank(regionId) ? defaultRegion() : regionId.trim();
         if (credential.getId() == null) {
-            return createEc2Client(buildCredentialsProvider(credential, null), effectiveRegion);
+            return createEc2Client(buildCredentialsProvider(credential, null, false), effectiveRegion);
         }
         String cacheKey = CredentialClientRegistry.cacheKeyOf(credential);
         return clientRegistry.get(credential.getId(), cacheKey, "aws-ec2:" + effectiveRegion,
@@ -56,17 +56,47 @@ public class AwsClientFactory {
     public StsClient stsClient(CloudCredential credential) {
         requireCredential(credential);
         if (credential.getId() == null) {
-            return createStsClient(buildCredentialsProvider(credential, null));
+            return createStsClient(buildCredentialsProvider(credential, null, false));
         }
         String cacheKey = CredentialClientRegistry.cacheKeyOf(credential);
         return clientRegistry.get(credential.getId(), cacheKey, "aws-sts",
                 StsClient.class, () -> createStsClient(credentialsProvider(credential)));
     }
 
+    /**
+     * 打开 STS 客户端句柄：
+     * - 已持久化的凭证（id != null）：复用 CredentialClientRegistry 缓存，close() 为空操作；
+     * - 临时凭证（id == null，如创建前预校验）：close() 一并关闭外层 StsClient、StsAssumeRoleCredentialsProvider 与底层 baseSts，防止线程/连接泄漏。
+     */
+    public StsClientHandle openStsClient(CloudCredential credential) {
+        requireCredential(credential);
+        if (credential.getId() != null) {
+            return new StsClientHandle(stsClient(credential), null, null, false);
+        }
+        StsClient baseSts = null;
+        if (credential.getAuthType() == CredentialAuthType.ASSUME_ROLE) {
+            baseSts = createBaseStsClient(credential);
+        }
+        AwsCredentialsProvider provider = null;
+        StsClient sts = null;
+        try {
+            provider = buildCredentialsProvider(credential, baseSts, false);
+            sts = createStsClient(provider);
+            return new StsClientHandle(sts, provider, baseSts, true);
+        } catch (RuntimeException ex) {
+            closeQuietly(sts);
+            if (provider instanceof AutoCloseable) {
+                closeQuietly((AutoCloseable) provider);
+            }
+            closeQuietly(baseSts);
+            throw ex;
+        }
+    }
+
     AwsCredentialsProvider credentialsProvider(CloudCredential credential) {
         requireCredential(credential);
         if (credential.getId() == null) {
-            return buildCredentialsProvider(credential, null);
+            return buildCredentialsProvider(credential, null, false);
         }
         String cacheKey = CredentialClientRegistry.cacheKeyOf(credential);
         return clientRegistry.get(credential.getId(), cacheKey, "aws-cred-provider",
@@ -75,7 +105,7 @@ public class AwsClientFactory {
                     if (credential.getAuthType() == CredentialAuthType.ASSUME_ROLE) {
                         baseSts = baseStsClient(credential);
                     }
-                    return buildCredentialsProvider(credential, baseSts);
+                    return buildCredentialsProvider(credential, baseSts, true);
                 });
     }
 
@@ -83,6 +113,12 @@ public class AwsClientFactory {
      * 按认证模式构造 AWS CredentialsProvider（包内可见便于单元测试验证不触发外网）
      */
     AwsCredentialsProvider buildCredentialsProvider(CloudCredential credential, StsClient cachedBaseSts) {
+        return buildCredentialsProvider(credential, cachedBaseSts, cachedBaseSts != null);
+    }
+
+    private AwsCredentialsProvider buildCredentialsProvider(CloudCredential credential,
+                                                            StsClient cachedBaseSts,
+                                                            boolean asyncUpdate) {
         requireCredential(credential);
         CredentialAuthType authType = credential.getAuthType();
         if (authType == null) {
@@ -117,7 +153,7 @@ public class AwsClientFactory {
             AssumeRoleRequest refreshReq = buildAssumeRoleRequest(credential);
             return StsAssumeRoleCredentialsProvider.builder()
                     .stsClient(baseSts)
-                    .asyncCredentialUpdateEnabled(true)
+                    .asyncCredentialUpdateEnabled(asyncUpdate)
                     .refreshRequest(refreshReq)
                     .build();
         }
@@ -208,7 +244,54 @@ public class AwsClientFactory {
         }
     }
 
+    private static void closeQuietly(AutoCloseable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (Exception ignored) {
+            // ignore cleanup failure
+        }
+    }
+
     private static boolean isBlank(String s) {
         return s == null || s.trim().isEmpty();
+    }
+
+    /**
+     * 可释放的 STS 客户端句柄：临时调用自动清理整条 AssumeRole 依赖链，缓存调用不关闭共享客户端。
+     */
+    public static final class StsClientHandle implements AutoCloseable {
+        private final StsClient client;
+        private final AwsCredentialsProvider transientProvider;
+        private final StsClient transientBaseSts;
+        private final boolean closeOnExit;
+
+        public StsClientHandle(StsClient client,
+                               AwsCredentialsProvider transientProvider,
+                               StsClient transientBaseSts,
+                               boolean closeOnExit) {
+            this.client = client;
+            this.transientProvider = transientProvider;
+            this.transientBaseSts = transientBaseSts;
+            this.closeOnExit = closeOnExit;
+        }
+
+        public StsClient client() {
+            return client;
+        }
+
+        @Override
+        public void close() {
+            if (!closeOnExit) {
+                return;
+            }
+            closeQuietly(client);
+            if (transientProvider instanceof AutoCloseable) {
+                closeQuietly((AutoCloseable) transientProvider);
+            }
+            closeQuietly(transientBaseSts);
+        }
     }
 }

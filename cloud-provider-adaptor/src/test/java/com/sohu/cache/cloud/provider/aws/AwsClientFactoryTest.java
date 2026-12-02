@@ -142,5 +142,17 @@ public class AwsClientFactoryTest {
         assertThatThrownBy(() -> factory.ec2Client(null, "us-east-1"))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        // openStsClient：临时 ASSUME_ROLE 凭证（id == null）可安全创建并无泄漏关闭
+        CloudCredential transientRole = new CloudCredential();
+        transientRole.setProviderCode("aws");
+        transientRole.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        transientRole.setBaseFromRuntime(false);
+        transientRole.setAccessKeyId("UNITTESTTEMP01");
+        transientRole.setAccessKeySecret("unit-test-temp-sk");
+        transientRole.setRoleArn("arn:aws:iam::112233445566:role/cachecloud-provider");
+        try (AwsClientFactory.StsClientHandle h = factory.openStsClient(transientRole)) {
+            assertThat(h.client()).isNotNull();
+        }
     }
 }
