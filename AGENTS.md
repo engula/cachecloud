@@ -10,16 +10,20 @@ Redis management platform (Standalone/Sentinel/Cluster). Java 8, Spring Boot 2.2
 - Full build from repo root: `mvn -B package` → `cachecloud-web/target/cachecloud-web.war` (also what CI runs, on JDK 1.8, on every push).
 - `cachecloud-web` depends on `cachecloud-custom` (`com.sohu.tv.custom:cachecloud-custom:1.0-SNAPSHOT`). Building/selecting `cachecloud-web` alone (`-pl`, `-rf :cachecloud-web`, `mvn spring-boot:run`) fails until you run `mvn install` at the root at least once.
 
-## There are no tests
+## Tests
 
-No `src/test` in any module, and surefire is hardcoded `<skipTests>true</skipTests>` in the root pom. Don't look for or try to run a single test; verification is "it compiles and packages". No linter/formatter config exists either.
+- `cachecloud-web` and `cachecloud-custom` have no `src/test`, and surefire defaults to `<skipTests>true</skipTests>` in the root pom.
+- **`cloud-provider-adaptor` is the only module with unit tests** (JUnit 4 + Mockito, `maven-surefire-plugin` 2.22.2 with `<skipTests>false</skipTests>`):
+  `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -q -pl cloud-provider-adaptor test`
+- No linter/formatter config exists.
 
 ## Modules and extension points
 
 - `cachecloud-custom` — jar with the pluggable interfaces and their defaults: `LoginComponent`, `EmailComponent`, `WeChatComponent`, `ReportDataComponent`. Default impls are no-ops: they log `Please implement the … logic.` and return `true` (`DefaultReportDataComponent` is empty), so alerts/emails silently "succeed" unless overridden. They are registered in `DefaultCustomConfiguration` via `@ConditionalOnMissingBean`, so deployments override them by defining beans with the same names (`emailComponent`, `weChatComponent`, `loginComponent`, `reportDataComponent`). `spring.main.allow-bean-definition-overriding: true` in `application.yml` is what makes this work. The in-app wiki still says the defaults throw — stale.
 - `cachecloud-web` — the app (war, entry `com.sohu.cache.ApplicationStarter`). Both modules share the `com.sohu.cache` package, which is why the `@SpringBootApplication` scan in web picks up custom's beans.
+- `cloud-provider-adaptor` — standalone Spring Boot executable jar (`com.sohu.cache.cloud.CloudProviderAdaptorApplication`), ports **8081** (HTTP `/v1/**`, HMAC-SHA256) and **8889** (actuator), own MySQL schema `cloud_provider_adaptor` (`cloud-provider-adaptor/sql/1.0.sql`), MyBatis autoconfigured, **no Maven resource filtering** (Spring `${...}` placeholders survive build).
 - `redis-ecs/script/` — host init / redis install shell scripts, copied to target machines by hand (not part of the Maven build).
-- Every Java package (both modules) has a `package-readme.md` beside its sources. Read the one for the package you are about to change before searching broadly: it maps classes to tables, callers, XML wiring and verified dead code / bugs.
+- Every Java package has a `package-readme.md` beside its sources. Read the one for the package you are about to change before searching broadly: it maps classes to tables, callers, XML wiring and verified dead code / bugs.
 
 ## Wiring (mostly XML, not autoconfigured)
 
@@ -50,4 +54,4 @@ Any feature or bug fix on `cloud-provider-adaptor` (new module) or on the cachec
 1. `docs/ai-workflow/README.md`, then `docs/ai-workflow/constitution.md` — required before touching that code (stage model, Agent 1 / Agent 2 roles, TDD rules, hard constraints).
 2. `docs/plans/2026-12-01-milestones.md` — what to build next (local dev model first, M0 → M3), each task with design references and its verification.
 3. Source of truth, in order: design docs `docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md` and `docs/design/2026-12-01-cachecloud-cloud-vm-integration-detailed-design.md` → plan `docs/plans/2026-12-01-cloud-provider-adaptor-plan.md` → milestone tasks → `docs/work/<slug>/` task cards → code. Code never silently contradicts the design; change the design first.
-4. Features follow `docs/ai-workflow/feature-workflow.md`, bugs `docs/ai-workflow/bugfix-workflow.md`; every stage leaves an artifact under `docs/work/<slug>/`. Tests are TDD (JUnit 4 + Mockito), enabled only in the new module (`docs/ai-workflow/tdd-conventions.md`). The module does not exist yet — milestone M0 scaffolds it.
+4. Features follow `docs/ai-workflow/feature-workflow.md`, bugs `docs/ai-workflow/bugfix-workflow.md`; every stage leaves an artifact under `docs/work/<slug>/`. Tests are TDD (JUnit 4 + Mockito), enabled only in `cloud-provider-adaptor` (`docs/ai-workflow/tdd-conventions.md`). Milestone M0 (secure skeleton) is implemented; next milestones follow `docs/plans/2026-12-01-milestones.md`.

@@ -52,4 +52,22 @@ CPA_AK=cachecloud-web CPA_SK=dev bash cloud-provider-adaptor/script/cpa-curl.sh 
 
 ## 依赖基线
 
-将在 M0.7 完成后记录 `mvn dependency:tree` 输出。
+M0 阶段（不含云厂商 SDK，无 `log4j-api`）的 `mvn -pl cloud-provider-adaptor dependency:tree` 核心直接依赖：
+
+```text
+com.sohu.tv:cloud-provider-adaptor:jar:1.0-SNAPSHOT
++- org.springframework.boot:spring-boot-starter-web:jar:2.2.9.RELEASE:compile
++- org.springframework.boot:spring-boot-starter-validation:jar:2.2.9.RELEASE:compile
++- org.springframework.boot:spring-boot-starter-jdbc:jar:2.2.9.RELEASE:compile
++- org.springframework.boot:spring-boot-starter-actuator:jar:2.2.9.RELEASE:compile
++- org.springframework.boot:spring-boot-starter-logging:jar:2.2.9.RELEASE:compile (log4j-api / log4j-to-slf4j 已排除)
++- org.mybatis.spring.boot:mybatis-spring-boot-starter:jar:2.1.4:compile
++- com.zaxxer:HikariCP:jar:3.3.1:compile
++- mysql:mysql-connector-java:jar:8.0.29:compile
++- org.projectlombok:lombok:jar:1.18.30:provided
++- com.google.guava:guava:jar:32.1.2-jre:compile
++- io.springfox:springfox-swagger2:jar:2.9.2:compile
++- io.springfox:springfox-swagger-ui:jar:2.9.2:compile
++- org.springframework.boot:spring-boot-starter-test:jar:2.2.9.RELEASE:test
+\- junit:junit:jar:4.13.1:test
+```
