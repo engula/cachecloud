@@ -1,0 +1,137 @@
+package com.sohu.cache.cloud.provider.docker;
+
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import com.sohu.cache.cloud.provider.ProviderException;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.RunVmRequest;
+import com.sohu.cache.cloud.provider.model.Subnet;
+import com.sohu.cache.cloud.provider.model.VmFilter;
+import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * DockerCloudProvider 单元测试（基于 FakeDockerEngine）
+ */
+public class DockerCloudProviderTest {
+
+    private FakeDockerEngine engine;
+    private CpaProperties properties;
+    private DockerCloudProvider provider;
+    private CloudCredential cred;
+
+    @Before
+    public void setUp() {
+        engine = new FakeDockerEngine();
+        engine.addImage("cpa-dev-vm:ubuntu-22.04");
+        properties = new CpaProperties();
+        properties.getDocker().setEnabled(true);
+        properties.getBootstrap().setSshPassword("cachecloud-open");
+        provider = new DockerCloudProvider(engine, properties);
+        cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        cred.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+    }
+
+    @Test
+    public void providesLogicalMultiAzZonesSubnetsAndCannedCatalog() {
+        assertThat(provider.code()).isEqualTo("docker");
+        assertThat(provider.verifyCredential(cred).getArn()).isEqualTo("arn:local:docker:dev");
+        assertThat(provider.listRegions(cred)).extracting("regionId").containsExactly("local");
+        assertThat(provider.listZones(cred, "local")).extracting("zoneId").containsExactly("devnet-1", "devnet-2");
+
+        List<Subnet> subnets = provider.listSubnets(cred, "local", "vpc-local", null);
+        assertThat(subnets).extracting("subnetId").containsExactly("subnet-devnet-1", "subnet-devnet-2");
+        assertThat(provider.listSubnets(cred, "local", "vpc-local", "devnet-2")).extracting("subnetId").containsExactly("subnet-devnet-2");
+        assertThat(provider.ensureSecurityGroup(cred, "local", "vpc-local", null)).isEqualTo("sg-local");
+    }
+
+    @Test
+    public void runsStopsStartsRebootsAndDeletesContainersWithLabelsAndStaticIps() {
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setVpcId("vpc-local");
+        req.setSubnetId("subnet-devnet"); // 别名映射至 subnet-devnet-1
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(2);
+        req.setNamePrefix("redis-dev-");
+        req.setPlacementRole("PRIMARY");
+        req.setVmIds(Arrays.asList(101L, 102L));
+
+        List<String> ids = provider.runInstances(cred, req, "cpa-op-1-devnet-1");
+        assertThat(ids).hasSize(2);
+        assertThat(engine.networkNames()).contains("cpa-devnet");
+
+        // 幂等校验
+        assertThat(provider.runInstances(cred, req, "cpa-op-1-devnet-1")).isEqualTo(ids);
+
+        DockerRunSpec spec0 = engine.getLastRunSpec(ids.get(0));
+        assertThat(spec0.getName()).isEqualTo("cpa-vm-101");
+        assertThat(spec0.getStaticIp()).isEqualTo("172.28.0.11");
+        assertThat(spec0.getCpus()).isEqualTo(2);
+        assertThat(spec0.getMemoryMb()).isEqualTo(4096);
+        assertThat(spec0.getLabels())
+                .containsEntry("cpa.managed", "true")
+                .containsEntry("cpa.vmId", "101")
+                .containsEntry("cpa.zone", "devnet-1")
+                .containsEntry("cpa.role", "PRIMARY")
+                .containsEntry("cpa.subnetId", "subnet-devnet-1");
+
+        DockerRunSpec spec1 = engine.getLastRunSpec(ids.get(1));
+        assertThat(spec1.getStaticIp()).isEqualTo("172.28.0.12");
+
+        // 未打标容器不应被 listInstances 看见
+        DockerRunSpec unmanaged = new DockerRunSpec();
+        unmanaged.setName("other-app");
+        unmanaged.setImage("cpa-dev-vm:ubuntu-22.04");
+        unmanaged.setNetwork("cpa-devnet");
+        unmanaged.setCpus(1);
+        unmanaged.setMemoryMb(512);
+        engine.run(unmanaged);
+
+        List<VmInstance> listed = provider.listInstances(cred, "local", new VmFilter());
+        assertThat(listed).hasSize(2);
+        assertThat(listed).extracting("instanceId").containsExactlyInAnyOrderElementsOf(ids);
+
+        // stop / start / reboot / delete
+        provider.stopInstance(cred, "local", ids.get(0), false);
+        assertThat(provider.getInstance(cred, "local", ids.get(0)).getStatus()).isEqualTo(VmStatus.STOPPED);
+
+        provider.startInstance(cred, "local", ids.get(0));
+        VmInstance restarted = provider.getInstance(cred, "local", ids.get(0));
+        assertThat(restarted.getStatus()).isEqualTo(VmStatus.RUNNING);
+        assertThat(restarted.getPrivateIp()).isEqualTo("172.28.0.11");
+
+        provider.rebootInstance(cred, "local", ids.get(0), true);
+        assertThat(provider.getInstance(cred, "local", ids.get(0)).getStatus()).isEqualTo(VmStatus.RUNNING);
+
+        provider.deleteInstance(cred, "local", ids.get(0));
+        assertThat(provider.getInstance(cred, "local", ids.get(0))).isNull();
+    }
+
+    @Test
+    public void failsFastWithBuildHintWhenImageIsMissing() {
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:missing");
+        req.setCount(1);
+
+        assertThatThrownBy(() -> provider.runInstances(cred, req, "tok-missing"))
+                .isInstanceOf(ProviderException.class)
+                .hasMessageContaining("docker build");
+    }
+}
