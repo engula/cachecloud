@@ -6,8 +6,8 @@
 | # | Title | State | Agent | Reports |
 |---|---|---|---|---|
 | M2.1 | Operations engine | done | A1 | 97/97 tests |
-| M2.2 | Poller & SSH probe | in-progress | A1 | — |
-| M2.3 | VM service & controller (minimal) | todo | — | — |
+| M2.2 | Poller & SSH probe | done | A1 | 109/109 tests |
+| M2.3 | VM service & controller (minimal) | in-progress | A1 | — |
 | M2.4 | Power actions & delete on containers | todo | — | — |
 | M2.5 | Sync & IP reuse | todo | — | — |
 | M2.6 | Host-pool write-back & delete guard | todo | — | — |

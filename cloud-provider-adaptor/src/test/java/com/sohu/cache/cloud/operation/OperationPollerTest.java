@@ -1,0 +1,342 @@
+package com.sohu.cache.cloud.operation;
+
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
+import com.sohu.cache.cloud.operation.entity.CloudOperation;
+import com.sohu.cache.cloud.provider.CloudProvider;
+import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import com.sohu.cache.cloud.provider.ProviderException;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.VmFilter;
+import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.vm.SshProbe;
+import com.sohu.cache.cloud.vm.dao.CloudVmDao;
+import com.sohu.cache.cloud.vm.entity.CloudVm;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * OperationPoller 单元测试：覆盖批量创建+SSH探活、启停/删除、分组单次查询、限流跳过、超时与凭证过期
+ */
+public class OperationPollerTest {
+
+    private static final Instant BASE_TIME = Instant.parse("2026-12-01T12:00:00Z");
+
+    private CloudOperationDao operationDao;
+    private OperationService operationService;
+    private CloudVmDao vmDao;
+    private CredentialService credentialService;
+    private CloudProviderRegistry providerRegistry;
+    private CloudProvider provider;
+    private SshProbe sshProbe;
+    private CpaProperties properties;
+    private MutableClock clock;
+    private OperationPoller poller;
+
+    @Before
+    public void setUp() {
+        operationDao = mock(CloudOperationDao.class);
+        operationService = mock(OperationService.class);
+        vmDao = mock(CloudVmDao.class);
+        credentialService = mock(CredentialService.class);
+        providerRegistry = mock(CloudProviderRegistry.class);
+        provider = mock(CloudProvider.class);
+        sshProbe = mock(SshProbe.class);
+        properties = new CpaProperties();
+        properties.getOperation().setTimeoutMinutes(30);
+        properties.getOperation().setSshProbeTimeoutMinutes(5);
+        properties.getOperation().setSshProbeEnabled(true);
+        clock = new MutableClock(BASE_TIME);
+
+        CloudCredential cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        cred.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        when(credentialService.loadDto(1L)).thenReturn(cred);
+        when(providerRegistry.get("docker")).thenReturn(provider);
+
+        poller = new OperationPoller(operationDao, operationService, vmDao,
+                credentialService, providerRegistry, sshProbe, properties, clock);
+    }
+
+    @Test
+    public void batchCreateCompletesOnlyWhenEveryVmRunningAndSshOpen() {
+        CloudOperation op = runningOp(100L, OperationAction.CREATE_VM, null);
+        CloudVm vm1 = vmRow(11L, "c-1", "PENDING", "RUNNING", 100L);
+        CloudVm vm2 = vmRow(12L, "c-2", "PENDING", "RUNNING", 100L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(100L)).thenReturn(Arrays.asList(vm1, vm2));
+
+        // 第 1 次轮询：仅 1 台 RUNNING，另 1 台 STARTING -> 不完成，touch
+        VmInstance inst1 = providerVm("c-1", "10.228.0.11", VmStatus.RUNNING);
+        VmInstance inst2Starting = providerVm("c-2", "10.228.0.12", VmStatus.STARTING);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Arrays.asList(inst1, inst2Starting));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markSuccess(anyLong(), any());
+        verify(operationService).touch(100L);
+        verify(sshProbe, never()).isOpen(anyString(), anyString(), anyInt(), anyInt());
+
+        // 第 2 次轮询：2 台都 RUNNING，但 vm2 SSH 尚未就绪 -> 不完成
+        VmInstance inst2Running = providerVm("c-2", "10.228.0.12", VmStatus.RUNNING);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Arrays.asList(inst1, inst2Running));
+        when(sshProbe.isOpen(eq("docker"), eq("10.228.0.11"), eq(22), anyInt())).thenReturn(true);
+        when(sshProbe.isOpen(eq("docker"), eq("10.228.0.12"), eq(22), anyInt())).thenReturn(false);
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markSuccess(anyLong(), any());
+
+        // 第 3 次轮询：2 台都 RUNNING 且 SSH 均可连通 -> SUCCESS 并清理 target_status
+        when(sshProbe.isOpen(eq("docker"), eq("10.228.0.12"), eq(22), anyInt())).thenReturn(true);
+
+        poller.pollOnce();
+
+        verify(operationService).markSuccess(eq(100L), isNull());
+        verify(vmDao).clearTargetStatusByIds(Arrays.asList(11L, 12L));
+    }
+
+    @Test
+    public void createSkipsSshProbeWhenDisabled() {
+        properties.getOperation().setSshProbeEnabled(false);
+        CloudOperation op = runningOp(101L, OperationAction.CREATE_VM, "c-1");
+        CloudVm vm1 = vmRow(11L, "c-1", "PENDING", "RUNNING", 101L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(101L)).thenReturn(Collections.singletonList(vm1));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-1", "10.228.0.11", VmStatus.RUNNING)));
+
+        poller.pollOnce();
+
+        verify(sshProbe, never()).isOpen(anyString(), anyString(), anyInt(), anyInt());
+        verify(operationService).markSuccess(eq(101L), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(11L));
+    }
+
+    @Test
+    public void sshProbeTimeoutMarksOperationFailed() {
+        CloudOperation op = runningOp(102L, OperationAction.CREATE_VM, "c-1");
+        CloudVm vm1 = vmRow(11L, "c-1", "PENDING", "RUNNING", 102L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(102L)).thenReturn(Collections.singletonList(vm1));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-1", "10.228.0.11", VmStatus.RUNNING)));
+        when(sshProbe.isOpen(eq("docker"), eq("10.228.0.11"), eq(22), anyInt())).thenReturn(false);
+
+        // 首次进入 SSH 探活：记录起始时间
+        poller.pollOnce();
+        verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
+
+        // 推进 5 分钟：超过 ssh-probe-timeout-minutes
+        clock.advanceSeconds(300);
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(102L), eq("TIMEOUT"), anyString(), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(11L));
+    }
+
+    @Test
+    public void groupsSameCredentialAndRegionIntoSingleListInstancesCall() {
+        CloudOperation opStart = runningOp(201L, OperationAction.START_VM, "c-1");
+        CloudOperation opStop = runningOp(202L, OperationAction.STOP_VM, "c-2");
+        CloudVm vm1 = vmRow(21L, "c-1", "STARTING", "RUNNING", null);
+        CloudVm vm2 = vmRow(22L, "c-2", "STOPPING", "STOPPED", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Arrays.asList(opStart, opStop));
+        when(vmDao.selectByCloudId("docker", "local", "c-1")).thenReturn(vm1);
+        when(vmDao.selectByCloudId("docker", "local", "c-2")).thenReturn(vm2);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Arrays.asList(
+                        providerVm("c-1", "10.228.0.11", VmStatus.RUNNING),
+                        providerVm("c-2", "10.228.0.12", VmStatus.STOPPED)
+                ));
+
+        poller.pollOnce();
+
+        ArgumentCaptor<VmFilter> filterCaptor = ArgumentCaptor.forClass(VmFilter.class);
+        verify(provider, times(1)).listInstances(any(CloudCredential.class), eq("local"), filterCaptor.capture());
+        assertTrue(filterCaptor.getValue().getInstanceIds().containsAll(Arrays.asList("c-1", "c-2")));
+        verify(operationService).markSuccess(eq(201L), isNull());
+        verify(operationService).markSuccess(eq(202L), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(21L));
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(22L));
+    }
+
+    @Test
+    public void deleteCompletesWhenProviderInstanceGone() {
+        CloudOperation opDel = runningOp(301L, OperationAction.DELETE_VM, "c-del");
+        CloudVm vm = vmRow(31L, "c-del", "TERMINATING", "TERMINATED", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(opDel));
+        when(vmDao.selectByCloudId("docker", "local", "c-del")).thenReturn(vm);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.emptyList());
+
+        poller.pollOnce();
+
+        verify(vmDao).updateStatusByIds(Collections.singletonList(31L), "TERMINATED", null);
+        verify(operationService).markSuccess(eq(301L), isNull());
+    }
+
+    @Test
+    public void throttlingProviderErrorSkipsGroupForThisTick() {
+        CloudOperation op = runningOp(401L, OperationAction.START_VM, "c-1");
+        CloudVm vm = vmRow(41L, "c-1", "STARTING", "RUNNING", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCloudId("docker", "local", "c-1")).thenReturn(vm);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenThrow(new ProviderException("docker", "Throttling", "请求过于频繁", "req-throttle", true));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
+        verify(operationService, never()).markSuccess(anyLong(), any());
+        verify(operationService, never()).touch(anyLong());
+    }
+
+    @Test
+    public void operationExceedingTimeoutMinutesMarksFailed() {
+        CloudOperation op = runningOp(501L, OperationAction.START_VM, "c-1");
+        op.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        CloudVm vm = vmRow(51L, "c-1", "STARTING", "RUNNING", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCloudId("docker", "local", "c-1")).thenReturn(vm);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-1", "10.228.0.11", VmStatus.STARTING)));
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(501L), eq("TIMEOUT"), anyString(), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(51L));
+    }
+
+    @Test
+    public void expiredStsCredentialFailsRunningOperations() {
+        CloudCredential expired = new CloudCredential();
+        expired.setId(2L);
+        expired.setProviderCode("docker");
+        expired.setAuthType(CredentialAuthType.STS_TOKEN);
+        expired.setTokenExpiration(Date.from(BASE_TIME.minusSeconds(60)));
+        when(credentialService.loadDto(2L)).thenReturn(expired);
+
+        CloudOperation op = runningOp(601L, OperationAction.START_VM, "c-1");
+        op.setCredentialId(2L);
+        CloudVm vm = vmRow(61L, "c-1", "STARTING", "RUNNING", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCloudId("docker", "local", "c-1")).thenReturn(vm);
+
+        poller.pollOnce();
+
+        verify(provider, never()).listInstances(any(CloudCredential.class), anyString(), any(VmFilter.class));
+        verify(operationService).markFailed(eq(601L), eq("CREDENTIAL_EXPIRED"), anyString(), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(61L));
+    }
+
+    private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {
+        CloudOperation op = new CloudOperation();
+        op.setId(id);
+        op.setCredentialId(1L);
+        op.setProviderCode("docker");
+        op.setRegionId("local");
+        op.setResourceType(action.getResourceType());
+        op.setResourceId(resourceId);
+        op.setAction(action.name());
+        op.setStatus(OperationService.STATUS_RUNNING);
+        op.setTargetStatus(action.getTargetStatus());
+        op.setCreateTime(Date.from(BASE_TIME));
+        op.setUpdateTime(Date.from(BASE_TIME));
+        return op;
+    }
+
+    private CloudVm vmRow(Long id, String instanceId, String status, String targetStatus, Long createOpId) {
+        CloudVm vm = new CloudVm();
+        vm.setId(id);
+        vm.setCredentialId(1L);
+        vm.setProviderCode("docker");
+        vm.setRegionId("local");
+        vm.setZoneId("devnet-1");
+        vm.setInstanceId(instanceId);
+        vm.setCreateOperationId(createOpId);
+        vm.setStatus(status);
+        vm.setTargetStatus(targetStatus);
+        return vm;
+    }
+
+    private VmInstance providerVm(String instanceId, String privateIp, VmStatus status) {
+        VmInstance inst = new VmInstance();
+        inst.setInstanceId(instanceId);
+        inst.setName("cpa-vm-" + instanceId);
+        inst.setPrivateIp(privateIp);
+        inst.setStatus(status);
+        inst.setCpu(2);
+        inst.setMemoryGb(4);
+        inst.setDiskGb(40);
+        inst.setZoneId("devnet-1");
+        inst.setSubnetId("subnet-devnet-1");
+        inst.setVpcId("vpc-local");
+        inst.setOsType("ubuntu");
+        return inst;
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant current;
+
+        MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        void advanceSeconds(long seconds) {
+            this.current = this.current.plusSeconds(seconds);
+        }
+
+        @Override
+        public ZoneOffset getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current;
+        }
+    }
+}

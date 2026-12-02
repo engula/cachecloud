@@ -1,0 +1,464 @@
+package com.sohu.cache.cloud.operation;
+
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
+import com.sohu.cache.cloud.operation.entity.CloudOperation;
+import com.sohu.cache.cloud.provider.CloudProvider;
+import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import com.sohu.cache.cloud.provider.ProviderException;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.VmFilter;
+import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.vm.SshProbe;
+import com.sohu.cache.cloud.vm.dao.CloudVmDao;
+import com.sohu.cache.cloud.vm.entity.CloudVm;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 异步操作定时轮询器：按 (credentialId, regionId) 分组批量查询云厂商状态，驱动操作终态与 SSH 探活
+ */
+@Component
+public class OperationPoller {
+
+    private static final Logger log = LoggerFactory.getLogger(OperationPoller.class);
+    private static final int BATCH_LIMIT = 50;
+    private static final int SSH_PORT = 22;
+    private static final int SSH_CONNECT_TIMEOUT_MS = 3000;
+
+    private final CloudOperationDao operationDao;
+    private final OperationService operationService;
+    private final CloudVmDao vmDao;
+    private final CredentialService credentialService;
+    private final CloudProviderRegistry providerRegistry;
+    private final SshProbe sshProbe;
+    private final CpaProperties properties;
+    private final Clock clock;
+    private final ConcurrentHashMap<Long, Instant> sshProbeStartedAt = new ConcurrentHashMap<Long, Instant>();
+
+    @Autowired
+    public OperationPoller(CloudOperationDao operationDao,
+                           OperationService operationService,
+                           CloudVmDao vmDao,
+                           CredentialService credentialService,
+                           CloudProviderRegistry providerRegistry,
+                           SshProbe sshProbe,
+                           CpaProperties properties) {
+        this(operationDao, operationService, vmDao, credentialService, providerRegistry, sshProbe, properties, Clock.systemUTC());
+    }
+
+    public OperationPoller(CloudOperationDao operationDao,
+                           OperationService operationService,
+                           CloudVmDao vmDao,
+                           CredentialService credentialService,
+                           CloudProviderRegistry providerRegistry,
+                           SshProbe sshProbe,
+                           CpaProperties properties,
+                           Clock clock) {
+        this.operationDao = operationDao;
+        this.operationService = operationService;
+        this.vmDao = vmDao;
+        this.credentialService = credentialService;
+        this.providerRegistry = providerRegistry;
+        this.sshProbe = sshProbe;
+        this.properties = properties;
+        this.clock = clock;
+    }
+
+    @Scheduled(fixedDelayString = "${cpa.operation.poll-interval-ms:10000}")
+    public void poll() {
+        try {
+            pollOnce();
+        } catch (Exception ex) {
+            log.error("异步操作轮询异常", ex);
+        }
+    }
+
+    public void pollOnce() {
+        List<CloudOperation> runningOps = operationDao.selectRunning(BATCH_LIMIT);
+        if (runningOps == null || runningOps.isEmpty()) {
+            return;
+        }
+
+        Map<GroupKey, List<CloudOperation>> vmGroups = new LinkedHashMap<GroupKey, List<CloudOperation>>();
+        for (CloudOperation op : runningOps) {
+            if ("VM".equals(op.getResourceType())) {
+                GroupKey key = new GroupKey(op.getCredentialId(), op.getRegionId(), op.getProviderCode());
+                List<CloudOperation> group = vmGroups.get(key);
+                if (group == null) {
+                    group = new ArrayList<CloudOperation>();
+                    vmGroups.put(key, group);
+                }
+                group.add(op);
+            } else {
+                log.debug("当前阶段忽略非 VM 类型操作轮询: opId={}, resourceType={}", op.getId(), op.getResourceType());
+            }
+        }
+
+        Instant now = clock.instant();
+        for (Map.Entry<GroupKey, List<CloudOperation>> entry : vmGroups.entrySet()) {
+            pollVmGroup(entry.getKey(), entry.getValue(), now);
+        }
+    }
+
+    private void pollVmGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
+        CloudCredential credential;
+        try {
+            credential = credentialService.loadDto(groupKey.credentialId);
+        } catch (CpaException ex) {
+            failGroup(ops, ex.getCode().name(), ex.getMessage());
+            return;
+        }
+        if (isStsExpired(credential, now)) {
+            failGroup(ops, ErrorCode.CREDENTIAL_EXPIRED.name(), "STS 临时凭证已过期，无法继续轮询操作状态");
+            return;
+        }
+
+        CloudProvider provider = providerRegistry.get(groupKey.providerCode);
+        Map<Long, List<CloudVm>> opVmsMap = new HashMap<Long, List<CloudVm>>();
+        Set<String> allInstanceIds = new LinkedHashSet<String>();
+        for (CloudOperation op : ops) {
+            List<CloudVm> vms = loadTargetVms(op);
+            opVmsMap.put(op.getId(), vms);
+            for (CloudVm vm : vms) {
+                if (vm.getInstanceId() != null && !vm.getInstanceId().isEmpty()) {
+                    allInstanceIds.add(vm.getInstanceId());
+                }
+            }
+            if (op.getResourceId() != null && !op.getResourceId().isEmpty()) {
+                allInstanceIds.add(op.getResourceId());
+            }
+        }
+
+        Map<String, VmInstance> providerMap = new HashMap<String, VmInstance>();
+        if (!allInstanceIds.isEmpty()) {
+            VmFilter filter = new VmFilter();
+            filter.setInstanceIds(new ArrayList<String>(allInstanceIds));
+            try {
+                List<VmInstance> instances = provider.listInstances(credential, groupKey.regionId, filter);
+                if (instances != null) {
+                    for (VmInstance inst : instances) {
+                        if (inst != null && inst.getInstanceId() != null) {
+                            providerMap.put(inst.getInstanceId(), inst);
+                        }
+                    }
+                }
+            } catch (ProviderException ex) {
+                if (ex.isThrottling()) {
+                    log.warn("云厂商限流，跳过本轮轮询: provider={}, region={}, message={}",
+                            groupKey.providerCode, groupKey.regionId, ex.getProviderMessage());
+                    return;
+                }
+                log.warn("云厂商查询实例状态失败，待下轮重试: provider={}, region={}, error={}",
+                        groupKey.providerCode, groupKey.regionId, ex.getProviderMessage());
+                for (CloudOperation op : ops) {
+                    List<CloudVm> vms = opVmsMap.get(op.getId());
+                    if (isOverallTimedOut(op, now)) {
+                        failOperation(op, vms, "TIMEOUT", "操作超时，最近错误: " + ex.getProviderMessage());
+                    } else {
+                        operationService.touch(op.getId());
+                    }
+                }
+                return;
+            }
+        }
+
+        for (CloudOperation op : ops) {
+            List<CloudVm> vms = opVmsMap.get(op.getId());
+            evaluateVmOperation(op, vms, providerMap, now);
+        }
+    }
+
+    private void evaluateVmOperation(CloudOperation op,
+                                     List<CloudVm> vms,
+                                     Map<String, VmInstance> providerMap,
+                                     Instant now) {
+        String action = op.getAction();
+        if (OperationAction.CREATE_VM.name().equals(action)) {
+            evaluateCreateVm(op, vms, providerMap, now);
+        } else if (OperationAction.DELETE_VM.name().equals(action)) {
+            evaluateDeleteVm(op, vms, providerMap, now);
+        } else if (OperationAction.START_VM.name().equals(action)
+                || OperationAction.STOP_VM.name().equals(action)) {
+            evaluatePowerVm(op, vms, providerMap, now);
+        } else {
+            operationService.touch(op.getId());
+        }
+    }
+
+    private void evaluateCreateVm(CloudOperation op,
+                                  List<CloudVm> vms,
+                                  Map<String, VmInstance> providerMap,
+                                  Instant now) {
+        boolean allRunning = vms != null && !vms.isEmpty();
+        List<String> privateIps = new ArrayList<String>();
+
+        if (vms != null) {
+            for (CloudVm vm : vms) {
+                VmInstance inst = vm.getInstanceId() != null ? providerMap.get(vm.getInstanceId()) : null;
+                if (inst != null) {
+                    syncVmFromProvider(vm, inst);
+                }
+                String effectiveStatus = inst != null && inst.getStatus() != null
+                        ? inst.getStatus().name()
+                        : vm.getStatus();
+                String effectiveIp = inst != null && inst.getPrivateIp() != null
+                        ? inst.getPrivateIp()
+                        : vm.getPrivateIp();
+                if (!VmStatus.RUNNING.name().equals(effectiveStatus)) {
+                    allRunning = false;
+                } else if (effectiveIp != null && !effectiveIp.isEmpty()) {
+                    privateIps.add(effectiveIp);
+                } else if (properties.getOperation().isSshProbeEnabled()) {
+                    allRunning = false;
+                }
+            }
+        }
+
+        if (allRunning) {
+            if (!properties.getOperation().isSshProbeEnabled()) {
+                completeSuccess(op, vms);
+                return;
+            }
+            Instant probeStart = sshProbeStartedAt.computeIfAbsent(op.getId(), k -> now);
+            boolean allSshOpen = privateIps.size() == vms.size();
+            if (allSshOpen) {
+                for (String ip : privateIps) {
+                    if (!sshProbe.isOpen(op.getProviderCode(), ip, SSH_PORT, SSH_CONNECT_TIMEOUT_MS)) {
+                        allSshOpen = false;
+                        break;
+                    }
+                }
+            }
+            if (allSshOpen) {
+                completeSuccess(op, vms);
+                return;
+            }
+            long probeElapsedSeconds = Duration.between(probeStart, now).getSeconds();
+            long probeLimitSeconds = Math.max(1, properties.getOperation().getSshProbeTimeoutMinutes()) * 60L;
+            if (probeElapsedSeconds >= probeLimitSeconds) {
+                failOperation(op, vms, "TIMEOUT", "云主机已运行但 SSH 22 端口探测超时");
+                return;
+            }
+        }
+
+        if (isOverallTimedOut(op, now)) {
+            failOperation(op, vms, "TIMEOUT", "创建云主机操作超时");
+        } else {
+            operationService.touch(op.getId());
+        }
+    }
+
+    private void evaluatePowerVm(CloudOperation op,
+                                 List<CloudVm> vms,
+                                 Map<String, VmInstance> providerMap,
+                                 Instant now) {
+        VmInstance inst = op.getResourceId() != null ? providerMap.get(op.getResourceId()) : null;
+        if (inst != null && vms != null) {
+            for (CloudVm vm : vms) {
+                syncVmFromProvider(vm, inst);
+            }
+        }
+        String target = op.getTargetStatus();
+        if (inst != null && inst.getStatus() != null && target != null && target.equals(inst.getStatus().name())) {
+            completeSuccess(op, vms);
+            return;
+        }
+        if (isOverallTimedOut(op, now)) {
+            failOperation(op, vms, "TIMEOUT", "云主机操作超时，未达到目标状态: " + target);
+        } else {
+            operationService.touch(op.getId());
+        }
+    }
+
+    private void evaluateDeleteVm(CloudOperation op,
+                                  List<CloudVm> vms,
+                                  Map<String, VmInstance> providerMap,
+                                  Instant now) {
+        VmInstance inst = op.getResourceId() != null ? providerMap.get(op.getResourceId()) : null;
+        if (inst == null || inst.getStatus() == VmStatus.TERMINATED) {
+            List<Long> vmIds = extractIds(vms);
+            if (!vmIds.isEmpty()) {
+                vmDao.updateStatusByIds(vmIds, VmStatus.TERMINATED.name(), null);
+            }
+            sshProbeStartedAt.remove(op.getId());
+            operationService.markSuccess(op.getId(), null);
+            return;
+        }
+        if (vms != null) {
+            for (CloudVm vm : vms) {
+                syncVmFromProvider(vm, inst);
+            }
+        }
+        if (isOverallTimedOut(op, now)) {
+            failOperation(op, vms, "TIMEOUT", "销毁云主机操作超时");
+        } else {
+            operationService.touch(op.getId());
+        }
+    }
+
+    private void syncVmFromProvider(CloudVm vm, VmInstance inst) {
+        CloudVm patch = new CloudVm();
+        patch.setId(vm.getId());
+        if (inst.getStatus() != null) {
+            patch.setStatus(inst.getStatus().name());
+            vm.setStatus(inst.getStatus().name());
+        }
+        if (inst.getName() != null) {
+            patch.setInstanceName(inst.getName());
+        }
+        if (inst.getPrivateIp() != null) {
+            patch.setPrivateIp(inst.getPrivateIp());
+            vm.setPrivateIp(inst.getPrivateIp());
+        }
+        if (inst.getPublicIp() != null) {
+            patch.setPublicIp(inst.getPublicIp());
+        }
+        if (inst.getCpu() != null) {
+            patch.setCpu(inst.getCpu());
+        }
+        if (inst.getMemoryGb() != null) {
+            patch.setMemoryGb(inst.getMemoryGb());
+        }
+        if (inst.getDiskGb() != null) {
+            patch.setDiskGb(inst.getDiskGb());
+        }
+        if (inst.getZoneId() != null) {
+            patch.setZoneId(inst.getZoneId());
+        }
+        if (inst.getSubnetId() != null) {
+            patch.setSubnetId(inst.getSubnetId());
+        }
+        if (inst.getVpcId() != null) {
+            patch.setVpcId(inst.getVpcId());
+        }
+        if (inst.getOsType() != null) {
+            patch.setOsType(inst.getOsType());
+        }
+        vmDao.updateSelective(patch);
+    }
+
+    private void completeSuccess(CloudOperation op, List<CloudVm> vms) {
+        sshProbeStartedAt.remove(op.getId());
+        List<Long> vmIds = extractIds(vms);
+        if (!vmIds.isEmpty()) {
+            vmDao.clearTargetStatusByIds(vmIds);
+        }
+        operationService.markSuccess(op.getId(), null);
+        log.info("异步操作完成: opId={}, action={}, provider={}", op.getId(), op.getAction(), op.getProviderCode());
+    }
+
+    private void failOperation(CloudOperation op, List<CloudVm> vms, String errorCode, String message) {
+        sshProbeStartedAt.remove(op.getId());
+        List<Long> vmIds = extractIds(vms);
+        if (!vmIds.isEmpty()) {
+            vmDao.clearTargetStatusByIds(vmIds);
+        }
+        operationService.markFailed(op.getId(), errorCode, message, null);
+        log.warn("异步操作失败: opId={}, action={}, errorCode={}, message={}",
+                op.getId(), op.getAction(), errorCode, message);
+    }
+
+    private void failGroup(List<CloudOperation> ops, String errorCode, String message) {
+        for (CloudOperation op : ops) {
+            failOperation(op, loadTargetVms(op), errorCode, message);
+        }
+    }
+
+    private List<CloudVm> loadTargetVms(CloudOperation op) {
+        if (OperationAction.CREATE_VM.name().equals(op.getAction())) {
+            List<CloudVm> batch = vmDao.selectByCreateOperationId(op.getId());
+            if (batch != null && !batch.isEmpty()) {
+                return batch;
+            }
+        }
+        if (op.getResourceId() != null && !op.getResourceId().isEmpty()) {
+            CloudVm single = vmDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+            if (single != null) {
+                return Collections.singletonList(single);
+            }
+        }
+        return Collections.emptyList();
+    }
+
+    private boolean isOverallTimedOut(CloudOperation op, Instant now) {
+        if (op.getCreateTime() == null) {
+            return false;
+        }
+        long elapsedSeconds = Duration.between(op.getCreateTime().toInstant(), now).getSeconds();
+        long limitSeconds = Math.max(1, properties.getOperation().getTimeoutMinutes()) * 60L;
+        return elapsedSeconds >= limitSeconds;
+    }
+
+    private boolean isStsExpired(CloudCredential cred, Instant now) {
+        return cred.getAuthType() == CredentialAuthType.STS_TOKEN
+                && cred.getTokenExpiration() != null
+                && !cred.getTokenExpiration().toInstant().isAfter(now);
+    }
+
+    private static List<Long> extractIds(List<CloudVm> vms) {
+        if (vms == null || vms.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Long> ids = new ArrayList<Long>(vms.size());
+        for (CloudVm vm : vms) {
+            if (vm.getId() != null) {
+                ids.add(vm.getId());
+            }
+        }
+        return ids;
+    }
+
+    private static final class GroupKey {
+        final Long credentialId;
+        final String regionId;
+        final String providerCode;
+
+        GroupKey(Long credentialId, String regionId, String providerCode) {
+            this.credentialId = credentialId;
+            this.regionId = regionId;
+            this.providerCode = providerCode;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof GroupKey)) {
+                return false;
+            }
+            GroupKey other = (GroupKey) o;
+            return Objects.equals(credentialId, other.credentialId)
+                    && Objects.equals(regionId, other.regionId)
+                    && Objects.equals(providerCode, other.providerCode);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(credentialId, regionId, providerCode);
+        }
+    }
+}
