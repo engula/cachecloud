@@ -35,6 +35,8 @@
             <mvc:mapping path="/manage/quartz/*"/>
             <mvc:mapping path="/manage/total/*"/>
             <mvc:mapping path="/manage/machine/*"/>
+            <mvc:mapping path="/manage/cloudVm/*"/>
+            <mvc:mapping path="/manage/cloudVm/**"/>
             <mvc:mapping path="/manage/notice/*"/>
             <mvc:mapping path="/import/app/*"/>
             <mvc:mapping path="/manage/config/*"/>

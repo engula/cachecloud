@@ -9,9 +9,11 @@ import com.sohu.cache.util.ConstUtils;
 import com.sohu.cache.util.TypeUtil;
 import com.sohu.cache.web.enums.MachineTaskEnum;
 import com.sohu.cache.web.enums.SuccessEnum;
+import com.sohu.cache.web.service.CloudVmService;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.lang.math.NumberUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -38,6 +40,8 @@ public class MachineManageController extends BaseController {
     private TaskService taskService;
     @Resource
     private MachineDeployCenter machineDeployCenter;
+    @Autowired(required = false)
+    private CloudVmService cloudVmService;
 
     @RequestMapping("/index")
     public ModelAndView index(HttpServletRequest request, HttpServletResponse response, Model model,
@@ -251,6 +255,13 @@ public class MachineManageController extends BaseController {
             MachineInfo machineInfo = machineCenter.getMachineInfoByIp(machineIp);
             boolean success = machineDeployCenter.removeMachine(machineInfo);
             logger.warn("delete machine {}, result is {}", machineIp, success);
+            if (success && cloudVmService != null) {
+                try {
+                    cloudVmService.notifyMachineRemoved(machineIp);
+                } catch (Exception e) {
+                    logger.warn("notify cloud adaptor machine removed failed: ip={}", machineIp, e);
+                }
+            }
         } else {
             logger.warn("machineIp is empty!");
         }

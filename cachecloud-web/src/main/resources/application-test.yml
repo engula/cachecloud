@@ -25,6 +25,18 @@ cachecloud:
       password:
   web:
     clients: 127.0.0.1
+  cloud:
+    adaptor:
+      base-url: ${CPA_BASE_URL:http://127.0.0.1:8081}
+      access-key: cachecloud-web
+      secret-key: ${CPA_CLIENT_CACHECLOUD_WEB_SECRET:}
+      connect-timeout-ms: 3000
+      read-timeout-ms: 45000
+      home-vpc-id: ${CPA_HOME_VPC_ID:}
+      home-region-id: ${CPA_HOME_REGION_ID:}
+      allowed-vpc-ids: []
+      room-level: zone
+      default-use-type: 0
 aof:
   rewrite:
     ignore-appIds:

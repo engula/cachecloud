@@ -31,6 +31,37 @@ cachecloud:
   #区分资源
   web:
     clients: 127.0.0.1
+  cloud:
+    adaptor:
+      base-url: ${CPA_BASE_URL:http://127.0.0.1:8081}
+      access-key: cachecloud-web
+      secret-key: ${CPA_CLIENT_CACHECLOUD_WEB_SECRET:}
+      connect-timeout-ms: 3000
+      read-timeout-ms: 45000
+      home-vpc-id: ${CPA_HOME_VPC_ID:}
+      home-region-id: ${CPA_HOME_REGION_ID:}
+      allowed-vpc-ids: []
+      room-level: zone
+      default-use-type: 0
+      defaults:
+        docker:
+          instanceType: dev-2vcpu-4gb
+          imageId: cpa-dev-vm:ubuntu-22.04
+          zoneId: devnet-1
+          systemDiskGb: 40
+          dataDiskGb: 0
+        aliyun:
+          instanceType: ecs.g7.large
+          imageId: centos_7_9_x64_20G_alibase
+          zoneId: cn-hangzhou-i
+          systemDiskGb: 40
+          dataDiskGb: 200
+        aws:
+          instanceType: m6i.large
+          imageId: ami-xxxxxxxxxxxxxxxxx
+          zoneId: us-east-1a
+          systemDiskGb: 40
+          dataDiskGb: 200
 aof:
   rewrite:
     ignore-appIds:
