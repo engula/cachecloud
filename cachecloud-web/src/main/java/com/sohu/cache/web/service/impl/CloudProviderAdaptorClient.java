@@ -87,28 +87,22 @@ public class CloudProviderAdaptorClient {
     // ---- 元数据 ----
 
     public List<CloudRegionVO> listRegions(Long credentialId) {
-        String path = UriComponentsBuilder.fromPath("/v1/metadata/regions")
-                .queryParam("credentialId", credentialId)
-                .toUriString();
+        String path = "/v1/credentials/" + credentialId + "/regions";
         List<CloudRegionVO> list = exchange(HttpMethod.GET, path, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudRegionVO>>>() {});
         return list == null ? Collections.<CloudRegionVO>emptyList() : list;
     }
 
     public List<CloudZoneVO> listZones(Long credentialId, String regionId) {
-        String path = UriComponentsBuilder.fromPath("/v1/metadata/zones")
-                .queryParam("credentialId", credentialId)
-                .queryParam("regionId", regionId)
-                .toUriString();
+        String path = "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/zones";
         List<CloudZoneVO> list = exchange(HttpMethod.GET, path, null,
                 new ParameterizedTypeReference<CloudAdaptorResponse<List<CloudZoneVO>>>() {});
         return list == null ? Collections.<CloudZoneVO>emptyList() : list;
     }
 
     public List<CloudInstanceSpecVO> listInstanceSpecs(Long credentialId, String regionId, String zoneId) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/metadata/instance-specs")
-                .queryParam("credentialId", credentialId)
-                .queryParam("regionId", regionId);
+        UriComponentsBuilder uri = UriComponentsBuilder.fromPath(
+                "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/specs");
         if (StringUtils.isNotBlank(zoneId)) {
             uri.queryParam("zoneId", zoneId.trim());
         }
@@ -118,9 +112,8 @@ public class CloudProviderAdaptorClient {
     }
 
     public List<CloudImageVO> listImages(Long credentialId, String regionId, String osType) {
-        UriComponentsBuilder uri = UriComponentsBuilder.fromPath("/v1/metadata/images")
-                .queryParam("credentialId", credentialId)
-                .queryParam("regionId", regionId);
+        UriComponentsBuilder uri = UriComponentsBuilder.fromPath(
+                "/v1/credentials/" + credentialId + "/regions/" + regionId.trim() + "/images");
         if (StringUtils.isNotBlank(osType)) {
             uri.queryParam("osType", osType.trim());
         }

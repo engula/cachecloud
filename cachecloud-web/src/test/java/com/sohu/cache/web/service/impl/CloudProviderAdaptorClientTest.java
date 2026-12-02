@@ -4,8 +4,10 @@ import com.sohu.cache.configuration.CloudAdaptorConfig;
 import com.sohu.cache.configuration.CloudAdaptorProperties;
 import com.sohu.cache.exception.CloudAdaptorException;
 import com.sohu.cache.web.util.HmacSigner;
+import com.sohu.cache.web.vo.cloud.CloudInstanceSpecVO;
 import com.sohu.cache.web.vo.cloud.CloudOperationVO;
 import com.sohu.cache.web.vo.cloud.CloudProviderVO;
+import com.sohu.cache.web.vo.cloud.CloudRegionVO;
 import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
 import com.sohu.cache.web.vo.cloud.CreateVmResult;
 import org.junit.Before;
@@ -152,6 +154,25 @@ public class CloudProviderAdaptorClientTest {
             assertEquals("云主机仍在主机池中", ex.getMessage());
             assertNotNull(ex.getData());
         }
+        mockServer.verify();
+    }
+
+    @Test
+    public void metadataEndpointsUseCredentialScopedPaths() {
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/credentials/1/regions"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"success\":true,\"code\":\"OK\",\"data\":[{\"regionId\":\"local\",\"name\":\"本地Docker\"}]}",
+                        MediaType.APPLICATION_JSON));
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/credentials/1/regions/local/specs?zoneId=devnet-1"))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"success\":true,\"code\":\"OK\",\"data\":[{\"instanceType\":\"dev-2vcpu-4gb\",\"eligible\":true}]}",
+                        MediaType.APPLICATION_JSON));
+
+        List<CloudRegionVO> regions = client.listRegions(1L);
+        List<CloudInstanceSpecVO> specs = client.listInstanceSpecs(1L, "local", "devnet-1");
+
+        assertEquals("local", regions.get(0).getRegionId());
+        assertEquals("dev-2vcpu-4gb", specs.get(0).getInstanceType());
         mockServer.verify();
     }
 }
