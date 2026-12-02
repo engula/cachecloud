@@ -109,6 +109,11 @@ public class DockerCliEngineTest {
         badImage.setMemoryMb(4096);
         assertThatThrownBy(() -> engine.buildRunCommand(badImage))
                 .isInstanceOf(IllegalArgumentException.class);
+
+        assertThatThrownBy(() -> DockerCliEngine.validateLabelFilter("bad key=true"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DockerCliEngine.validateLabelFilter("cpa.operation=abc\ndef"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private String readResource(String path) throws Exception {

@@ -27,6 +27,7 @@ import org.mockito.junit.MockitoJUnitRunner;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -69,6 +70,7 @@ public class CredentialServiceTest {
         Clock fixedClock = Clock.fixed(Instant.ofEpochSecond(1730419200L), ZoneOffset.UTC);
         service = new CredentialService(credentialDao, providerRegistry, cipher, fingerprint,
                 auditLogService, clientRegistry, fixedClock);
+        when(provider.supportedAuthTypes()).thenReturn(Arrays.asList(CredentialAuthType.values()));
     }
 
     @Test
@@ -239,5 +241,67 @@ public class CredentialServiceTest {
         when(credentialDao.selectByName("local-docker")).thenReturn(existing);
         service.seedLocalDockerIfEnabled();
         verify(credentialDao).insert(any(CloudCredential.class)); // 仍仅插入一次
+    }
+
+    @Test
+    public void enforcesSupportedAuthTypesRoleFieldsDuplicateNameDisabledStatusAndPagingClamps() {
+        when(providerRegistry.get("docker")).thenReturn(provider);
+        when(provider.code()).thenReturn("docker");
+        when(provider.supportedAuthTypes()).thenReturn(Collections.singletonList(CredentialAuthType.RUNTIME_IDENTITY));
+
+        CreateCredentialRequest akOnDocker = new CreateCredentialRequest();
+        akOnDocker.setName("bad-docker-ak");
+        akOnDocker.setProviderCode("docker");
+        akOnDocker.setAuthType(CredentialAuthType.AK_SK);
+        akOnDocker.setAccessKeyId("UNITTESTACCESSKEY0001");
+        akOnDocker.setAccessKeySecret("unit-test-secret");
+        assertThatThrownBy(() -> service.create(akOnDocker, false, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        CreateCredentialRequest runtimeWithRoleSession = new CreateCredentialRequest();
+        runtimeWithRoleSession.setName("bad-rt");
+        runtimeWithRoleSession.setProviderCode("docker");
+        runtimeWithRoleSession.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        runtimeWithRoleSession.setRoleSessionName("not-allowed");
+        assertThatThrownBy(() -> service.create(runtimeWithRoleSession, false, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        // 重复名称 -> 409
+        CloudCredential existingName = new CloudCredential();
+        existingName.setId(99L);
+        when(credentialDao.selectByName("dup-name")).thenReturn(existingName);
+        CreateCredentialRequest dupReq = new CreateCredentialRequest();
+        dupReq.setName("dup-name");
+        dupReq.setProviderCode("docker");
+        dupReq.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        assertThatThrownBy(() -> service.create(dupReq, false, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+
+        // 停用凭证 loadDto -> 409，不存在 ID -> 404
+        CloudCredential disabled = new CloudCredential();
+        disabled.setId(88L);
+        disabled.setName("disabled-cred");
+        disabled.setStatus(0);
+        when(credentialDao.selectById(88L)).thenReturn(disabled);
+        assertThatThrownBy(() -> service.loadDto(88L))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+        assertThatThrownBy(() -> service.get(999L, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.NOT_FOUND);
+
+        // 分页边界裁剪: page=0 -> 1, size=201 -> 200
+        when(credentialDao.countPage(null, null)).thenReturn(0L);
+        PageResult<CredentialVO> clamped = service.page(null, null, 0, 201, "c", "127.0.0.1");
+        assertThat(clamped.getPage()).isEqualTo(1);
+        assertThat(clamped.getSize()).isEqualTo(200);
+
+        // 脱敏边界
+        assertThat(CredentialMasker.maskAccessKey("SHORT")).isEqualTo("****");
+        assertThat(CredentialMasker.maskExternalId("abcdef1234")).isEqualTo("****1234");
+        assertThat(CredentialMasker.maskExternalId("abc")).isEqualTo("****");
     }
 }

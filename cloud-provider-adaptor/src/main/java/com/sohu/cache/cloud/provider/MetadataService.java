@@ -15,6 +15,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,29 +78,29 @@ public class MetadataService {
         CloudCredential cred = credentialService.loadDto(credentialId);
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String key = cacheKey(cred, "regions", "", "", "");
-        return getCached(key, () -> provider.listRegions(cred));
+        return getCached(key, () -> immutableCopy(provider.listRegions(cred)));
     }
 
     public List<Zone> listZones(Long credentialId, String regionId) {
         CloudCredential cred = credentialService.loadDto(credentialId);
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String key = cacheKey(cred, "zones", regionId, "", "");
-        return getCached(key, () -> provider.listZones(cred, regionId));
+        return getCached(key, () -> immutableCopy(provider.listZones(cred, regionId)));
     }
 
     public List<InstanceSpec> listInstanceSpecs(Long credentialId, String regionId, String zoneId) {
         CloudCredential cred = credentialService.loadDto(credentialId);
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String key = cacheKey(cred, "specs", regionId, zoneId, "");
-        return getCached(key, () -> evaluateAndSortSpecs(
-                provider.listInstanceSpecs(cred, regionId, zoneId), cred.getProviderCode()));
+        return getCached(key, () -> Collections.unmodifiableList(evaluateAndSortSpecs(
+                provider.listInstanceSpecs(cred, regionId, zoneId), cred.getProviderCode())));
     }
 
     public List<Image> listImages(Long credentialId, String regionId, String osType) {
         CloudCredential cred = credentialService.loadDto(credentialId);
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String key = cacheKey(cred, "images", regionId, "", osType);
-        return getCached(key, () -> provider.listImages(cred, regionId, osType));
+        return getCached(key, () -> immutableCopy(provider.listImages(cred, regionId, osType)));
     }
 
     public void invalidate(Long credentialId) {
@@ -170,6 +171,10 @@ public class MetadataService {
 
     private static String safe(String s) {
         return s == null ? "" : s;
+    }
+
+    private static <T> List<T> immutableCopy(List<T> list) {
+        return list == null ? Collections.<T>emptyList() : Collections.unmodifiableList(new ArrayList<T>(list));
     }
 
     private static InstanceSpec copySpec(InstanceSpec src) {

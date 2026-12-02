@@ -134,4 +134,61 @@ public class DockerCloudProviderTest {
                 .isInstanceOf(ProviderException.class)
                 .hasMessageContaining("docker build");
     }
+
+    @Test
+    public void refusesToMutateOrExposeUnlabelledContainers() {
+        DockerRunSpec unmanaged = new DockerRunSpec();
+        unmanaged.setName("cpa-dev-mysql");
+        unmanaged.setImage("cpa-dev-vm:ubuntu-22.04");
+        unmanaged.setNetwork("cpa-devnet");
+        unmanaged.setCpus(1);
+        unmanaged.setMemoryMb(512);
+        String unmanagedId = engine.run(unmanaged);
+
+        assertThat(provider.getInstance(cred, "local", unmanagedId)).isNull();
+
+        assertThatThrownBy(() -> provider.startInstance(cred, "local", unmanagedId))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
+        assertThatThrownBy(() -> provider.stopInstance(cred, "local", unmanagedId, false))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
+        assertThatThrownBy(() -> provider.rebootInstance(cred, "local", unmanagedId, false))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
+        assertThatThrownBy(() -> provider.deleteInstance(cred, "local", unmanagedId))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
+        // 容器保持未受影响
+        assertThat(engine.inspect(unmanagedId, "cpa-devnet")).isNotNull();
+    }
+
+    @Test
+    public void rollsBackStartedContainersWhenSecondRunFails() {
+        FakeDockerEngine failingEngine = new FakeDockerEngine() {
+            private int calls = 0;
+
+            @Override
+            public String run(DockerRunSpec spec) {
+                calls++;
+                if (calls == 2) {
+                    throw new ProviderException("docker", "DockerRunFailed", "模拟第二个容器启动失败");
+                }
+                return super.run(spec);
+            }
+        };
+        failingEngine.addImage("cpa-dev-vm:ubuntu-22.04");
+        DockerCloudProvider rollbackProvider = new DockerCloudProvider(failingEngine, properties);
+
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(2);
+
+        assertThatThrownBy(() -> rollbackProvider.runInstances(cred, req, "tok-partial"))
+                .isInstanceOf(ProviderException.class);
+        assertThat(failingEngine.containerCount()).isEqualTo(0);
+    }
 }

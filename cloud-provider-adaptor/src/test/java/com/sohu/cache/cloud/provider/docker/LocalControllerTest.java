@@ -5,10 +5,16 @@ import com.sohu.cache.cloud.common.RequestIdFilter;
 import com.sohu.cache.cloud.config.CpaProperties;
 import org.junit.Before;
 import org.junit.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -72,5 +78,22 @@ public class LocalControllerTest {
         // 未打标容器保留，仅托管容器被清理
         assertThat(engine.containerCount()).isEqualTo(1);
         assertThat(engine.ps("cpa.managed=true")).isEmpty();
+    }
+
+    @Test
+    public void resetAlsoMarksDockerCloudVmRowsTerminatedWhenJdbcTemplatePresent() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.update(anyString(), eq("docker"))).thenReturn(3);
+        CpaProperties props = new CpaProperties();
+        props.getDocker().setEnabled(true);
+        MockMvc mvcWithDb = MockMvcBuilders.standaloneSetup(new LocalController(engine, props, jdbc))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+
+        mvcWithDb.perform(post("/v1/local/reset"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.terminatedVmRows").value(3));
+
+        verify(jdbc).update(anyString(), eq("docker"));
     }
 }

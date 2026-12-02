@@ -153,8 +153,10 @@ public class DockerCliEngine implements DockerEngine {
         cmd.add("ps");
         cmd.add("-a");
         if (labelFilter != null && !labelFilter.trim().isEmpty()) {
+            String trimmed = labelFilter.trim();
+            validateLabelFilter(trimmed);
             cmd.add("--filter");
-            cmd.add("label=" + labelFilter.trim());
+            cmd.add("label=" + trimmed);
         }
         cmd.add("--format");
         cmd.add("{{json .}}");
@@ -422,6 +424,8 @@ public class DockerCliEngine implements DockerEngine {
             StreamCollector errCollector = new StreamCollector(process.getErrorStream());
             Thread tOut = new Thread(outCollector, "cpa-docker-stdout");
             Thread tErr = new Thread(errCollector, "cpa-docker-stderr");
+            tOut.setDaemon(true);
+            tErr.setDaemon(true);
             tOut.start();
             tErr.start();
 
@@ -479,6 +483,18 @@ public class DockerCliEngine implements DockerEngine {
     private static void requireSafeImage(String image) {
         if (image == null || !SAFE_IMAGE.matcher(image).matches()) {
             throw new IllegalArgumentException("非法的 Docker 镜像名: " + image);
+        }
+    }
+
+    static void validateLabelFilter(String labelFilter) {
+        int eq = labelFilter.indexOf('=');
+        String key = eq >= 0 ? labelFilter.substring(0, eq) : labelFilter;
+        String val = eq >= 0 ? labelFilter.substring(eq + 1) : "";
+        if (!SAFE_LABEL_KEY.matcher(key).matches()) {
+            throw new IllegalArgumentException("非法的 Docker 标签过滤键: " + key);
+        }
+        if (val.contains("\n") || val.contains("\r")) {
+            throw new IllegalArgumentException("Docker 标签过滤值不能包含换行符");
         }
     }
 

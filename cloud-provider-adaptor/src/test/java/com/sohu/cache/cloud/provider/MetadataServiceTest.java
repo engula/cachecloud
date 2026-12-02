@@ -103,4 +103,37 @@ public class MetadataServiceTest {
         assertThat(specs.get(2).getIneligibleReason()).isEqualTo("ARCH_NOT_ALLOWED");
         assertThat(specs.get(3).isEligible()).isTrue();
     }
+
+    @Test
+    public void marksUnavailableZoneAndDisallowedFamilyAsIneligible() {
+        CpaProperties props = new CpaProperties();
+        props.getVm().getAllowedFamilies().put("docker", Collections.singletonList("g7"));
+        MetadataService strictFamilyService = new MetadataService(
+                credentialService, providerRegistry, new VmRules(props), props, Ticker.systemTicker());
+
+        InstanceSpec unavailable = new InstanceSpec();
+        unavailable.setInstanceType("dev-2vcpu-4gb");
+        unavailable.setCpu(2);
+        unavailable.setMemoryMb(4096);
+        unavailable.setArch("x86_64");
+        unavailable.setFamily("g7");
+        unavailable.setAvailableInZone(false);
+
+        InstanceSpec wrongFamily = new InstanceSpec();
+        wrongFamily.setInstanceType("dev-4vcpu-8gb");
+        wrongFamily.setCpu(4);
+        wrongFamily.setMemoryMb(8192);
+        wrongFamily.setArch("x86_64");
+        wrongFamily.setFamily("burstable");
+        wrongFamily.setAvailableInZone(true);
+
+        when(provider.listInstanceSpecs(cred, "local", "devnet-2"))
+                .thenReturn(java.util.Arrays.asList(unavailable, wrongFamily));
+
+        List<InstanceSpec> specs = strictFamilyService.listInstanceSpecs(1L, "local", "devnet-2");
+        assertThat(specs.get(0).isEligible()).isFalse();
+        assertThat(specs.get(0).getIneligibleReason()).isEqualTo("NOT_AVAILABLE_IN_ZONE");
+        assertThat(specs.get(1).isEligible()).isFalse();
+        assertThat(specs.get(1).getIneligibleReason()).isEqualTo("FAMILY_NOT_ALLOWED");
+    }
 }

@@ -88,4 +88,24 @@ public class CredentialClientRegistryTest {
         assertThat(c1Closed.get()).isTrue();
         assertThat(c2Closed.get()).isTrue();
     }
+
+    @Test
+    public void coexistsAcrossMultipleScopesForSameSecretHashAndClosesAllOnRotation() {
+        CredentialClientRegistry registry = new CredentialClientRegistry();
+        AtomicBoolean usClosed = new AtomicBoolean(false);
+        AtomicBoolean euClosed = new AtomicBoolean(false);
+
+        AutoCloseable usClient = registry.get(3L, "hash-v1", "us-east-1", AutoCloseable.class, () -> () -> usClosed.set(true));
+        AutoCloseable euClient = registry.get(3L, "hash-v1", "eu-west-1", AutoCloseable.class, () -> () -> euClosed.set(true));
+
+        assertThat(usClient).isNotSameAs(euClient);
+        assertThat(usClosed.get()).isFalse();
+        assertThat(euClosed.get()).isFalse();
+        assertThat(registry.get(3L, "hash-v1", "us-east-1", AutoCloseable.class, () -> () -> {})).isSameAs(usClient);
+
+        // 轮换密钥哈希后，同凭证下所有区域的旧客户端均被关闭
+        registry.get(3L, "hash-v2", "us-east-1", AutoCloseable.class, () -> () -> {});
+        assertThat(usClosed.get()).isTrue();
+        assertThat(euClosed.get()).isTrue();
+    }
 }

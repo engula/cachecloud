@@ -11,11 +11,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
- * 按凭证 ID 与密钥哈希缓存 SDK 客户端或凭证提供者，支持轮换自动失效、显式驱逐与停机关闭资源
+ * 按凭证 ID、密钥哈希与作用域（如区域）缓存 SDK 客户端或凭证提供者。
+ * 同一凭证密钥下的多区域客户端可共存；凭证密钥轮换（secretKeyHash 变化）或显式驱逐/停机时自动关闭旧的 AutoCloseable 资源。
  */
 @Component
 public class CredentialClientRegistry {
@@ -38,21 +40,31 @@ public class CredentialClientRegistry {
         return HmacSigner.sha256Hex(raw.getBytes(StandardCharsets.UTF_8));
     }
 
-    @SuppressWarnings("unchecked")
     public <T> T get(Long credentialId, String cacheKey, Class<T> type, Supplier<T> loader) {
-        CredentialSlot slot = slots.computeIfAbsent(credentialId, id -> new CredentialSlot(cacheKey));
+        return get(credentialId, cacheKey, "", type, loader);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> T get(Long credentialId, String secretKeyHash, String scopeKey, Class<T> type, Supplier<T> loader) {
+        if (credentialId == null || secretKeyHash == null || type == null || loader == null) {
+            throw new IllegalArgumentException("credentialId、secretKeyHash、type 与 loader 均不能为空");
+        }
+        String safeScope = scopeKey == null ? "" : scopeKey;
+        ScopedType scopedType = new ScopedType(safeScope, type);
+
+        CredentialSlot slot = slots.computeIfAbsent(credentialId, id -> new CredentialSlot(secretKeyHash));
         List<AutoCloseable> toClose = new ArrayList<AutoCloseable>();
         T instance;
         synchronized (slot) {
-            if (!cacheKey.equals(slot.cacheKey)) {
+            if (!secretKeyHash.equals(slot.secretKeyHash)) {
                 collectCloseables(slot, toClose);
                 slot.instances.clear();
-                slot.cacheKey = cacheKey;
+                slot.secretKeyHash = secretKeyHash;
             }
-            Object existing = slot.instances.get(type);
+            Object existing = slot.instances.get(scopedType);
             if (existing == null) {
                 existing = loader.get();
-                slot.instances.put(type, existing);
+                slot.instances.put(scopedType, existing);
             }
             instance = (T) existing;
         }
@@ -107,11 +119,38 @@ public class CredentialClientRegistry {
     }
 
     private static final class CredentialSlot {
-        private String cacheKey;
-        private final Map<Class<?>, Object> instances = new ConcurrentHashMap<Class<?>, Object>();
+        private String secretKeyHash;
+        private final Map<ScopedType, Object> instances = new ConcurrentHashMap<ScopedType, Object>();
 
-        private CredentialSlot(String cacheKey) {
-            this.cacheKey = cacheKey;
+        private CredentialSlot(String secretKeyHash) {
+            this.secretKeyHash = secretKeyHash;
+        }
+    }
+
+    private static final class ScopedType {
+        private final String scope;
+        private final Class<?> type;
+
+        private ScopedType(String scope, Class<?> type) {
+            this.scope = scope;
+            this.type = type;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof ScopedType)) {
+                return false;
+            }
+            ScopedType that = (ScopedType) o;
+            return Objects.equals(scope, that.scope) && Objects.equals(type, that.type);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(scope, type);
         }
     }
 }

@@ -73,20 +73,21 @@ public class CredentialService {
                                            boolean verify,
                                            String clientKey,
                                            String clientIp) {
-        CloudProvider provider = providerRegistry.get(req.getProviderCode());
-        validateForCreate(req);
+        String providerCode = req.getProviderCode() == null ? null : req.getProviderCode().trim();
+        CloudProvider provider = providerRegistry.get(providerCode);
+        validateForCreate(req, provider);
 
         if (credentialDao.selectByName(req.getName().trim()) != null) {
             throw new CpaException(ErrorCode.CONFLICT, "凭证名称已存在: " + req.getName());
         }
 
         String discriminator = discriminatorOf(req);
-        String fp = fingerprint.of(req.getProviderCode(), req.getAuthType().name(), discriminator);
-        if (credentialDao.selectByFingerprint(req.getProviderCode(), fp) != null) {
+        String fp = fingerprint.of(providerCode, req.getAuthType().name(), discriminator);
+        if (credentialDao.selectByFingerprint(providerCode, fp) != null) {
             throw new CpaException(ErrorCode.CONFLICT, "相同身份的云凭证已存在，禁止重复创建");
         }
 
-        com.sohu.cache.cloud.provider.model.CloudCredential plainDto = toPlainDto(req);
+        com.sohu.cache.cloud.provider.model.CloudCredential plainDto = toPlainDto(req, providerCode);
         String identityArn = null;
         Integer verifyOk = null;
         Date verifyTime = null;
@@ -101,9 +102,9 @@ public class CredentialService {
 
         CloudCredential entity = new CloudCredential();
         entity.setName(req.getName().trim());
-        entity.setProviderCode(req.getProviderCode().trim());
+        entity.setProviderCode(providerCode);
         entity.setAuthType(req.getAuthType().name());
-        entity.setBaseSource("STORED");
+        entity.setBaseSource(req.getAuthType() == CredentialAuthType.RUNTIME_IDENTITY ? "RUNTIME" : "STORED");
         if (req.getAuthType() == CredentialAuthType.AK_SK) {
             entity.setAccessKeyId(cipher.encrypt(req.getAccessKeyId().trim()));
             entity.setAccessKeySecret(cipher.encrypt(req.getAccessKeySecret().trim()));
@@ -242,8 +243,12 @@ public class CredentialService {
         return entity;
     }
 
-    private void validateForCreate(CreateCredentialRequest req) {
+    private void validateForCreate(CreateCredentialRequest req, CloudProvider provider) {
         CredentialAuthType authType = req.getAuthType();
+        if (provider.supportedAuthTypes() == null || !provider.supportedAuthTypes().contains(authType)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM,
+                    "云厂商 " + provider.code() + " 不支持认证类型 " + authType);
+        }
         if (authType == CredentialAuthType.AK_SK) {
             if (isBlank(req.getAccessKeyId()) || isBlank(req.getAccessKeySecret())) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证必须填写 accessKeyId 和 accessKeySecret");
@@ -253,7 +258,9 @@ public class CredentialService {
             }
         } else if (authType == CredentialAuthType.RUNTIME_IDENTITY) {
             if (!isBlank(req.getAccessKeyId()) || !isBlank(req.getAccessKeySecret())
-                    || !isBlank(req.getSecurityToken()) || !isBlank(req.getRoleArn()) || !isBlank(req.getExternalId())) {
+                    || !isBlank(req.getSecurityToken()) || !isBlank(req.getRoleArn())
+                    || !isBlank(req.getExternalId()) || !isBlank(req.getRoleSessionName())
+                    || req.getRoleSessionDurationSeconds() != null || !isBlank(req.getSessionPolicy())) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "RUNTIME_IDENTITY 凭证不允许传入任何密钥或角色字段");
             }
         } else {
@@ -268,9 +275,9 @@ public class CredentialService {
         return "runtime";
     }
 
-    private com.sohu.cache.cloud.provider.model.CloudCredential toPlainDto(CreateCredentialRequest req) {
+    private com.sohu.cache.cloud.provider.model.CloudCredential toPlainDto(CreateCredentialRequest req, String providerCode) {
         com.sohu.cache.cloud.provider.model.CloudCredential dto = new com.sohu.cache.cloud.provider.model.CloudCredential();
-        dto.setProviderCode(req.getProviderCode().trim());
+        dto.setProviderCode(providerCode);
         dto.setAuthType(req.getAuthType());
         if (req.getAuthType() == CredentialAuthType.AK_SK) {
             dto.setAccessKeyId(req.getAccessKeyId().trim());

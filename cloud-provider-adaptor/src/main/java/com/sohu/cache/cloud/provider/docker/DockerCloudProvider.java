@@ -216,15 +216,26 @@ public class DockerCloudProvider implements CloudProvider {
     public synchronized List<String> runInstances(CloudCredential credential, RunVmRequest request, String clientToken) {
         CpaProperties.Docker docker = properties.getDocker();
 
-        // 按 clientToken 幂等检查是否已创建对应容器
+        // 按 clientToken 幂等检查是否已创建对应托管容器
         if (clientToken != null && !clientToken.trim().isEmpty()) {
             List<DockerPsEntry> existing = dockerEngine.ps(DockerModelMapper.LABEL_OPERATION + "=" + clientToken.trim());
             if (!existing.isEmpty()) {
-                List<String> existingIds = new ArrayList<String>(existing.size());
+                List<String> candidateIds = new ArrayList<String>(existing.size());
                 for (DockerPsEntry e : existing) {
-                    existingIds.add(e.getId());
+                    if (e.getId() != null) {
+                        candidateIds.add(e.getId());
+                    }
                 }
-                return existingIds;
+                List<DockerInspectInfo> inspected = dockerEngine.inspectAll(candidateIds, docker.getNetwork());
+                List<String> managedIds = new ArrayList<String>();
+                for (DockerInspectInfo info : inspected) {
+                    if (isManaged(info)) {
+                        managedIds.add(info.getId());
+                    }
+                }
+                if (!managedIds.isEmpty()) {
+                    return managedIds;
+                }
             }
         }
 
@@ -256,68 +267,104 @@ public class DockerCloudProvider implements CloudProvider {
         int count = Math.max(1, request.getCount());
         Map<String, String> bootstrapEnv = DockerBootstrap.buildEnv(properties.getBootstrap());
 
-        List<String> createdIds = new ArrayList<String>(count);
+        // 预先分配全部静态 IP，避免批量创建中途因 IP 耗尽残留孤儿容器
+        List<String> allocatedIps = new ArrayList<String>(count);
         for (int i = 0; i < count; i++) {
             String ip = IpAllocator.allocate(subnetCidr, docker.getIpStart(), usedIps);
             usedIps.add(ip);
-
-            Long vmId = (request.getVmIds() != null && i < request.getVmIds().size()) ? request.getVmIds().get(i) : null;
-            String containerName = buildContainerName(vmId, request.getNamePrefix(), i);
-
-            DockerRunSpec runSpec = new DockerRunSpec();
-            runSpec.setName(containerName);
-            runSpec.setImage(image);
-            runSpec.setNetwork(docker.getNetwork());
-            runSpec.setStaticIp(ip);
-            runSpec.setCpus(spec.getCpu());
-            runSpec.setMemoryMb(spec.getMemoryMb());
-            runSpec.setPublishDebugPort(docker.isPublishDebugPorts());
-
-            Map<String, String> labels = new LinkedHashMap<String, String>();
-            labels.put(DockerModelMapper.LABEL_MANAGED, "true");
-            if (vmId != null) {
-                labels.put(DockerModelMapper.LABEL_VM_ID, String.valueOf(vmId));
-            }
-            if (clientToken != null && !clientToken.trim().isEmpty()) {
-                labels.put(DockerModelMapper.LABEL_OPERATION, clientToken.trim());
-            }
-            labels.put(DockerModelMapper.LABEL_ZONE, zoneId);
-            labels.put(DockerModelMapper.LABEL_ROLE, role);
-            if (request.getAffinityGroup() != null && !request.getAffinityGroup().trim().isEmpty()) {
-                labels.put(DockerModelMapper.LABEL_AFFINITY_GROUP, request.getAffinityGroup().trim());
-            }
-            labels.put(DockerModelMapper.LABEL_SUBNET_ID, subnetId);
-            labels.put(DockerModelMapper.LABEL_INSTANCE_TYPE, spec.getInstanceType());
-            labels.put(DockerModelMapper.LABEL_OS_TYPE, osType);
-            runSpec.setLabels(labels);
-            runSpec.setEnv(bootstrapEnv);
-
-            String containerId = dockerEngine.run(runSpec);
-            createdIds.add(containerId);
+            allocatedIps.add(ip);
         }
-        return createdIds;
+
+        List<String> createdIds = new ArrayList<String>(count);
+        try {
+            for (int i = 0; i < count; i++) {
+                Long vmId = (request.getVmIds() != null && i < request.getVmIds().size()) ? request.getVmIds().get(i) : null;
+                String containerName = buildContainerName(vmId, request.getNamePrefix(), i);
+
+                DockerRunSpec runSpec = new DockerRunSpec();
+                runSpec.setName(containerName);
+                runSpec.setImage(image);
+                runSpec.setNetwork(docker.getNetwork());
+                runSpec.setStaticIp(allocatedIps.get(i));
+                runSpec.setCpus(spec.getCpu());
+                runSpec.setMemoryMb(spec.getMemoryMb());
+                runSpec.setPublishDebugPort(docker.isPublishDebugPorts());
+
+                Map<String, String> labels = new LinkedHashMap<String, String>();
+                labels.put(DockerModelMapper.LABEL_MANAGED, "true");
+                if (vmId != null) {
+                    labels.put(DockerModelMapper.LABEL_VM_ID, String.valueOf(vmId));
+                }
+                if (clientToken != null && !clientToken.trim().isEmpty()) {
+                    labels.put(DockerModelMapper.LABEL_OPERATION, clientToken.trim());
+                }
+                labels.put(DockerModelMapper.LABEL_ZONE, zoneId);
+                labels.put(DockerModelMapper.LABEL_ROLE, role);
+                if (request.getAffinityGroup() != null && !request.getAffinityGroup().trim().isEmpty()) {
+                    labels.put(DockerModelMapper.LABEL_AFFINITY_GROUP, request.getAffinityGroup().trim());
+                }
+                labels.put(DockerModelMapper.LABEL_SUBNET_ID, subnetId);
+                labels.put(DockerModelMapper.LABEL_INSTANCE_TYPE, spec.getInstanceType());
+                labels.put(DockerModelMapper.LABEL_OS_TYPE, osType);
+                runSpec.setLabels(labels);
+                runSpec.setEnv(bootstrapEnv);
+
+                String containerId = dockerEngine.run(runSpec);
+                createdIds.add(containerId);
+            }
+            return createdIds;
+        } catch (RuntimeException ex) {
+            for (String createdId : createdIds) {
+                try {
+                    dockerEngine.rmForce(createdId);
+                } catch (RuntimeException ignored) {
+                    // 回滚尽力清理已创建容器
+                }
+            }
+            throw ex;
+        }
     }
 
     @Override
     public void startInstance(CloudCredential credential, String regionId, String instanceId) {
+        requireManagedContainer(instanceId);
         dockerEngine.start(instanceId);
     }
 
     @Override
     public void stopInstance(CloudCredential credential, String regionId, String instanceId, boolean force) {
+        requireManagedContainer(instanceId);
         int grace = force ? 0 : properties.getDocker().getStopTimeoutSeconds();
         dockerEngine.stop(instanceId, grace);
     }
 
     @Override
     public void rebootInstance(CloudCredential credential, String regionId, String instanceId, boolean force) {
+        requireManagedContainer(instanceId);
         int grace = force ? 0 : properties.getDocker().getStopTimeoutSeconds();
         dockerEngine.restart(instanceId, grace);
     }
 
     @Override
     public void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+        DockerInspectInfo info = dockerEngine.inspect(instanceId, properties.getDocker().getNetwork());
+        if (info == null) {
+            return;
+        }
+        if (!isManaged(info)) {
+            throw new ProviderException(CODE, "InstanceNotManaged", "拒绝操作非适配器托管容器: " + instanceId);
+        }
         dockerEngine.rmForce(instanceId);
+    }
+
+    private void requireManagedContainer(String instanceId) {
+        DockerInspectInfo info = dockerEngine.inspect(instanceId, properties.getDocker().getNetwork());
+        if (info == null) {
+            throw new ProviderException(CODE, "InstanceNotFound", "本地容器不存在: " + instanceId);
+        }
+        if (!isManaged(info)) {
+            throw new ProviderException(CODE, "InstanceNotManaged", "拒绝操作非适配器托管容器: " + instanceId);
+        }
     }
 
     public List<String> configuredZones() {
@@ -423,7 +470,7 @@ public class DockerCloudProvider implements CloudProvider {
         return (regionId == null || regionId.trim().isEmpty()) ? REGION_ID : regionId;
     }
 
-    private static boolean matches(VmInstance vm, VmFilter filter) {
+    private boolean matches(VmInstance vm, VmFilter filter) {
         if (filter == null) {
             return true;
         }
@@ -438,8 +485,12 @@ public class DockerCloudProvider implements CloudProvider {
         if (filter.getVpcId() != null && !filter.getVpcId().equals(vm.getVpcId())) {
             return false;
         }
-        if (filter.getSubnetId() != null && !filter.getSubnetId().equals(vm.getSubnetId())) {
-            return false;
+        if (filter.getSubnetId() != null) {
+            String normalizedFilterSubnet = "subnet-devnet".equals(filter.getSubnetId())
+                    ? "subnet-" + configuredZones().get(0) : filter.getSubnetId();
+            if (!normalizedFilterSubnet.equals(vm.getSubnetId())) {
+                return false;
+            }
         }
         if (filter.getZoneId() != null && !filter.getZoneId().equals(vm.getZoneId())) {
             return false;
