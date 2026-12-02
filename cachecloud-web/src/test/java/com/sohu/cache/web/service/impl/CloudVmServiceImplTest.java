@@ -1,0 +1,330 @@
+package com.sohu.cache.web.service.impl;
+
+import com.sohu.cache.configuration.CloudAdaptorProperties;
+import com.sohu.cache.constant.MachineInfoEnum;
+import com.sohu.cache.dao.MachineRoomDao;
+import com.sohu.cache.entity.InstanceInfo;
+import com.sohu.cache.entity.MachineInfo;
+import com.sohu.cache.entity.MachineRoom;
+import com.sohu.cache.exception.CloudAdaptorException;
+import com.sohu.cache.machine.MachineCenter;
+import com.sohu.cache.machine.MachineDeployCenter;
+import com.sohu.cache.ssh.SSHService;
+import com.sohu.cache.ssh.SSHTemplate;
+import com.sohu.cache.task.TaskService;
+import com.sohu.cache.web.vo.cloud.CloudCredentialVO;
+import com.sohu.cache.web.vo.cloud.CloudInstanceSpecVO;
+import com.sohu.cache.web.vo.cloud.CloudPageResult;
+import com.sohu.cache.web.vo.cloud.CloudVmRowVO;
+import com.sohu.cache.web.vo.cloud.CloudVmVO;
+import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
+import com.sohu.cache.web.vo.cloud.EstimateVmResult;
+import com.sohu.cache.web.vo.cloud.ProvisionPreview;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * CloudVmServiceImpl 单元测试：覆盖机房映射、MachineInfo 映射、注册/注销保护、预览预检、列表关联与删除钩子
+ */
+public class CloudVmServiceImplTest {
+
+    private CloudProviderAdaptorClient client;
+    private MachineCenter machineCenter;
+    private MachineDeployCenter machineDeployCenter;
+    private MachineRoomDao machineRoomDao;
+    private SSHService sshService;
+    private TaskService taskService;
+    private CloudAdaptorProperties props;
+    private CloudVmServiceImpl service;
+
+    @Before
+    public void setUp() {
+        client = mock(CloudProviderAdaptorClient.class);
+        machineCenter = mock(MachineCenter.class);
+        machineDeployCenter = mock(MachineDeployCenter.class);
+        machineRoomDao = mock(MachineRoomDao.class);
+        sshService = mock(SSHService.class);
+        taskService = mock(TaskService.class);
+
+        props = new CloudAdaptorProperties();
+        props.setRoomLevel("zone");
+        props.setDefaultUseType(0);
+
+        CloudAdaptorProperties.ProviderDefaults dockerDefaults = new CloudAdaptorProperties.ProviderDefaults();
+        dockerDefaults.setInstanceType("dev-2vcpu-4gb");
+        dockerDefaults.setImageId("cpa-dev-vm:ubuntu-22.04");
+        dockerDefaults.setZoneId("devnet-1");
+        dockerDefaults.setSystemDiskGb(40);
+        dockerDefaults.setDataDiskGb(0);
+        props.getDefaults().put("docker", dockerDefaults);
+
+        service = new CloudVmServiceImpl(client, machineCenter, machineDeployCenter,
+                machineRoomDao, sshService, taskService, props, new CloudZonePlacementPlanner());
+        service.setSshRetryDelayMs(0L);
+    }
+
+    @Test
+    public void ensureRoomCreatesDockerZoneRoomWithin20CharsAndReusesExisting() {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        when(machineRoomDao.getEffectiveRoom()).thenReturn(Collections.<MachineRoom>emptyList());
+        when(machineDeployCenter.addMachineRoom(any(MachineRoom.class))).thenReturn(true);
+
+        MachineRoom created = service.ensureRoom(vm, null);
+
+        assertEquals("docker-devnet-1", created.getName());
+        assertTrue(created.getName().length() <= 20);
+        assertEquals("本地Docker", created.getOperator());
+        verify(machineDeployCenter).addMachineRoom(any(MachineRoom.class));
+
+        // 已存在时直接复用，不重复创建
+        when(machineRoomDao.getEffectiveRoom()).thenReturn(Collections.singletonList(created));
+        MachineRoom reused = service.ensureRoom(vm, null);
+        assertEquals("docker-devnet-1", reused.getName());
+    }
+
+    @Test
+    public void toMachineInfoMapsFieldsAndRoleCorrectly() {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        vm.setPlacementRole("PRIMARY");
+        vm.setOsType("ubuntu");
+
+        MachineInfo info = service.toMachineInfo(vm, "docker-devnet-1", 0);
+
+        assertEquals("10.228.0.11", info.getIp());
+        assertEquals("docker-devnet-1", info.getRoom());
+        assertEquals(4, info.getMem());
+        assertEquals(2, info.getCpu());
+        assertEquals(40, info.getDisk());
+        assertEquals(1, info.getVirtual());
+        assertEquals("", info.getRealIp());
+        assertEquals(MachineInfoEnum.TypeEnum.REDIS_NODE.getType(), info.getType());
+        assertEquals(MachineInfoEnum.DisTypeEnum.UBUNTU.getType(), info.getDisType());
+        assertEquals("devnet-1", info.getRack());
+        assertEquals(11, info.getGroupId());
+        assertEquals(MachineInfoEnum.AvailableEnum.YES.getValue(), info.getAvailable());
+        assertTrue(info.getExtraDesc().contains("vmId=11"));
+        assertTrue(info.getExtraDesc().contains("role=PRIMARY"));
+        assertTrue(info.getExtraDesc().contains("zone=devnet-1"));
+    }
+
+    @Test
+    public void registerToHostPoolSucceedsAfterSshCheckAndWritesBackRegistered() throws Exception {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        CloudVmVO updated = sampleVm(11L, "10.228.0.11", "RUNNING");
+        updated.setHostPoolStatus("REGISTERED");
+
+        when(client.getVm(11L, true)).thenReturn(vm);
+        when(machineCenter.getMachineInfoByIp("10.228.0.11")).thenReturn(null);
+        when(sshService.executeWithResult("10.228.0.11", "ls / | wc -l"))
+                .thenReturn(new SSHTemplate.Result(true, "20"));
+        when(machineRoomDao.getEffectiveRoom()).thenReturn(Collections.<MachineRoom>emptyList());
+        when(machineDeployCenter.addMachineRoom(any(MachineRoom.class))).thenReturn(true);
+        when(machineDeployCenter.addMachine(any(MachineInfo.class))).thenReturn(true);
+        when(client.updateHostPool(11L, "REGISTERED")).thenReturn(updated);
+
+        CloudVmVO result = service.registerToHostPool(11L, 0);
+
+        assertEquals("REGISTERED", result.getHostPoolStatus());
+        ArgumentCaptor<MachineInfo> captor = ArgumentCaptor.forClass(MachineInfo.class);
+        verify(machineDeployCenter).addMachine(captor.capture());
+        assertEquals("10.228.0.11", captor.getValue().getIp());
+        verify(client).updateHostPool(11L, "REGISTERED");
+    }
+
+    @Test
+    public void registerToHostPoolRejectsOnlineIpOccupiedByAnotherVm() {
+        CloudVmVO vm = sampleVm(12L, "10.228.0.11", "RUNNING");
+        MachineInfo occupied = new MachineInfo();
+        occupied.setIp("10.228.0.11");
+        occupied.setAvailable(MachineInfoEnum.AvailableEnum.YES.getValue());
+        occupied.setExtraDesc("cloud-provider-adaptor vmId=11 provider=docker");
+
+        when(client.getVm(12L, true)).thenReturn(vm);
+        when(machineCenter.getMachineInfoByIp("10.228.0.11")).thenReturn(occupied);
+
+        try {
+            service.registerToHostPool(12L, 0);
+            fail("expected 409 conflict");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(409, ex.getHttpStatus());
+            assertEquals("CONFLICT", ex.getCode());
+        }
+        verify(machineDeployCenter, never()).addMachine(any(MachineInfo.class));
+    }
+
+    @Test
+    public void registerToHostPoolRejectsWhenSshCheckFails() throws Exception {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        when(client.getVm(11L, true)).thenReturn(vm);
+        when(machineCenter.getMachineInfoByIp("10.228.0.11")).thenReturn(null);
+        when(sshService.executeWithResult("10.228.0.11", "ls / | wc -l"))
+                .thenReturn(new SSHTemplate.Result(false, "auth fail"));
+
+        try {
+            service.registerToHostPool(11L, 0);
+            fail("expected SSH conflict");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(409, ex.getHttpStatus());
+            assertTrue(ex.getMessage().contains("SSH"));
+        }
+        verify(machineDeployCenter, never()).addMachine(any(MachineInfo.class));
+    }
+
+    @Test
+    public void unregisterBlocksWhenInstancesExistOtherwiseRemovesAndWritesBack() {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        MachineInfo machine = new MachineInfo();
+        machine.setIp("10.228.0.11");
+        machine.setAvailable(1);
+
+        when(client.getVm(11L, false)).thenReturn(vm);
+        when(machineCenter.getMachineInfoByIp("10.228.0.11")).thenReturn(machine);
+        when(machineCenter.getMachineInstanceInfo("10.228.0.11"))
+                .thenReturn(Collections.singletonList(new InstanceInfo()));
+
+        try {
+            service.unregisterFromHostPool(11L);
+            fail("expected conflict while instances exist");
+        } catch (CloudAdaptorException ex) {
+            assertEquals(409, ex.getHttpStatus());
+            assertTrue(ex.getMessage().contains("实例"));
+        }
+        verify(machineDeployCenter, never()).removeMachine(any(MachineInfo.class));
+
+        // 无实例时允许下线并回写 REMOVED
+        when(machineCenter.getMachineInstanceInfo("10.228.0.11")).thenReturn(Collections.<InstanceInfo>emptyList());
+        service.unregisterFromHostPool(11L);
+
+        verify(machineDeployCenter).removeMachine(machine);
+        verify(client).updateHostPool(11L, "REMOVED");
+    }
+
+    @Test
+    public void previewEnforcesSameVpcPreCheckAndAppliesYamlDefaults() {
+        props.setHomeVpcId("vpc-local");
+        props.setHomeRegionId("local");
+
+        CreateCloudVmRequest badReq = new CreateCloudVmRequest();
+        badReq.setCredentialId(1L);
+        badReq.setRegionId("local");
+        badReq.setVpcId("vpc-other");
+        badReq.setSubnetId("subnet-other");
+
+        ProvisionPreview badPreview = service.preview(badReq);
+        assertFalse(badPreview.getProblems().isEmpty());
+        assertTrue(badPreview.getProblems().get(0).contains("vpc-other"));
+        verify(client, never()).estimate(any(CreateCloudVmRequest.class));
+
+        // 同 VPC：自动补齐 docker 默认规格与镜像后调用 estimate
+        CloudCredentialVO cred = new CloudCredentialVO();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        when(client.getCredential(1L)).thenReturn(cred);
+
+        CloudInstanceSpecVO spec = new CloudInstanceSpecVO();
+        spec.setInstanceType("dev-2vcpu-4gb");
+        EstimateVmResult est = new EstimateVmResult();
+        est.setSpec(spec);
+        EstimateVmResult.ZoneAssignmentVO za = new EstimateVmResult.ZoneAssignmentVO();
+        za.setZoneId("devnet-1");
+        za.setSubnetId("subnet-devnet-1");
+        est.setZoneAssignments(Collections.singletonList(za));
+        when(client.estimate(any(CreateCloudVmRequest.class))).thenReturn(est);
+
+        CreateCloudVmRequest okReq = new CreateCloudVmRequest();
+        okReq.setCredentialId(1L);
+        okReq.setRegionId("local");
+        okReq.setVpcId("vpc-local");
+        okReq.setSubnetId("subnet-devnet");
+
+        ProvisionPreview okPreview = service.preview(okReq);
+        assertTrue(okPreview.getProblems().isEmpty());
+        assertEquals("dev-2vcpu-4gb", okPreview.getSpec().getInstanceType());
+        assertEquals("cpa-dev-vm:ubuntu-22.04", okPreview.getImage());
+        assertEquals("docker-devnet-1", okPreview.getRoomName());
+    }
+
+    @Test
+    public void listVmsJoinsMachineInfoAndInstanceCountsByPrivateIp() {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        CloudPageResult<CloudVmVO> page = new CloudPageResult<CloudVmVO>(1L, 1, 20, Collections.singletonList(vm));
+        when(client.listVms(eq(1L), eq("local"), any(), any(), any(), any(), any(), eq(1), eq(20))).thenReturn(page);
+
+        MachineInfo mi = new MachineInfo();
+        mi.setId(88L);
+        mi.setIp("10.228.0.11");
+        mi.setAvailable(1);
+        mi.setRoom("docker-devnet-1");
+        when(machineCenter.getMachineInfoByIp("10.228.0.11")).thenReturn(mi);
+        Map<String, Integer> countMap = new HashMap<String, Integer>();
+        countMap.put("10.228.0.11", 2);
+        when(machineCenter.getMachineInstanceCountMap()).thenReturn(countMap);
+
+        CloudPageResult<CloudVmRowVO> result = service.listVms(1L, "local", null, null, null, null, 1, 20, false);
+
+        assertEquals(1, result.getItems().size());
+        CloudVmRowVO row = result.getItems().get(0);
+        assertTrue(row.isRegistered());
+        assertEquals(Long.valueOf(88L), row.getMachineId());
+        assertEquals(2, row.getInstanceCount());
+        assertEquals("docker-devnet-1", row.getRoomName());
+    }
+
+    @Test
+    public void notifyMachineRemovedWritesBackRemovedAndSwallowsErrors() {
+        CloudVmVO vm = sampleVm(11L, "10.228.0.11", "RUNNING");
+        vm.setHostPoolStatus("REGISTERED");
+        when(client.getVmByIp("10.228.0.11")).thenReturn(vm);
+
+        service.notifyMachineRemoved("10.228.0.11");
+
+        verify(client).updateHostPool(11L, "REMOVED");
+
+        // 适配器不可达时不得向外抛出异常
+        when(client.getVmByIp("10.228.0.99")).thenThrow(new CloudAdaptorException(502, "ADAPTOR_UNREACHABLE", "down"));
+        service.notifyMachineRemoved("10.228.0.99");
+    }
+
+    private CloudVmVO sampleVm(Long id, String ip, String status) {
+        CloudVmVO vm = new CloudVmVO();
+        vm.setId(id);
+        vm.setCredentialId(1L);
+        vm.setProviderCode("docker");
+        vm.setRegionId("local");
+        vm.setZoneId("devnet-1");
+        vm.setInstanceId("cid-" + id);
+        vm.setInstanceName("cpa-vm-" + id);
+        vm.setInstanceType("dev-2vcpu-4gb");
+        vm.setPrivateIp(ip);
+        vm.setStatus(status);
+        vm.setCpu(2);
+        vm.setMemoryGb(4);
+        vm.setDiskGb(40);
+        vm.setOsType("ubuntu");
+        vm.setPlacementRole("ANY");
+        vm.setHostPoolStatus("NOT_REGISTERED");
+        vm.setManaged(1);
+        return vm;
+    }
+}

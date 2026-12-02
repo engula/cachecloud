@@ -6,8 +6,8 @@
 | # | Title | State | Agent | Reports |
 |---|---|---|---|---|
 | M3.1 | Client foundation in cachecloud-web | done | A1 | 7/7 web tests |
-| M3.2 | CloudVmService mapping & guards | in-progress | A1 | — |
-| M3.3 | Task jobs (`CloudVmProvisionTask` / `CloudVmReleaseTask`) | todo | — | — |
+| M3.2 | CloudVmService mapping & guards | done | A1 | 21/21 web tests |
+| M3.3 | Task jobs (`CloudVmProvisionTask` / `CloudVmReleaseTask`) | in-progress | A1 | — |
 | M3.4 | Controller & wiring | todo | — | — |
 | M3.5 | Redis binaries repository (`cpa-dev-repo`) | todo | — | — |
 | M3.6 | End-to-end local loop (steps 1–8) | todo | — | — |
