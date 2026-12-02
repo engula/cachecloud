@@ -1,5 +1,6 @@
 package com.sohu.cache.cloud.config;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.Collections;
@@ -14,6 +15,7 @@ public class VmRules {
 
     private final CpaProperties.Vm vm;
 
+    @Autowired
     public VmRules(CpaProperties properties) {
         this.vm = properties.getVm();
     }
