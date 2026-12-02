@@ -1,17 +1,22 @@
-# Status — m6-aws-provider-and-production-readiness
+# Status — m6-aws-provider-and-production-readiness (Milestone M6)
 
-**Type:** feature (Milestone M6) · **Size:** XL · **Autonomy:** L1 · **Branch:** `feat/cloud-provider-vm-hosts` · **Worktree:** `/home/kerry/ws/cachecloud`
-
-## Tasks
-| # | Title | State | Agent | Reports |
-|---|---|---|---|---|
-| M6.1 | AWS SDK v2 integration & `AwsClientFactory` + `dependency:tree` review | in_progress | A1 | — |
-| M6.2 | `AwsModelMapper` & identity/metadata (`getCallerIdentity`, regions/zones/specs/images) | todo | A1 | — |
-| M6.3 | Network (VPC/subnet/SG) & SSH key pair (`describeKeyPairs`/`importKeyPair`) | todo | A1 | — |
-| M6.4 | VM lifecycle (`runInstances` incl. `NetworkInterfaces`, list/get, start/stop/reboot/terminate) | todo | A1 | — |
-| M6.5 | Production profile hardening (`application-online.yml`, Logback masking, systemd units & runbook) | todo | A1 | — |
-| M6.6 | Full regression, penetration-style security checks & Agent 2 security review | todo | A1/A2 | — |
-| M6.7 | Documentation complete (`provider/aws/package-readme.md`, READMEs, `AGENTS.md`) | todo | A1 | — |
-
-## Blockers
-- none
+- **Branch:** `feat/cloud-provider-vm-hosts`
+- **Stage:** Complete & Independently Signed Off (M6.1–M6.7)
+- **Commits:** `38fbf2e..HEAD`
+- **Build & Unit Tests:** `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -B clean package` → `BUILD SUCCESS` (`cloud-provider-adaptor`: **210/210**, `cachecloud-web`: **43/43**)
+- **Live Verification:**
+  - `online` profile rejects `docker.enabled=true` and `mock.enabled=true` on startup
+  - Logback `%maskedMsg` + `%maskedEx` initializes cleanly
+  - `GET /v1/providers` registers `['aliyun', 'aws', 'docker', 'mock']`
+  - Extended `local-loop.sh` (13 steps): exit 0
+  - Live penetration-style checks (unsigned 401, nonce replay 200→401, expired timestamp 401, tampered body 401, masked credential responses & zero secrets in logs): all pass
+- **Independent Agent 2 Review:**
+  - `SECURITY CHECKLIST: ✅ pass`
+  - `SPEC: ✅ compliant`
+  - `Ready: Yes`
+- **Completed Tasks:**
+  - [x] M6.1 AWS SDK v2 (`2.29.52`, Java 8 bytecode, `UrlConnectionHttpClient`, zero `log4j-api`/`netty`/`apache`) & `AwsClientFactory`
+  - [x] M6.2–M6.4 `AwsModelMapper`, `AwsCloudProvider`, and full unit tests
+  - [x] M6.5 Logback `SecretMaskingConverter` + `SecretMaskingThrowableConverter`, `application-online.yml` loopback (app + actuator) & `StartupValidator` hardening, co-located `deploy/systemd/*.service` & `deploy/README.md`
+  - [x] M6.6 Full reactor build, live `local-loop.sh`, live security pen-tests, and independent Agent 2 code & security sign-off
+  - [x] M6.7 `provider/aws/package-readme.md` (incl. BYOC/STS smoke runbook), updated package READMEs, `cloud-provider-adaptor/README.md`, and `AGENTS.md`
