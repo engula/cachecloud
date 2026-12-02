@@ -1,0 +1,17 @@
+# Status — m3-cachecloud-web-integration
+
+**Type:** feature (Milestone M3) · **Size:** L · **Autonomy:** L1 · **Branch:** `feat/cloud-provider-vm-hosts` · **Worktree:** `/home/kerry/ws/cachecloud`
+
+## Tasks
+| # | Title | State | Agent | Reports |
+|---|---|---|---|---|
+| M3.1 | Client foundation in cachecloud-web | done | A1 | 7/7 web tests |
+| M3.2 | CloudVmService mapping & guards | in-progress | A1 | — |
+| M3.3 | Task jobs (`CloudVmProvisionTask` / `CloudVmReleaseTask`) | todo | — | — |
+| M3.4 | Controller & wiring | todo | — | — |
+| M3.5 | Redis binaries repository (`cpa-dev-repo`) | todo | — | — |
+| M3.6 | End-to-end local loop (steps 1–8) | todo | — | — |
+| M3.7 | Docs & footprint review + Agent 2 sign-off | todo | — | — |
+
+## Blockers
+- none

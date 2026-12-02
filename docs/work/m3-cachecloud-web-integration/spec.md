@@ -1,0 +1,16 @@
+# Spec — m3-cachecloud-web-integration
+
+## Functional requirements (EARS)
+- FR-1 (M3.1): WHEN `cachecloud-web` invokes `cloud-provider-adaptor` via `CloudProviderAdaptorClient` THE SYSTEM SHALL sign every request with HMAC-SHA256 (`X-CPA-Access-Key`, `X-CPA-Timestamp`, `X-CPA-Nonce`, `X-CPA-Signature` over raw path without query string), unwrap `ApiResponse<T>`, and raise `CloudAdaptorException(httpStatus, code, message, data)` on non-2xx or `success=false`.
+- FR-2 (M3.2): WHEN `CloudVmService.registerToHostPool(vmId, useType)` runs THE SYSTEM SHALL verify live `RUNNING` status and non-empty `privateIp`, reject IP occupied online by another `vmId`, verify real SSH login (`ls / | wc -l`), ensure a `machine_room` (name ≤ 20 chars, `roomLevel=zone|region`), upsert `machine_info` via `MachineDeployCenter.addMachine` (`mem`/`cpu`/`disk`/`disType`/`rack=zoneId`/`extraDesc` with `vmId=` & `role=`), and write back `REGISTERED`; `unregisterFromHostPool` SHALL block with conflict if `getMachineInstanceInfo(ip)` is non-empty, else remove machine and best-effort write back `REMOVED`.
+- FR-3 (M3.2): WHEN `CloudVmService.planDeploy(req)` runs THE SYSTEM SHALL select registered candidate hosts honoring `rack == zoneId`, `extra_desc` `role=` affinity, cross-AZ primary/replica anti-affinity, and sentinel spread, returning `List<DeployInfo>` plus actionable `shortfalls[]` (in `STRICT_ROLE_ZONE`) or `warnings[]` (in `PREFER_ZONE_SPREAD`).
+- FR-4 (M3.3): WHEN `CloudVmProvisionTask` / `CloudVmReleaseTask` execute under CacheCloud's `task_queue` / `BaseTask` framework THE SYSTEM SHALL persist step progress and resume keys (`operationId`, `vmIds`, `registeredIps` / `unregistered`, `operationIds`) so retries resume cleanly from the failed step without duplicating VMs or skipping instance-existence checks.
+- FR-5 (M3.4): WHEN `/manage/cloudVm/*` endpoints are called THE SYSTEM SHALL enforce `ManageUserLoginInterceptor`, return `GeneralResponse<T>` JSON via `sendMessage`, preserve `${CPA_CLIENT_CACHECLOUD_WEB_SECRET}` untouched through Maven resource filtering, and invoke `notifyMachineRemoved(ip)` safely inside `MachineManageController.doDelete`.
+- FR-6 (M3.5–M3.6): WHEN the local loop runs with `cpa-dev-repo` populated and both services running THE SYSTEM SHALL provision 2 containers via `/manage/cloudVm/provision`, register them into `machine_info`, deploy a standalone Redis app onto a container via `wget` from `cpa-dev-repo`, block release while Redis runs, and complete release after offlining.
+
+## Acceptance scenarios
+- AC-1 (FR-1): `HmacSignerTest` (shared fixed vectors) & `CloudProviderAdaptorClientTest` pass.
+- AC-2 (FR-2, FR-3): `CloudZonePlacementPlannerTest` & `CloudVmServiceImplTest` pass.
+- AC-3 (FR-4): `CloudVmProvisionTaskTest` & `CloudVmReleaseTaskTest` pass (incl. resume after `checkSsh` failure and `checkNoInstances` abort).
+- AC-4 (FR-5): `CloudVmManageControllerTest` passes; `unzip -p cachecloud-web/target/cachecloud-web.war WEB-INF/classes/application-local.yml` keeps `${CPA_CLIENT_CACHECLOUD_WEB_SECRET}` untouched.
+- AC-5 (FR-6): Integration design §12.1 steps 1–8 verified live against running `cloud-provider-adaptor.jar` + `cachecloud-web.war` + Docker containers + `cpa-dev-repo`, logged in `verification-log.md`; `mvn -B package` green.
