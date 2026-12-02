@@ -4,6 +4,10 @@ import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.network.dao.CloudSubnetDao;
+import com.sohu.cache.cloud.network.dao.CloudVpcDao;
+import com.sohu.cache.cloud.network.entity.CloudSubnet;
+import com.sohu.cache.cloud.network.entity.CloudVpc;
 import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
 import com.sohu.cache.cloud.operation.entity.CloudOperation;
 import com.sohu.cache.cloud.provider.CloudProvider;
@@ -11,9 +15,11 @@ import com.sohu.cache.cloud.provider.CloudProviderRegistry;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.vm.SshProbe;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.entity.CloudVm;
@@ -51,6 +57,8 @@ public class OperationPoller {
     private final CloudOperationDao operationDao;
     private final OperationService operationService;
     private final CloudVmDao vmDao;
+    private final CloudVpcDao vpcDao;
+    private final CloudSubnetDao subnetDao;
     private final CredentialService credentialService;
     private final CloudProviderRegistry providerRegistry;
     private final SshProbe sshProbe;
@@ -62,11 +70,14 @@ public class OperationPoller {
     public OperationPoller(CloudOperationDao operationDao,
                            OperationService operationService,
                            CloudVmDao vmDao,
+                           CloudVpcDao vpcDao,
+                           CloudSubnetDao subnetDao,
                            CredentialService credentialService,
                            CloudProviderRegistry providerRegistry,
                            SshProbe sshProbe,
                            CpaProperties properties) {
-        this(operationDao, operationService, vmDao, credentialService, providerRegistry, sshProbe, properties, Clock.systemUTC());
+        this(operationDao, operationService, vmDao, vpcDao, subnetDao,
+                credentialService, providerRegistry, sshProbe, properties, Clock.systemUTC());
     }
 
     public OperationPoller(CloudOperationDao operationDao,
@@ -77,9 +88,25 @@ public class OperationPoller {
                            SshProbe sshProbe,
                            CpaProperties properties,
                            Clock clock) {
+        this(operationDao, operationService, vmDao, null, null,
+                credentialService, providerRegistry, sshProbe, properties, clock);
+    }
+
+    public OperationPoller(CloudOperationDao operationDao,
+                           OperationService operationService,
+                           CloudVmDao vmDao,
+                           CloudVpcDao vpcDao,
+                           CloudSubnetDao subnetDao,
+                           CredentialService credentialService,
+                           CloudProviderRegistry providerRegistry,
+                           SshProbe sshProbe,
+                           CpaProperties properties,
+                           Clock clock) {
         this.operationDao = operationDao;
         this.operationService = operationService;
         this.vmDao = vmDao;
+        this.vpcDao = vpcDao;
+        this.subnetDao = subnetDao;
         this.credentialService = credentialService;
         this.providerRegistry = providerRegistry;
         this.sshProbe = sshProbe;
@@ -113,17 +140,18 @@ public class OperationPoller {
         }
 
         Map<GroupKey, List<CloudOperation>> vmGroups = new LinkedHashMap<GroupKey, List<CloudOperation>>();
+        Map<GroupKey, List<CloudOperation>> vpcGroups = new LinkedHashMap<GroupKey, List<CloudOperation>>();
+        Map<GroupKey, List<CloudOperation>> subnetGroups = new LinkedHashMap<GroupKey, List<CloudOperation>>();
         for (CloudOperation op : runningOps) {
+            GroupKey key = new GroupKey(op.getCredentialId(), op.getRegionId(), op.getProviderCode());
             if ("VM".equals(op.getResourceType())) {
-                GroupKey key = new GroupKey(op.getCredentialId(), op.getRegionId(), op.getProviderCode());
-                List<CloudOperation> group = vmGroups.get(key);
-                if (group == null) {
-                    group = new ArrayList<CloudOperation>();
-                    vmGroups.put(key, group);
-                }
-                group.add(op);
+                addToGroup(vmGroups, key, op);
+            } else if ("VPC".equals(op.getResourceType())) {
+                addToGroup(vpcGroups, key, op);
+            } else if ("SUBNET".equals(op.getResourceType())) {
+                addToGroup(subnetGroups, key, op);
             } else {
-                log.debug("当前阶段忽略非 VM 类型操作轮询: opId={}, resourceType={}", op.getId(), op.getResourceType());
+                log.debug("忽略未知资源类型操作轮询: opId={}, resourceType={}", op.getId(), op.getResourceType());
             }
         }
 
@@ -132,10 +160,185 @@ public class OperationPoller {
             try {
                 pollVmGroup(entry.getKey(), entry.getValue(), now);
             } catch (Exception ex) {
-                log.error("分组轮询异常，跳过本组并继续其他分组: credentialId={}, provider={}, region={}",
+                log.error("VM 分组轮询异常，跳过本组并继续其他分组: credentialId={}, provider={}, region={}",
                         entry.getKey().credentialId, entry.getKey().providerCode, entry.getKey().regionId, ex);
             }
         }
+        for (Map.Entry<GroupKey, List<CloudOperation>> entry : vpcGroups.entrySet()) {
+            try {
+                pollVpcGroup(entry.getKey(), entry.getValue(), now);
+            } catch (Exception ex) {
+                log.error("VPC 分组轮询异常，跳过本组并继续其他分组: credentialId={}, provider={}, region={}",
+                        entry.getKey().credentialId, entry.getKey().providerCode, entry.getKey().regionId, ex);
+            }
+        }
+        for (Map.Entry<GroupKey, List<CloudOperation>> entry : subnetGroups.entrySet()) {
+            try {
+                pollSubnetGroup(entry.getKey(), entry.getValue(), now);
+            } catch (Exception ex) {
+                log.error("子网分组轮询异常，跳过本组并继续其他分组: credentialId={}, provider={}, region={}",
+                        entry.getKey().credentialId, entry.getKey().providerCode, entry.getKey().regionId, ex);
+            }
+        }
+    }
+
+    private static void addToGroup(Map<GroupKey, List<CloudOperation>> map, GroupKey key, CloudOperation op) {
+        List<CloudOperation> group = map.get(key);
+        if (group == null) {
+            group = new ArrayList<CloudOperation>();
+            map.put(key, group);
+        }
+        group.add(op);
+    }
+
+    private void pollVpcGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
+        CloudCredential credential;
+        CloudProvider provider;
+        try {
+            credential = credentialService.loadDto(groupKey.credentialId);
+            provider = providerRegistry.get(groupKey.providerCode);
+        } catch (CpaException ex) {
+            failNetworkGroup(ops, ex.getCode().name(), ex.getMessage());
+            return;
+        }
+        if (isStsExpired(credential, now)) {
+            failNetworkGroup(ops, ErrorCode.CREDENTIAL_EXPIRED.name(), "STS 临时凭证已过期，无法继续轮询操作状态");
+            return;
+        }
+        Map<String, Vpc> liveMap = new HashMap<String, Vpc>();
+        try {
+            List<Vpc> vpcs = provider.listVpcs(credential, groupKey.regionId, null);
+            if (vpcs != null) {
+                for (Vpc v : vpcs) {
+                    if (v != null && v.getVpcId() != null) {
+                        liveMap.put(v.getVpcId(), v);
+                    }
+                }
+            }
+        } catch (ProviderException ex) {
+            if (ex.isThrottling()) {
+                log.warn("云厂商限流，跳过本轮 VPC 轮询: provider={}, region={}", groupKey.providerCode, groupKey.regionId);
+                return;
+            }
+            handleNetworkPollError(ops, ex, now);
+            return;
+        }
+        for (CloudOperation op : ops) {
+            Vpc live = op.getResourceId() == null ? null : liveMap.get(op.getResourceId());
+            if (OperationAction.CREATE_VPC.name().equals(op.getAction())) {
+                if (live != null && isAvailableStatus(live.getStatus())) {
+                    if (vpcDao != null && op.getResourceId() != null) {
+                        CloudVpc row = vpcDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+                        if (row != null) {
+                            vpcDao.updateStatus(row.getId(), live.getStatus());
+                        }
+                    }
+                    operationService.markSuccess(op.getId(), null);
+                    continue;
+                }
+            } else if (OperationAction.DELETE_VPC.name().equals(op.getAction())) {
+                if (live == null) {
+                    if (vpcDao != null && op.getResourceId() != null) {
+                        CloudVpc row = vpcDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+                        if (row != null) {
+                            vpcDao.deleteById(row.getId());
+                        }
+                    }
+                    operationService.markSuccess(op.getId(), null);
+                    continue;
+                }
+            }
+            if (isOverallTimedOut(op, now)) {
+                operationService.markFailed(op.getId(), "TIMEOUT", "VPC 异步操作超时", null);
+            } else {
+                operationService.touch(op.getId());
+            }
+        }
+    }
+
+    private void pollSubnetGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
+        CloudCredential credential;
+        CloudProvider provider;
+        try {
+            credential = credentialService.loadDto(groupKey.credentialId);
+            provider = providerRegistry.get(groupKey.providerCode);
+        } catch (CpaException ex) {
+            failNetworkGroup(ops, ex.getCode().name(), ex.getMessage());
+            return;
+        }
+        if (isStsExpired(credential, now)) {
+            failNetworkGroup(ops, ErrorCode.CREDENTIAL_EXPIRED.name(), "STS 临时凭证已过期，无法继续轮询操作状态");
+            return;
+        }
+        Map<String, Subnet> liveMap = new HashMap<String, Subnet>();
+        try {
+            List<Subnet> subnets = provider.listSubnets(credential, groupKey.regionId, null, null);
+            if (subnets != null) {
+                for (Subnet s : subnets) {
+                    if (s != null && s.getSubnetId() != null) {
+                        liveMap.put(s.getSubnetId(), s);
+                    }
+                }
+            }
+        } catch (ProviderException ex) {
+            if (ex.isThrottling()) {
+                log.warn("云厂商限流，跳过本轮子网轮询: provider={}, region={}", groupKey.providerCode, groupKey.regionId);
+                return;
+            }
+            handleNetworkPollError(ops, ex, now);
+            return;
+        }
+        for (CloudOperation op : ops) {
+            Subnet live = op.getResourceId() == null ? null : liveMap.get(op.getResourceId());
+            if (OperationAction.CREATE_SUBNET.name().equals(op.getAction())) {
+                if (live != null) {
+                    if (subnetDao != null && op.getResourceId() != null) {
+                        CloudSubnet row = subnetDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+                        if (row != null) {
+                            subnetDao.updateStatus(row.getId(), "Available");
+                        }
+                    }
+                    operationService.markSuccess(op.getId(), null);
+                    continue;
+                }
+            } else if (OperationAction.DELETE_SUBNET.name().equals(op.getAction())) {
+                if (live == null) {
+                    if (subnetDao != null && op.getResourceId() != null) {
+                        CloudSubnet row = subnetDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+                        if (row != null) {
+                            subnetDao.deleteById(row.getId());
+                        }
+                    }
+                    operationService.markSuccess(op.getId(), null);
+                    continue;
+                }
+            }
+            if (isOverallTimedOut(op, now)) {
+                operationService.markFailed(op.getId(), "TIMEOUT", "子网异步操作超时", null);
+            } else {
+                operationService.touch(op.getId());
+            }
+        }
+    }
+
+    private void failNetworkGroup(List<CloudOperation> ops, String errorCode, String message) {
+        for (CloudOperation op : ops) {
+            operationService.markFailed(op.getId(), errorCode, message, null);
+        }
+    }
+
+    private void handleNetworkPollError(List<CloudOperation> ops, ProviderException ex, Instant now) {
+        for (CloudOperation op : ops) {
+            if (isOverallTimedOut(op, now)) {
+                operationService.markFailed(op.getId(), "TIMEOUT", "操作超时，最近错误: " + ex.getProviderMessage(), null);
+            } else {
+                operationService.touch(op.getId());
+            }
+        }
+    }
+
+    private static boolean isAvailableStatus(String status) {
+        return status == null || "Available".equalsIgnoreCase(status) || "AVAILABLE".equalsIgnoreCase(status);
     }
 
     private void pollVmGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {

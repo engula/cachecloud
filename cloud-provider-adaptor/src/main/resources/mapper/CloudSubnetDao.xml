@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.sohu.cache.cloud.network.dao.CloudSubnetDao">
+
+    <sql id="baseColumns">
+        id, credential_id, provider_code, region_id, zone_id, vpc_id, subnet_id,
+        subnet_name, cidr_block, available_ip_count, status, managed, extra_json,
+        create_time, update_time
+    </sql>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO cloud_subnet (
+            credential_id, provider_code, region_id, zone_id, vpc_id, subnet_id,
+            subnet_name, cidr_block, available_ip_count, status, managed, extra_json
+        ) VALUES (
+            #{credentialId}, #{providerCode}, #{regionId}, #{zoneId}, #{vpcId}, #{subnetId},
+            #{subnetName}, #{cidrBlock}, #{availableIpCount}, #{status}, #{managed}, #{extraJson}
+        )
+    </insert>
+
+    <update id="updateById">
+        UPDATE cloud_subnet
+        SET credential_id = #{credentialId},
+            zone_id = #{zoneId},
+            vpc_id = #{vpcId},
+            subnet_name = #{subnetName},
+            cidr_block = #{cidrBlock},
+            available_ip_count = #{availableIpCount},
+            status = #{status},
+            managed = #{managed},
+            extra_json = #{extraJson}
+        WHERE id = #{id}
+    </update>
+
+    <update id="updateStatus">
+        UPDATE cloud_subnet
+        SET status = #{status}
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectById" resultType="com.sohu.cache.cloud.network.entity.CloudSubnet">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_subnet
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectByCloudId" resultType="com.sohu.cache.cloud.network.entity.CloudSubnet">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_subnet
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND subnet_id = #{subnetId}
+        LIMIT 1
+    </select>
+
+    <select id="selectByVpc" resultType="com.sohu.cache.cloud.network.entity.CloudSubnet">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_subnet
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND vpc_id = #{vpcId}
+        ORDER BY zone_id ASC, id ASC
+    </select>
+
+    <select id="countByVpc" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_subnet
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND vpc_id = #{vpcId}
+    </select>
+
+    <select id="selectPage" resultType="com.sohu.cache.cloud.network.entity.CloudSubnet">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_subnet
+        <where>
+            <if test="credentialId != null">AND credential_id = #{credentialId}</if>
+            <if test="regionId != null and regionId != ''">AND region_id = #{regionId}</if>
+            <if test="vpcId != null and vpcId != ''">AND vpc_id = #{vpcId}</if>
+            <if test="zoneId != null and zoneId != ''">AND zone_id = #{zoneId}</if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+    <select id="countPage" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_subnet
+        <where>
+            <if test="credentialId != null">AND credential_id = #{credentialId}</if>
+            <if test="regionId != null and regionId != ''">AND region_id = #{regionId}</if>
+            <if test="vpcId != null and vpcId != ''">AND vpc_id = #{vpcId}</if>
+            <if test="zoneId != null and zoneId != ''">AND zone_id = #{zoneId}</if>
+        </where>
+    </select>
+
+    <delete id="deleteById">
+        DELETE FROM cloud_subnet WHERE id = #{id}
+    </delete>
+
+</mapper>
