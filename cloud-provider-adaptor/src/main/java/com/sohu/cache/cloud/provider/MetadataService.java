@@ -38,6 +38,17 @@ public class MetadataService {
     public MetadataService(CredentialService credentialService,
                            CloudProviderRegistry providerRegistry,
                            VmRules vmRules,
+                           CpaProperties properties,
+                           CredentialClientRegistry clientRegistry) {
+        this(credentialService, providerRegistry, vmRules, properties, Ticker.systemTicker());
+        if (clientRegistry != null) {
+            clientRegistry.addEvictionListener(this::invalidate);
+        }
+    }
+
+    public MetadataService(CredentialService credentialService,
+                           CloudProviderRegistry providerRegistry,
+                           VmRules vmRules,
                            CpaProperties properties) {
         this(credentialService, providerRegistry, vmRules, properties, Ticker.systemTicker());
     }

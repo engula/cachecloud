@@ -7,6 +7,7 @@ import lombok.ToString;
 import javax.validation.constraints.NotBlank;
 import javax.validation.constraints.NotNull;
 import javax.validation.constraints.Size;
+import java.util.Date;
 
 /**
  * 创建云凭证请求（toString 排除全部敏感字段，严禁日志打印明文密钥）
@@ -29,6 +30,7 @@ public class CreateCredentialRequest {
     private String accessKeyId;
     private String accessKeySecret;
     private String securityToken;
+    private Date tokenExpiration;
     private String roleArn;
     private String roleSessionName;
     private String externalId;

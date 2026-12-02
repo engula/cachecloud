@@ -68,6 +68,11 @@ public class MockCloudProvider implements CloudProvider {
 
     @Override
     public CallerIdentity verifyCredential(CloudCredential credential) {
+        if (credential != null && ("INVALID_VERIFY".equals(credential.getAccessKeyId())
+                || "INVALID_VERIFY".equals(credential.getAccessKeySecret()))) {
+            throw new ProviderException(CODE, "InvalidClientTokenId",
+                    "模拟云校验凭证失败：无效的 AccessKey", "mock-req-verify-fail", false);
+        }
         return new CallerIdentity("000000000000", "mock-user", "arn:aws:sts::000000000000:assumed-role/mock/mock");
     }
 

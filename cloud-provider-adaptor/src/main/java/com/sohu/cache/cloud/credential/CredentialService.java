@@ -1,12 +1,17 @@
 package com.sohu.cache.cloud.credential;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.PageResult;
+import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.credential.dao.CloudCredentialDao;
+import com.sohu.cache.cloud.credential.dto.AssumeRoleTemplateVO;
 import com.sohu.cache.cloud.credential.dto.CreateCredentialRequest;
 import com.sohu.cache.cloud.credential.dto.CreateCredentialResponse;
 import com.sohu.cache.cloud.credential.dto.CredentialVO;
+import com.sohu.cache.cloud.credential.dto.UpdateCredentialRequest;
+import com.sohu.cache.cloud.credential.dto.VerifyResultVO;
 import com.sohu.cache.cloud.credential.entity.CloudCredential;
 import com.sohu.cache.cloud.crypto.CredentialCipher;
 import com.sohu.cache.cloud.crypto.SecretFingerprint;
@@ -15,18 +20,23 @@ import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.CredentialClientRegistry;
+import com.sohu.cache.cloud.provider.ProviderException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
- * 云凭证管理服务（M1 子集：RUNTIME_IDENTITY 与 AK_SK 创建/查询/删除/解密/种子初始化；STS_TOKEN 与 ASSUME_ROLE 在 M4 补齐）
+ * 云凭证全生命周期管理服务（AK_SK / STS_TOKEN / ASSUME_ROLE / RUNTIME_IDENTITY）：
+ * 负责参数矩阵校验、创建/更新实时校验、AES-GCM 加密、指纹查重、STS 过期守卫、脱敏视图、缓存驱逐与全量审计。
  */
 @Service
 public class CredentialService {
@@ -34,6 +44,19 @@ public class CredentialService {
     private static final Logger log = LoggerFactory.getLogger(CredentialService.class);
     private static final String RESOURCE_CREDENTIAL = "CREDENTIAL";
     public static final String LOCAL_DOCKER_CREDENTIAL_NAME = "local-docker";
+    public static final String DEFAULT_ROLE_SESSION_NAME = "cachecloud-provider-adaptor";
+
+    private static final Pattern AWS_ROLE_ARN_PATTERN =
+            Pattern.compile("^arn:aws(-[a-z0-9]+)?:iam::\\d{12}:role/.+$");
+    private static final Pattern ALIYUN_ROLE_ARN_PATTERN =
+            Pattern.compile("^acs:ram::\\d+:role/.+$");
+    private static final Pattern MOCK_ROLE_ARN_PATTERN =
+            Pattern.compile("^arn:mock:.+$");
+
+    private static final String EXTERNAL_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    private static final int EXTERNAL_ID_LENGTH = 16;
+    private static final int MIN_ROLE_DURATION_SECONDS = 900;
+    private static final int MAX_ROLE_DURATION_SECONDS = 43200;
 
     private final CloudCredentialDao credentialDao;
     private final CloudProviderRegistry providerRegistry;
@@ -41,7 +64,11 @@ public class CredentialService {
     private final SecretFingerprint fingerprint;
     private final AuditLogService auditLogService;
     private final CredentialClientRegistry clientRegistry;
+    private final AssumeRoleTemplateService assumeRoleTemplateService;
+    private final CpaProperties properties;
     private final Clock clock;
+    private final SecureRandom secureRandom = new SecureRandom();
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
     public CredentialService(CloudCredentialDao credentialDao,
@@ -49,8 +76,11 @@ public class CredentialService {
                              CredentialCipher cipher,
                              SecretFingerprint fingerprint,
                              AuditLogService auditLogService,
-                             CredentialClientRegistry clientRegistry) {
-        this(credentialDao, providerRegistry, cipher, fingerprint, auditLogService, clientRegistry, Clock.systemUTC());
+                             CredentialClientRegistry clientRegistry,
+                             AssumeRoleTemplateService assumeRoleTemplateService,
+                             CpaProperties properties) {
+        this(credentialDao, providerRegistry, cipher, fingerprint, auditLogService,
+                clientRegistry, assumeRoleTemplateService, properties, Clock.systemUTC());
     }
 
     public CredentialService(CloudCredentialDao credentialDao,
@@ -60,13 +90,28 @@ public class CredentialService {
                              AuditLogService auditLogService,
                              CredentialClientRegistry clientRegistry,
                              Clock clock) {
+        this(credentialDao, providerRegistry, cipher, fingerprint, auditLogService,
+                clientRegistry, new AssumeRoleTemplateService(), new CpaProperties(), clock);
+    }
+
+    public CredentialService(CloudCredentialDao credentialDao,
+                             CloudProviderRegistry providerRegistry,
+                             CredentialCipher cipher,
+                             SecretFingerprint fingerprint,
+                             AuditLogService auditLogService,
+                             CredentialClientRegistry clientRegistry,
+                             AssumeRoleTemplateService assumeRoleTemplateService,
+                             CpaProperties properties,
+                             Clock clock) {
         this.credentialDao = credentialDao;
         this.providerRegistry = providerRegistry;
         this.cipher = cipher;
         this.fingerprint = fingerprint;
         this.auditLogService = auditLogService;
         this.clientRegistry = clientRegistry;
-        this.clock = clock;
+        this.assumeRoleTemplateService = assumeRoleTemplateService;
+        this.properties = properties == null ? new CpaProperties() : properties;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
     public CreateCredentialResponse create(CreateCredentialRequest req,
@@ -75,25 +120,24 @@ public class CredentialService {
                                            String clientIp) {
         String providerCode = req.getProviderCode() == null ? null : req.getProviderCode().trim();
         CloudProvider provider = providerRegistry.get(providerCode);
-        validateForCreate(req, provider);
+
+        ResolvedCredential resolved = resolveAndValidateForCreate(req, provider);
 
         if (credentialDao.selectByName(req.getName().trim()) != null) {
             throw new CpaException(ErrorCode.CONFLICT, "凭证名称已存在: " + req.getName());
         }
 
-        String discriminator = discriminatorOf(req);
-        String fp = fingerprint.of(providerCode, req.getAuthType().name(), discriminator);
+        String fp = fingerprint.of(providerCode, resolved.authType.name(), resolved.discriminator);
         if (credentialDao.selectByFingerprint(providerCode, fp) != null) {
             throw new CpaException(ErrorCode.CONFLICT, "相同身份的云凭证已存在，禁止重复创建");
         }
 
-        com.sohu.cache.cloud.provider.model.CloudCredential plainDto = toPlainDto(req, providerCode);
         String identityArn = null;
         Integer verifyOk = null;
         Date verifyTime = null;
         String verifyMessage = null;
         if (verify) {
-            CallerIdentity identity = provider.verifyCredential(plainDto);
+            CallerIdentity identity = provider.verifyCredential(resolved.plainDto);
             identityArn = identity == null ? null : identity.getArn();
             verifyOk = 1;
             verifyTime = Date.from(clock.instant());
@@ -103,12 +147,23 @@ public class CredentialService {
         CloudCredential entity = new CloudCredential();
         entity.setName(req.getName().trim());
         entity.setProviderCode(providerCode);
-        entity.setAuthType(req.getAuthType().name());
-        entity.setBaseSource(req.getAuthType() == CredentialAuthType.RUNTIME_IDENTITY ? "RUNTIME" : "STORED");
-        if (req.getAuthType() == CredentialAuthType.AK_SK) {
-            entity.setAccessKeyId(cipher.encrypt(req.getAccessKeyId().trim()));
-            entity.setAccessKeySecret(cipher.encrypt(req.getAccessKeySecret().trim()));
+        entity.setAuthType(resolved.authType.name());
+        entity.setBaseSource(resolved.baseSource);
+        if (!isBlank(resolved.plainDto.getAccessKeyId())) {
+            entity.setAccessKeyId(cipher.encrypt(resolved.plainDto.getAccessKeyId()));
         }
+        if (!isBlank(resolved.plainDto.getAccessKeySecret())) {
+            entity.setAccessKeySecret(cipher.encrypt(resolved.plainDto.getAccessKeySecret()));
+        }
+        if (!isBlank(resolved.plainDto.getSecurityToken())) {
+            entity.setSecurityToken(cipher.encrypt(resolved.plainDto.getSecurityToken()));
+        }
+        entity.setTokenExpiration(resolved.plainDto.getTokenExpiration());
+        entity.setRoleArn(resolved.plainDto.getRoleArn());
+        entity.setRoleSessionName(resolved.plainDto.getRoleSessionName());
+        entity.setExternalId(resolved.plainDto.getExternalId());
+        entity.setRoleSessionDurationSeconds(resolved.plainDto.getRoleSessionDurationSeconds());
+        entity.setSessionPolicyJson(resolved.plainDto.getSessionPolicyJson());
         entity.setSecretFingerprint(fp);
         entity.setAccountAlias(req.getAccountAlias());
         entity.setIdentityArn(identityArn);
@@ -120,15 +175,168 @@ public class CredentialService {
 
         credentialDao.insert(entity);
 
-        String maskedDetail = "name=" + entity.getName()
-                + " provider=" + entity.getProviderCode()
-                + " authType=" + entity.getAuthType()
-                + (req.getAuthType() == CredentialAuthType.AK_SK
-                ? " ak=" + CredentialMasker.maskAccessKey(req.getAccessKeyId().trim()) : "");
         auditLogService.log(clientKey, "CREATE", RESOURCE_CREDENTIAL,
-                String.valueOf(entity.getId()), maskedDetail, clientIp);
+                String.valueOf(entity.getId()), buildMaskedAuditDetail(entity, resolved.plainDto), clientIp);
 
-        return new CreateCredentialResponse(entity.getId(), null);
+        return new CreateCredentialResponse(entity.getId(), resolved.generatedExternalId);
+    }
+
+    public void update(Long id,
+                       UpdateCredentialRequest req,
+                       boolean verify,
+                       String clientKey,
+                       String clientIp) {
+        CloudCredential existing = requireEntity(id);
+        CloudProvider provider = providerRegistry.get(existing.getProviderCode());
+        CredentialAuthType authType = CredentialAuthType.valueOf(existing.getAuthType());
+
+        String targetName = isBlank(req.getName()) ? existing.getName() : req.getName().trim();
+        if (!targetName.equals(existing.getName())) {
+            CloudCredential dupName = credentialDao.selectByName(targetName);
+            if (dupName != null && !dupName.getId().equals(id)) {
+                throw new CpaException(ErrorCode.CONFLICT, "凭证名称已存在: " + targetName);
+            }
+        }
+
+        // 合并现有密文（传 null 表示保持不变）
+        String existingAk = existing.getAccessKeyId() == null ? null : cipher.decrypt(existing.getAccessKeyId());
+        String existingSk = existing.getAccessKeySecret() == null ? null : cipher.decrypt(existing.getAccessKeySecret());
+        String existingSts = existing.getSecurityToken() == null ? null : cipher.decrypt(existing.getSecurityToken());
+
+        String baseSource = isBlank(req.getBaseSource()) ? existing.getBaseSource() : req.getBaseSource().trim().toUpperCase();
+        String ak = req.getAccessKeyId() != null ? trimToNull(req.getAccessKeyId()) : existingAk;
+        String sk = req.getAccessKeySecret() != null ? trimToNull(req.getAccessKeySecret()) : existingSk;
+        String sts = req.getSecurityToken() != null ? trimToNull(req.getSecurityToken()) : existingSts;
+        Date tokenExp = req.getTokenExpiration() != null ? req.getTokenExpiration() : existing.getTokenExpiration();
+        String roleArn = req.getRoleArn() != null ? trimToNull(req.getRoleArn()) : existing.getRoleArn();
+        String roleSessionName = req.getRoleSessionName() != null ? trimToNull(req.getRoleSessionName()) : existing.getRoleSessionName();
+        String externalId = req.getExternalId() != null ? trimToNull(req.getExternalId()) : existing.getExternalId();
+        Integer duration = req.getRoleSessionDurationSeconds() != null
+                ? req.getRoleSessionDurationSeconds() : existing.getRoleSessionDurationSeconds();
+        String sessionPolicy = req.getSessionPolicy() != null ? trimToNull(req.getSessionPolicy()) : existing.getSessionPolicyJson();
+
+        if (authType == CredentialAuthType.ASSUME_ROLE && "RUNTIME".equals(baseSource)) {
+            if (req.getAccessKeyId() == null) {
+                ak = null;
+            }
+            if (req.getAccessKeySecret() == null) {
+                sk = null;
+            }
+        }
+
+        ResolvedCredential resolved = validateAndBuild(provider, authType, baseSource,
+                ak, sk, sts, tokenExp, roleArn, roleSessionName, externalId, duration, sessionPolicy, false);
+
+        String fp = fingerprint.of(existing.getProviderCode(), authType.name(), resolved.discriminator);
+        CloudCredential dupFp = credentialDao.selectByFingerprint(existing.getProviderCode(), fp);
+        if (dupFp != null && !dupFp.getId().equals(id)) {
+            throw new CpaException(ErrorCode.CONFLICT, "相同身份的云凭证已存在，无法更新为重复身份");
+        }
+
+        String identityArn = existing.getIdentityArn();
+        Integer verifyOk = existing.getLastVerifyOk();
+        Date verifyTime = existing.getLastVerifyTime();
+        String verifyMessage = existing.getLastVerifyMessage();
+        if (verify) {
+            CallerIdentity identity = provider.verifyCredential(resolved.plainDto);
+            identityArn = identity == null ? null : identity.getArn();
+            verifyOk = 1;
+            verifyTime = Date.from(clock.instant());
+            verifyMessage = "校验成功";
+        }
+
+        CloudCredential update = new CloudCredential();
+        update.setId(id);
+        update.setName(targetName);
+        update.setBaseSource(resolved.baseSource);
+        if (req.getAccessKeyId() != null) {
+            update.setAccessKeyId(ak == null ? "" : cipher.encrypt(ak));
+        }
+        if (req.getAccessKeySecret() != null) {
+            update.setAccessKeySecret(sk == null ? "" : cipher.encrypt(sk));
+        }
+        if (req.getSecurityToken() != null) {
+            update.setSecurityToken(sts == null ? "" : cipher.encrypt(sts));
+        }
+        if (req.getTokenExpiration() != null) {
+            update.setTokenExpiration(tokenExp);
+        }
+        if (req.getRoleArn() != null) {
+            update.setRoleArn(resolved.plainDto.getRoleArn());
+        }
+        if (req.getRoleSessionName() != null) {
+            update.setRoleSessionName(resolved.plainDto.getRoleSessionName());
+        }
+        if (req.getExternalId() != null) {
+            update.setExternalId(resolved.plainDto.getExternalId());
+        }
+        if (req.getRoleSessionDurationSeconds() != null) {
+            update.setRoleSessionDurationSeconds(resolved.plainDto.getRoleSessionDurationSeconds());
+        }
+        if (req.getSessionPolicy() != null) {
+            update.setSessionPolicyJson(resolved.plainDto.getSessionPolicyJson());
+        }
+        update.setSecretFingerprint(fp);
+        if (req.getAccountAlias() != null) {
+            update.setAccountAlias(req.getAccountAlias());
+        }
+        if (req.getExtraJson() != null) {
+            update.setExtraJson(req.getExtraJson());
+        }
+        if (req.getStatus() != null) {
+            if (req.getStatus() != 0 && req.getStatus() != 1) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "status 仅允许 0(停用) 或 1(启用)");
+            }
+            update.setStatus(req.getStatus());
+        }
+        if (verify) {
+            update.setIdentityArn(identityArn);
+            update.setLastVerifyTime(verifyTime);
+            update.setLastVerifyOk(verifyOk);
+            update.setLastVerifyMessage(verifyMessage);
+        }
+
+        credentialDao.updateSelective(update);
+        clientRegistry.evict(id);
+
+        auditLogService.log(clientKey, "UPDATE", RESOURCE_CREDENTIAL,
+                String.valueOf(id), buildMaskedAuditDetail(existing, resolved.plainDto), clientIp);
+    }
+
+    public VerifyResultVO verify(Long id, String clientKey, String clientIp) {
+        CloudCredential entity = requireEntity(id);
+        com.sohu.cache.cloud.provider.model.CloudCredential dto = loadDto(id);
+        CloudProvider provider = providerRegistry.get(entity.getProviderCode());
+        Date now = Date.from(clock.instant());
+        try {
+            CallerIdentity identity = provider.verifyCredential(dto);
+            String arn = identity == null ? null : identity.getArn();
+            credentialDao.updateVerifyResult(id, arn, now, 1, "校验成功");
+            auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
+                    "ok=true identity=" + CredentialMasker.maskArn(arn), clientIp);
+            return new VerifyResultVO(true, identity, "校验成功");
+        } catch (ProviderException ex) {
+            String msg = truncateMessage(ex.getProviderMessage() != null ? ex.getProviderMessage() : ex.getMessage());
+            credentialDao.updateVerifyResult(id, entity.getIdentityArn(), now, 0, msg);
+            auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
+                    "ok=false code=" + ex.getProviderErrorCode(), clientIp);
+            throw ex;
+        }
+    }
+
+    public void reset(Long id, String clientKey, String clientIp) {
+        CloudCredential entity = requireEntity(id);
+        clientRegistry.evict(id);
+        auditLogService.log(clientKey, "RESET", RESOURCE_CREDENTIAL, String.valueOf(id),
+                "evicted cached clients name=" + entity.getName(), clientIp);
+    }
+
+    public AssumeRoleTemplateVO assumeRoleTemplate(Long id, String clientKey, String clientIp) {
+        CloudCredential entity = requireEntity(id);
+        AssumeRoleTemplateVO template = assumeRoleTemplateService.generate(entity);
+        auditLogService.log(clientKey, "VIEW", RESOURCE_CREDENTIAL, String.valueOf(id),
+                "assume-role-template role=" + CredentialMasker.maskArn(entity.getRoleArn()), clientIp);
+        return template;
     }
 
     public PageResult<CredentialVO> page(String providerCode,
@@ -177,24 +385,50 @@ public class CredentialService {
     }
 
     /**
-     * 唯一允许解密凭证的入口：仅供内部服务发起云 API 调用前构造内存态 DTO
+     * 唯一允许解密凭证的入口：仅供内部服务发起云 API 调用前构造内存态 DTO（执行 STS_TOKEN 已过期守卫）
      */
     public com.sohu.cache.cloud.provider.model.CloudCredential loadDto(Long id) {
+        return loadDtoInternal(id, false);
+    }
+
+    /**
+     * 创建类写操作专用入口：额外拒绝临近过期（剩余不足 tokenExpiryWarnMinutes）的 STS_TOKEN
+     */
+    public com.sohu.cache.cloud.provider.model.CloudCredential loadDtoForWrite(Long id) {
+        return loadDtoInternal(id, true);
+    }
+
+    private com.sohu.cache.cloud.provider.model.CloudCredential loadDtoInternal(Long id, boolean checkExpiringSoon) {
         CloudCredential entity = requireEntity(id);
         if (entity.getStatus() != null && entity.getStatus() == 0) {
             throw new CpaException(ErrorCode.CONFLICT, "凭证已停用: " + entity.getName());
         }
+        CredentialAuthType authType = CredentialAuthType.valueOf(entity.getAuthType());
+        if (authType == CredentialAuthType.STS_TOKEN) {
+            Instant now = clock.instant();
+            Date exp = entity.getTokenExpiration();
+            if (exp == null || !exp.toInstant().isAfter(now)) {
+                throw new CpaException(ErrorCode.CREDENTIAL_EXPIRED,
+                        "STS 临时凭证已过期，请通过 PUT /v1/credentials/" + id + " 刷新令牌");
+            }
+            int warnMinutes = Math.max(1, properties.getCredential().getTokenExpiryWarnMinutes());
+            if (checkExpiringSoon && !exp.toInstant().isAfter(now.plusSeconds(warnMinutes * 60L))) {
+                throw new CpaException(ErrorCode.CREDENTIAL_EXPIRING,
+                        "STS 临时凭证即将过期（剩余不足 " + warnMinutes + " 分钟），请刷新令牌后再创建资源");
+            }
+        }
+
         com.sohu.cache.cloud.provider.model.CloudCredential dto = new com.sohu.cache.cloud.provider.model.CloudCredential();
         dto.setId(entity.getId());
         dto.setProviderCode(entity.getProviderCode());
-        dto.setAuthType(CredentialAuthType.valueOf(entity.getAuthType()));
-        if (entity.getAccessKeyId() != null) {
+        dto.setAuthType(authType);
+        if (!isBlank(entity.getAccessKeyId())) {
             dto.setAccessKeyId(cipher.decrypt(entity.getAccessKeyId()));
         }
-        if (entity.getAccessKeySecret() != null) {
+        if (!isBlank(entity.getAccessKeySecret())) {
             dto.setAccessKeySecret(cipher.decrypt(entity.getAccessKeySecret()));
         }
-        if (entity.getSecurityToken() != null) {
+        if (!isBlank(entity.getSecurityToken())) {
             dto.setSecurityToken(cipher.decrypt(entity.getSecurityToken()));
         }
         dto.setTokenExpiration(entity.getTokenExpiration());
@@ -243,47 +477,176 @@ public class CredentialService {
         return entity;
     }
 
-    private void validateForCreate(CreateCredentialRequest req, CloudProvider provider) {
-        CredentialAuthType authType = req.getAuthType();
+    private ResolvedCredential resolveAndValidateForCreate(CreateCredentialRequest req, CloudProvider provider) {
+        return validateAndBuild(provider, req.getAuthType(), req.getBaseSource(),
+                trimToNull(req.getAccessKeyId()), trimToNull(req.getAccessKeySecret()),
+                trimToNull(req.getSecurityToken()), req.getTokenExpiration(),
+                trimToNull(req.getRoleArn()), trimToNull(req.getRoleSessionName()),
+                trimToNull(req.getExternalId()), req.getRoleSessionDurationSeconds(),
+                trimToNull(req.getSessionPolicy()), true);
+    }
+
+    private ResolvedCredential validateAndBuild(CloudProvider provider,
+                                                CredentialAuthType authType,
+                                                String rawBaseSource,
+                                                String ak,
+                                                String sk,
+                                                String stsToken,
+                                                Date tokenExpiration,
+                                                String roleArn,
+                                                String roleSessionName,
+                                                String externalId,
+                                                Integer durationSeconds,
+                                                String sessionPolicy,
+                                                boolean generateExternalIdIfAbsent) {
         if (provider.supportedAuthTypes() == null || !provider.supportedAuthTypes().contains(authType)) {
             throw new CpaException(ErrorCode.INVALID_PARAM,
                     "云厂商 " + provider.code() + " 不支持认证类型 " + authType);
         }
+
+        com.sohu.cache.cloud.provider.model.CloudCredential dto = new com.sohu.cache.cloud.provider.model.CloudCredential();
+        dto.setProviderCode(provider.code());
+        dto.setAuthType(authType);
+
+        String baseSource;
+        String discriminator;
+        String generatedExternalId = null;
+
         if (authType == CredentialAuthType.AK_SK) {
-            if (isBlank(req.getAccessKeyId()) || isBlank(req.getAccessKeySecret())) {
+            if (isBlank(ak) || isBlank(sk)) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证必须填写 accessKeyId 和 accessKeySecret");
             }
-            if (!isBlank(req.getSecurityToken()) || !isBlank(req.getRoleArn()) || !isBlank(req.getExternalId())) {
-                throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证不允许携带 securityToken/roleArn/externalId");
+            if (!isBlank(stsToken) || tokenExpiration != null || !isBlank(roleArn) || !isBlank(externalId)) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证不允许携带 securityToken/tokenExpiration/roleArn/externalId");
             }
+            baseSource = "STORED";
+            discriminator = ak;
+            dto.setAccessKeyId(ak);
+            dto.setAccessKeySecret(sk);
+        } else if (authType == CredentialAuthType.STS_TOKEN) {
+            if (isBlank(ak) || isBlank(sk) || isBlank(stsToken) || tokenExpiration == null) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "STS_TOKEN 凭证必须填写 accessKeyId、accessKeySecret、securityToken 和 tokenExpiration");
+            }
+            if (!tokenExpiration.toInstant().isAfter(clock.instant())) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "STS_TOKEN 的 tokenExpiration 必须晚于当前时间");
+            }
+            if (!isBlank(roleArn)) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "STS_TOKEN 凭证不允许携带 roleArn");
+            }
+            baseSource = "STORED";
+            discriminator = ak;
+            dto.setAccessKeyId(ak);
+            dto.setAccessKeySecret(sk);
+            dto.setSecurityToken(stsToken);
+            dto.setTokenExpiration(tokenExpiration);
+        } else if (authType == CredentialAuthType.ASSUME_ROLE) {
+            if (!isBlank(stsToken) || tokenExpiration != null) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "ASSUME_ROLE 凭证不允许携带 securityToken 或 tokenExpiration");
+            }
+            if (isBlank(roleArn)) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "ASSUME_ROLE 凭证必须填写 roleArn");
+            }
+            validateRoleArnFormat(provider.code(), roleArn);
+
+            baseSource = isBlank(rawBaseSource) ? "STORED" : rawBaseSource.trim().toUpperCase();
+            if (!"STORED".equals(baseSource) && !"RUNTIME".equals(baseSource)) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "baseSource 仅支持 STORED 或 RUNTIME");
+            }
+            if ("RUNTIME".equals(baseSource) && "aliyun".equalsIgnoreCase(provider.code())) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "阿里云 ASSUME_ROLE 暂不支持 baseSource=RUNTIME，请使用 baseSource=STORED");
+            }
+            if ("STORED".equals(baseSource)) {
+                if (isBlank(ak) || isBlank(sk)) {
+                    throw new CpaException(ErrorCode.INVALID_PARAM, "baseSource=STORED 时必须填写基础 accessKeyId 和 accessKeySecret");
+                }
+                dto.setAccessKeyId(ak);
+                dto.setAccessKeySecret(sk);
+            } else {
+                if (!isBlank(ak) || !isBlank(sk)) {
+                    throw new CpaException(ErrorCode.INVALID_PARAM, "baseSource=RUNTIME 时不允许传入 accessKeyId 或 accessKeySecret");
+                }
+            }
+
+            String resolvedExternalId = externalId;
+            if (isBlank(resolvedExternalId) && generateExternalIdIfAbsent) {
+                resolvedExternalId = generateRandomExternalId();
+                generatedExternalId = resolvedExternalId;
+            }
+            String resolvedSessionName = isBlank(roleSessionName) ? DEFAULT_ROLE_SESSION_NAME : roleSessionName;
+            int resolvedDuration = durationSeconds != null
+                    ? durationSeconds
+                    : properties.getCredential().getDefaultRoleDurationSeconds();
+            if (resolvedDuration < MIN_ROLE_DURATION_SECONDS || resolvedDuration > MAX_ROLE_DURATION_SECONDS) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "roleSessionDurationSeconds 必须在 " + MIN_ROLE_DURATION_SECONDS + " 至 " + MAX_ROLE_DURATION_SECONDS + " 秒之间");
+            }
+            if (!isBlank(sessionPolicy)) {
+                validateSessionPolicyJson(sessionPolicy);
+            }
+
+            discriminator = roleArn;
+            dto.setRoleArn(roleArn);
+            dto.setRoleSessionName(resolvedSessionName);
+            dto.setExternalId(resolvedExternalId);
+            dto.setRoleSessionDurationSeconds(resolvedDuration);
+            dto.setSessionPolicyJson(sessionPolicy);
+            dto.setBaseFromRuntime("RUNTIME".equals(baseSource));
         } else if (authType == CredentialAuthType.RUNTIME_IDENTITY) {
-            if (!isBlank(req.getAccessKeyId()) || !isBlank(req.getAccessKeySecret())
-                    || !isBlank(req.getSecurityToken()) || !isBlank(req.getRoleArn())
-                    || !isBlank(req.getExternalId()) || !isBlank(req.getRoleSessionName())
-                    || req.getRoleSessionDurationSeconds() != null || !isBlank(req.getSessionPolicy())) {
+            if (!isBlank(ak) || !isBlank(sk) || !isBlank(stsToken) || tokenExpiration != null
+                    || !isBlank(roleArn) || !isBlank(externalId) || !isBlank(roleSessionName)
+                    || durationSeconds != null || !isBlank(sessionPolicy)) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "RUNTIME_IDENTITY 凭证不允许传入任何密钥或角色字段");
             }
+            baseSource = "RUNTIME";
+            discriminator = "runtime";
+            dto.setBaseFromRuntime(true);
         } else {
-            throw new CpaException(ErrorCode.INVALID_PARAM, "当前阶段暂不支持认证类型 " + authType + "（将在 M4 启用）");
+            throw new CpaException(ErrorCode.INVALID_PARAM, "不支持的认证类型: " + authType);
+        }
+
+        return new ResolvedCredential(authType, baseSource, discriminator, generatedExternalId, dto);
+    }
+
+    private void validateRoleArnFormat(String providerCode, String roleArn) {
+        if ("aws".equalsIgnoreCase(providerCode)) {
+            if (!AWS_ROLE_ARN_PATTERN.matcher(roleArn).matches()) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "AWS roleArn 格式无效，示例: arn:aws:iam::123456789012:role/cachecloud-provider");
+            }
+        } else if ("aliyun".equalsIgnoreCase(providerCode)) {
+            if (!ALIYUN_ROLE_ARN_PATTERN.matcher(roleArn).matches()) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "阿里云 roleArn 格式无效，示例: acs:ram::1234567890123456:role/cachecloud-provider");
+            }
+        } else {
+            boolean matchesAny = AWS_ROLE_ARN_PATTERN.matcher(roleArn).matches()
+                    || ALIYUN_ROLE_ARN_PATTERN.matcher(roleArn).matches()
+                    || MOCK_ROLE_ARN_PATTERN.matcher(roleArn).matches();
+            if (!matchesAny) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "roleArn 格式无效: " + roleArn);
+            }
         }
     }
 
-    private String discriminatorOf(CreateCredentialRequest req) {
-        if (req.getAuthType() == CredentialAuthType.AK_SK) {
-            return req.getAccessKeyId().trim();
+    private void validateSessionPolicyJson(String sessionPolicy) {
+        try {
+            if (!objectMapper.readTree(sessionPolicy).isObject()) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "sessionPolicy 必须是合法的 JSON 对象");
+            }
+        } catch (CpaException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "sessionPolicy JSON 解析失败: " + ex.getMessage());
         }
-        return "runtime";
     }
 
-    private com.sohu.cache.cloud.provider.model.CloudCredential toPlainDto(CreateCredentialRequest req, String providerCode) {
-        com.sohu.cache.cloud.provider.model.CloudCredential dto = new com.sohu.cache.cloud.provider.model.CloudCredential();
-        dto.setProviderCode(providerCode);
-        dto.setAuthType(req.getAuthType());
-        if (req.getAuthType() == CredentialAuthType.AK_SK) {
-            dto.setAccessKeyId(req.getAccessKeyId().trim());
-            dto.setAccessKeySecret(req.getAccessKeySecret().trim());
+    private String generateRandomExternalId() {
+        StringBuilder sb = new StringBuilder(EXTERNAL_ID_LENGTH);
+        for (int i = 0; i < EXTERNAL_ID_LENGTH; i++) {
+            sb.append(EXTERNAL_ID_ALPHABET.charAt(secureRandom.nextInt(EXTERNAL_ID_ALPHABET.length())));
         }
-        return dto;
+        return sb.toString();
     }
 
     private CredentialVO toMaskedVo(CloudCredential entity) {
@@ -293,7 +656,7 @@ public class CredentialService {
         vo.setProviderCode(entity.getProviderCode());
         vo.setAuthType(entity.getAuthType());
         vo.setBaseSource(entity.getBaseSource());
-        if (entity.getAccessKeyId() != null) {
+        if (!isBlank(entity.getAccessKeyId())) {
             String plainAk = cipher.decrypt(entity.getAccessKeyId());
             vo.setAccessKeyIdMasked(CredentialMasker.maskAccessKey(plainAk));
         }
@@ -302,7 +665,7 @@ public class CredentialService {
         vo.setRoleSessionName(entity.getRoleSessionName());
         vo.setRoleSessionDurationSeconds(entity.getRoleSessionDurationSeconds());
         vo.setTokenExpiration(entity.getTokenExpiration());
-        vo.setExpiresSoon(false);
+        vo.setExpiresSoon(isExpiringSoon(entity));
         vo.setAccountAlias(entity.getAccountAlias());
         vo.setIdentityArn(CredentialMasker.maskArn(entity.getIdentityArn()));
         vo.setLastVerifyTime(entity.getLastVerifyTime());
@@ -314,7 +677,66 @@ public class CredentialService {
         return vo;
     }
 
+    private boolean isExpiringSoon(CloudCredential entity) {
+        if (!CredentialAuthType.STS_TOKEN.name().equals(entity.getAuthType()) || entity.getTokenExpiration() == null) {
+            return false;
+        }
+        int warnMinutes = Math.max(1, properties.getCredential().getTokenExpiryWarnMinutes());
+        Instant threshold = clock.instant().plusSeconds(warnMinutes * 60L);
+        return !entity.getTokenExpiration().toInstant().isAfter(threshold);
+    }
+
+    private String buildMaskedAuditDetail(CloudCredential entity,
+                                          com.sohu.cache.cloud.provider.model.CloudCredential plainDto) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("name=").append(entity.getName())
+                .append(" provider=").append(entity.getProviderCode())
+                .append(" authType=").append(entity.getAuthType());
+        if (!isBlank(plainDto.getAccessKeyId())) {
+            sb.append(" ak=").append(CredentialMasker.maskAccessKey(plainDto.getAccessKeyId()));
+        }
+        if (!isBlank(plainDto.getRoleArn())) {
+            sb.append(" role=").append(CredentialMasker.maskArn(plainDto.getRoleArn()));
+        }
+        return sb.toString();
+    }
+
+    private static String truncateMessage(String msg) {
+        if (msg == null) {
+            return null;
+        }
+        return msg.length() <= 512 ? msg : msg.substring(0, 512);
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
     private static boolean isBlank(String value) {
         return value == null || value.trim().isEmpty();
+    }
+
+    private static final class ResolvedCredential {
+        private final CredentialAuthType authType;
+        private final String baseSource;
+        private final String discriminator;
+        private final String generatedExternalId;
+        private final com.sohu.cache.cloud.provider.model.CloudCredential plainDto;
+
+        private ResolvedCredential(CredentialAuthType authType,
+                                   String baseSource,
+                                   String discriminator,
+                                   String generatedExternalId,
+                                   com.sohu.cache.cloud.provider.model.CloudCredential plainDto) {
+            this.authType = authType;
+            this.baseSource = baseSource;
+            this.discriminator = discriminator;
+            this.generatedExternalId = generatedExternalId;
+            this.plainDto = plainDto;
+        }
     }
 }

@@ -4,9 +4,12 @@ import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.PageResult;
 import com.sohu.cache.cloud.credential.dao.CloudCredentialDao;
+import com.sohu.cache.cloud.credential.dto.AssumeRoleTemplateVO;
 import com.sohu.cache.cloud.credential.dto.CreateCredentialRequest;
 import com.sohu.cache.cloud.credential.dto.CreateCredentialResponse;
 import com.sohu.cache.cloud.credential.dto.CredentialVO;
+import com.sohu.cache.cloud.credential.dto.UpdateCredentialRequest;
+import com.sohu.cache.cloud.credential.dto.VerifyResultVO;
 import com.sohu.cache.cloud.credential.entity.CloudCredential;
 import com.sohu.cache.cloud.crypto.AesGcmCredentialCipher;
 import com.sohu.cache.cloud.crypto.CredentialCipher;
@@ -29,6 +32,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -303,5 +307,163 @@ public class CredentialServiceTest {
         assertThat(CredentialMasker.maskAccessKey("SHORT")).isEqualTo("****");
         assertThat(CredentialMasker.maskExternalId("abcdef1234")).isEqualTo("****1234");
         assertThat(CredentialMasker.maskExternalId("abc")).isEqualTo("****");
+    }
+
+    @Test
+    public void createsAndEnforcesExpiryGuardsForStsToken() {
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.code()).thenReturn("mock");
+        when(provider.verifyCredential(any())).thenReturn(
+                new CallerIdentity("112233445566", "sts-u", "arn:aws:sts::112233445566:assumed-role/r/s"));
+        when(credentialDao.insert(any(CloudCredential.class))).thenAnswer(inv -> {
+            ((CloudCredential) inv.getArgument(0)).setId(21L);
+            return 1;
+        });
+
+        // 过期时间早于当前时间 -> 400
+        CreateCredentialRequest expiredReq = new CreateCredentialRequest();
+        expiredReq.setName("sts-past");
+        expiredReq.setProviderCode("mock");
+        expiredReq.setAuthType(CredentialAuthType.STS_TOKEN);
+        expiredReq.setAccessKeyId("UNITTESTSTSKEY00001");
+        expiredReq.setAccessKeySecret("unit-test-sts-secret");
+        expiredReq.setSecurityToken("unit-test-session-token");
+        expiredReq.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419100L)));
+        assertThatThrownBy(() -> service.create(expiredReq, false, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        // 合法 STS_TOKEN 创建成功并加密 securityToken
+        CreateCredentialRequest validSts = new CreateCredentialRequest();
+        validSts.setName("sts-valid");
+        validSts.setProviderCode("mock");
+        validSts.setAuthType(CredentialAuthType.STS_TOKEN);
+        validSts.setAccessKeyId("UNITTESTSTSKEY00001");
+        validSts.setAccessKeySecret("unit-test-sts-secret");
+        validSts.setSecurityToken("unit-test-session-token");
+        validSts.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419200L + 3600L)));
+
+        CreateCredentialResponse resp = service.create(validSts, true, "c", "127.0.0.1");
+        assertThat(resp.getId()).isEqualTo(21L);
+        ArgumentCaptor<CloudCredential> cap = ArgumentCaptor.forClass(CloudCredential.class);
+        verify(credentialDao).insert(cap.capture());
+        assertThat(cap.getValue().getSecurityToken()).startsWith("v1:").doesNotContain("unit-test-session-token");
+
+        // 已过期 STS_TOKEN -> loadDto 抛 409 CREDENTIAL_EXPIRED
+        CloudCredential expiredEntity = new CloudCredential();
+        expiredEntity.setId(22L);
+        expiredEntity.setName("sts-exp");
+        expiredEntity.setProviderCode("mock");
+        expiredEntity.setAuthType("STS_TOKEN");
+        expiredEntity.setStatus(1);
+        expiredEntity.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419199L)));
+        when(credentialDao.selectById(22L)).thenReturn(expiredEntity);
+        assertThatThrownBy(() -> service.loadDto(22L))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CREDENTIAL_EXPIRED);
+
+        // 临近过期（10 分钟后过期，小于默认 15 分钟阈值）-> loadDto 允许读，loadDtoForWrite 抛 409 CREDENTIAL_EXPIRING，VO expiresSoon=true
+        CloudCredential soonEntity = new CloudCredential();
+        soonEntity.setId(23L);
+        soonEntity.setName("sts-soon");
+        soonEntity.setProviderCode("mock");
+        soonEntity.setAuthType("STS_TOKEN");
+        soonEntity.setStatus(1);
+        soonEntity.setAccessKeyId(cipher.encrypt("UNITTESTSTSKEY00002"));
+        soonEntity.setAccessKeySecret(cipher.encrypt("unit-test-sts-secret"));
+        soonEntity.setSecurityToken(cipher.encrypt("unit-test-token"));
+        soonEntity.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419200L + 600L)));
+        when(credentialDao.selectById(23L)).thenReturn(soonEntity);
+
+        assertThat(service.get(23L, "c", "127.0.0.1").isExpiresSoon()).isTrue();
+        assertThat(service.loadDto(23L).getSecurityToken()).isEqualTo("unit-test-token");
+        assertThatThrownBy(() -> service.loadDtoForWrite(23L))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CREDENTIAL_EXPIRING);
+    }
+
+    @Test
+    public void createsAssumeRoleWithGeneratedExternalIdDefaultsAndRejectsAliyunRuntimeBase() {
+        when(providerRegistry.get("aws")).thenReturn(provider);
+        when(provider.code()).thenReturn("aws");
+        when(provider.verifyCredential(any())).thenReturn(
+                new CallerIdentity("112233445566", "role-u", "arn:aws:sts::112233445566:assumed-role/cpa/session"));
+        when(credentialDao.insert(any(CloudCredential.class))).thenAnswer(inv -> {
+            ((CloudCredential) inv.getArgument(0)).setId(31L);
+            return 1;
+        });
+
+        CreateCredentialRequest awsRole = new CreateCredentialRequest();
+        awsRole.setName("aws-cross-acct");
+        awsRole.setProviderCode("aws");
+        awsRole.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        awsRole.setBaseSource("RUNTIME");
+        awsRole.setRoleArn("arn:aws:iam::112233445566:role/cachecloud-provider");
+
+        CreateCredentialResponse resp = service.create(awsRole, true, "c", "127.0.0.1");
+        assertThat(resp.getId()).isEqualTo(31L);
+        assertThat(resp.getExternalId()).hasSize(16);
+
+        ArgumentCaptor<CloudCredential> savedCap = ArgumentCaptor.forClass(CloudCredential.class);
+        verify(credentialDao).insert(savedCap.capture());
+        assertThat(savedCap.getValue().getRoleSessionName()).isEqualTo(CredentialService.DEFAULT_ROLE_SESSION_NAME);
+        assertThat(savedCap.getValue().getRoleSessionDurationSeconds()).isEqualTo(3600);
+        assertThat(savedCap.getValue().getBaseSource()).isEqualTo("RUNTIME");
+
+        // 阿里云 ASSUME_ROLE 禁止 baseSource=RUNTIME -> 400
+        CloudProvider aliyunProvider = org.mockito.Mockito.mock(CloudProvider.class);
+        when(aliyunProvider.code()).thenReturn("aliyun");
+        when(aliyunProvider.supportedAuthTypes()).thenReturn(Arrays.asList(CredentialAuthType.values()));
+        when(providerRegistry.get("aliyun")).thenReturn(aliyunProvider);
+
+        CreateCredentialRequest aliRuntime = new CreateCredentialRequest();
+        aliRuntime.setName("ali-bad");
+        aliRuntime.setProviderCode("aliyun");
+        aliRuntime.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        aliRuntime.setBaseSource("RUNTIME");
+        aliRuntime.setRoleArn("acs:ram::1234567890123456:role/cachecloud-provider");
+        assertThatThrownBy(() -> service.create(aliRuntime, false, "c", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+    }
+
+    @Test
+    public void updatesPreservingNullSecretsVerifiesResetsAndGeneratesTemplate() {
+        CloudCredential existing = new CloudCredential();
+        existing.setId(40L);
+        existing.setName("role-orig");
+        existing.setProviderCode("aws");
+        existing.setAuthType("ASSUME_ROLE");
+        existing.setBaseSource("STORED");
+        existing.setAccessKeyId(cipher.encrypt("UNITTESTBASEAK0001"));
+        existing.setAccessKeySecret(cipher.encrypt("unit-test-base-sk"));
+        existing.setRoleArn("arn:aws:iam::112233445566:role/cachecloud-provider");
+        existing.setExternalId("ext1234567890abc");
+        existing.setRoleSessionName("cachecloud-provider-adaptor");
+        existing.setRoleSessionDurationSeconds(3600);
+        existing.setStatus(1);
+
+        when(credentialDao.selectById(40L)).thenReturn(existing);
+        when(providerRegistry.get("aws")).thenReturn(provider);
+        when(provider.code()).thenReturn("aws");
+        when(provider.verifyCredential(any())).thenReturn(
+                new CallerIdentity("112233445566", "u", "arn:aws:sts::112233445566:assumed-role/cachecloud-provider/s"));
+
+        UpdateCredentialRequest upd = new UpdateCredentialRequest();
+        upd.setAccountAlias("prod-aws");
+        service.update(40L, upd, true, "cachecloud-web", "127.0.0.1");
+        verify(credentialDao).updateSelective(any(CloudCredential.class));
+        verify(clientRegistry).evict(40L);
+
+        VerifyResultVO vr = service.verify(40L, "cachecloud-web", "127.0.0.1");
+        assertThat(vr.isOk()).isTrue();
+        assertThat(vr.getIdentity().getAccountId()).isEqualTo("112233445566");
+        verify(credentialDao).updateVerifyResult(eq(40L), anyString(), any(Date.class), eq(1), anyString());
+
+        service.reset(40L, "cachecloud-web", "127.0.0.1");
+        verify(auditLogService).log(eq("cachecloud-web"), eq("RESET"), eq("CREDENTIAL"), eq("40"), anyString(), eq("127.0.0.1"));
+
+        AssumeRoleTemplateVO tpl = service.assumeRoleTemplate(40L, "cachecloud-web", "127.0.0.1");
+        assertThat(tpl.getExternalId()).isEqualTo("ext1234567890abc");
     }
 }

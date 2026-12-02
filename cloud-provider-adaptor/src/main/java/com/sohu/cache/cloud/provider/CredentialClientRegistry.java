@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -25,6 +27,13 @@ public class CredentialClientRegistry {
     private static final Logger log = LoggerFactory.getLogger(CredentialClientRegistry.class);
 
     private final Map<Long, CredentialSlot> slots = new ConcurrentHashMap<Long, CredentialSlot>();
+    private final List<Consumer<Long>> evictionListeners = new CopyOnWriteArrayList<Consumer<Long>>();
+
+    public void addEvictionListener(Consumer<Long> listener) {
+        if (listener != null) {
+            evictionListeners.add(listener);
+        }
+    }
 
     public static String cacheKeyOf(CloudCredential credential) {
         String raw = safe(credential.getAuthType())
@@ -77,15 +86,21 @@ public class CredentialClientRegistry {
             return;
         }
         CredentialSlot slot = slots.remove(credentialId);
-        if (slot == null) {
-            return;
+        if (slot != null) {
+            List<AutoCloseable> toClose = new ArrayList<AutoCloseable>();
+            synchronized (slot) {
+                collectCloseables(slot, toClose);
+                slot.instances.clear();
+            }
+            closeQuietly(toClose);
         }
-        List<AutoCloseable> toClose = new ArrayList<AutoCloseable>();
-        synchronized (slot) {
-            collectCloseables(slot, toClose);
-            slot.instances.clear();
+        for (Consumer<Long> listener : evictionListeners) {
+            try {
+                listener.accept(credentialId);
+            } catch (Exception ex) {
+                log.warn("触发凭证驱逐回调失败: credentialId={}, reason={}", credentialId, ex.getMessage());
+            }
         }
-        closeQuietly(toClose);
     }
 
     @PreDestroy
