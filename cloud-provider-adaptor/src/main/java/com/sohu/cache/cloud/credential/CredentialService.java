@@ -198,10 +198,10 @@ public class CredentialService {
             }
         }
 
-        // 合并现有密文（传 null 表示保持不变）
-        String existingAk = existing.getAccessKeyId() == null ? null : cipher.decrypt(existing.getAccessKeyId());
-        String existingSk = existing.getAccessKeySecret() == null ? null : cipher.decrypt(existing.getAccessKeySecret());
-        String existingSts = existing.getSecurityToken() == null ? null : cipher.decrypt(existing.getSecurityToken());
+        // 合并现有密文（传 null 表示保持不变；传空串或切换为 RUNTIME 时清空为 NULL）
+        String existingAk = isBlank(existing.getAccessKeyId()) ? null : cipher.decrypt(existing.getAccessKeyId());
+        String existingSk = isBlank(existing.getAccessKeySecret()) ? null : cipher.decrypt(existing.getAccessKeySecret());
+        String existingSts = isBlank(existing.getSecurityToken()) ? null : cipher.decrypt(existing.getSecurityToken());
 
         String baseSource = isBlank(req.getBaseSource()) ? existing.getBaseSource() : req.getBaseSource().trim().toUpperCase();
         String ak = req.getAccessKeyId() != null ? trimToNull(req.getAccessKeyId()) : existingAk;
@@ -245,58 +245,44 @@ public class CredentialService {
             verifyMessage = "校验成功";
         }
 
-        CloudCredential update = new CloudCredential();
-        update.setId(id);
-        update.setName(targetName);
-        update.setBaseSource(resolved.baseSource);
-        if (req.getAccessKeyId() != null) {
-            update.setAccessKeyId(ak == null ? "" : cipher.encrypt(ak));
-        }
-        if (req.getAccessKeySecret() != null) {
-            update.setAccessKeySecret(sk == null ? "" : cipher.encrypt(sk));
-        }
-        if (req.getSecurityToken() != null) {
-            update.setSecurityToken(sts == null ? "" : cipher.encrypt(sts));
-        }
-        if (req.getTokenExpiration() != null) {
-            update.setTokenExpiration(tokenExp);
-        }
-        if (req.getRoleArn() != null) {
-            update.setRoleArn(resolved.plainDto.getRoleArn());
-        }
-        if (req.getRoleSessionName() != null) {
-            update.setRoleSessionName(resolved.plainDto.getRoleSessionName());
-        }
-        if (req.getExternalId() != null) {
-            update.setExternalId(resolved.plainDto.getExternalId());
-        }
-        if (req.getRoleSessionDurationSeconds() != null) {
-            update.setRoleSessionDurationSeconds(resolved.plainDto.getRoleSessionDurationSeconds());
-        }
-        if (req.getSessionPolicy() != null) {
-            update.setSessionPolicyJson(resolved.plainDto.getSessionPolicyJson());
-        }
-        update.setSecretFingerprint(fp);
-        if (req.getAccountAlias() != null) {
-            update.setAccountAlias(req.getAccountAlias());
-        }
-        if (req.getExtraJson() != null) {
-            update.setExtraJson(req.getExtraJson());
-        }
+        Integer targetStatus = existing.getStatus();
         if (req.getStatus() != null) {
             if (req.getStatus() != 0 && req.getStatus() != 1) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "status 仅允许 0(停用) 或 1(启用)");
             }
-            update.setStatus(req.getStatus());
-        }
-        if (verify) {
-            update.setIdentityArn(identityArn);
-            update.setLastVerifyTime(verifyTime);
-            update.setLastVerifyOk(verifyOk);
-            update.setLastVerifyMessage(verifyMessage);
+            targetStatus = req.getStatus();
         }
 
-        credentialDao.updateSelective(update);
+        // 构造完整合并后的实体执行单条原子 UPDATE，确保清空或 STORED->RUNTIME 切换时密文列落库为 NULL 而非空串或残留旧值
+        CloudCredential update = new CloudCredential();
+        update.setId(id);
+        update.setName(targetName);
+        update.setBaseSource(resolved.baseSource);
+        String finalAk = resolved.plainDto.getAccessKeyId();
+        String finalSk = resolved.plainDto.getAccessKeySecret();
+        String finalSts = resolved.plainDto.getSecurityToken();
+        update.setAccessKeyId(isBlank(finalAk) ? null
+                : (req.getAccessKeyId() == null && finalAk.equals(existingAk) ? existing.getAccessKeyId() : cipher.encrypt(finalAk)));
+        update.setAccessKeySecret(isBlank(finalSk) ? null
+                : (req.getAccessKeySecret() == null && finalSk.equals(existingSk) ? existing.getAccessKeySecret() : cipher.encrypt(finalSk)));
+        update.setSecurityToken(isBlank(finalSts) ? null
+                : (req.getSecurityToken() == null && finalSts.equals(existingSts) ? existing.getSecurityToken() : cipher.encrypt(finalSts)));
+        update.setTokenExpiration(resolved.plainDto.getTokenExpiration());
+        update.setRoleArn(resolved.plainDto.getRoleArn());
+        update.setRoleSessionName(resolved.plainDto.getRoleSessionName());
+        update.setExternalId(resolved.plainDto.getExternalId());
+        update.setRoleSessionDurationSeconds(resolved.plainDto.getRoleSessionDurationSeconds());
+        update.setSessionPolicyJson(resolved.plainDto.getSessionPolicyJson());
+        update.setSecretFingerprint(fp);
+        update.setAccountAlias(req.getAccountAlias() != null ? req.getAccountAlias() : existing.getAccountAlias());
+        update.setExtraJson(req.getExtraJson() != null ? req.getExtraJson() : existing.getExtraJson());
+        update.setStatus(targetStatus);
+        update.setIdentityArn(identityArn);
+        update.setLastVerifyTime(verifyTime);
+        update.setLastVerifyOk(verifyOk);
+        update.setLastVerifyMessage(verifyMessage);
+
+        credentialDao.updateById(update);
         clientRegistry.evict(id);
 
         auditLogService.log(clientKey, "UPDATE", RESOURCE_CREDENTIAL,

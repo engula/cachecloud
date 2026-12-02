@@ -51,6 +51,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -140,7 +141,7 @@ public class VmService {
                     slot.subnet.getZoneId(), slot.subnet.getSubnetId()));
         }
         Double monthly = computeProjectedMonthlyCost(launch);
-        return new EstimateVmResponse(launch.spec, assignments, monthly);
+        return new EstimateVmResponse(launch.spec, assignments, monthly, launch.warnings);
     }
 
     public OperationVO create(CreateVmRequest req, String createdBy) {
@@ -210,7 +211,9 @@ public class VmService {
                     // 2. 逐组调用云厂商 runInstances；若后续分组失败，保留已创建的实例行并清理未创建的空行
                     List<Long> createdVmIds = new ArrayList<Long>(allVmIds.size());
                     List<String> createdInstanceIds = new ArrayList<String>(allVmIds.size());
+                    int groupIdx = 0;
                     for (LaunchGroup group : groups.values()) {
+                        groupIdx++;
                         RunVmRequest runReq = new RunVmRequest();
                         runReq.setRegionId(launch.regionId);
                         runReq.setZoneId(group.zoneId);
@@ -242,7 +245,8 @@ public class VmService {
                         }
                         runReq.setTags(tags);
 
-                        String clientToken = "cpa-op-" + op.getId() + "-" + group.zoneId + "-" + group.placementRole;
+                        // 每组（zoneId, subnetId, placementRole）携带独立序号 groupIdx，避免同可用区多子网 clientToken 碰撞且严格 <= 64 字符
+                        String clientToken = buildGroupClientToken(op.getId(), groupIdx, group.zoneId, group.placementRole);
                         List<String> instanceIds;
                         try {
                             instanceIds = launch.provider.runInstances(launch.credential, runReq, clientToken);
@@ -589,8 +593,12 @@ public class VmService {
         String vpcId = req.getVpcId().trim();
 
         // 0. 同 VPC 网络可达性守卫（在任何云 API 调用之前拦截跨 VPC 误操作）
+        List<String> warnings = new ArrayList<String>();
         if (networkGuard != null) {
-            networkGuard.checkTargetVpc(regionId, vpcId);
+            Optional<String> netWarn = networkGuard.checkTargetVpc(regionId, vpcId);
+            if (netWarn.isPresent()) {
+                warnings.add(netWarn.get());
+            }
         }
 
         CloudCredential cred = forCreate
@@ -724,7 +732,12 @@ public class VmService {
         }
 
         return new ResolvedLaunch(cred, provider, regionId, vpcId, resolvedSlots, spec,
-                resolvedImageId, chargeType, systemDiskGb, dataDiskGb);
+                resolvedImageId, chargeType, systemDiskGb, dataDiskGb, warnings);
+    }
+
+    private static String buildGroupClientToken(Long opId, int groupIdx, String zoneId, String placementRole) {
+        String raw = "cpa-op-" + opId + "-g" + groupIdx + "-" + zoneId + "-" + placementRole;
+        return raw.length() <= 64 ? raw : raw.substring(0, 64);
     }
 
     private Double computeProjectedMonthlyCost(ResolvedLaunch launch) {
@@ -803,9 +816,8 @@ public class VmService {
         copy.setSubnetId(!isBlank(src.getSubnetId())
                 ? src.getSubnetId()
                 : (!hasExplicitZoneSpec && defaults != null ? defaults.getSubnetId() : null));
-        copy.setInstanceType(!isBlank(src.getInstanceType())
-                ? src.getInstanceType()
-                : (defaults != null ? defaults.getInstanceType() : null));
+        // 不将默认 instanceType 预填为显式请求值，保留 null 以便 InstanceSpecSelector 按 roleScope->DEFAULT->YAML->最便宜合规 链降级
+        copy.setInstanceType(!isBlank(src.getInstanceType()) ? src.getInstanceType() : null);
         copy.setImageId(!isBlank(src.getImageId())
                 ? src.getImageId()
                 : (defaults != null ? defaults.getImageId() : null));
@@ -970,6 +982,7 @@ public class VmService {
         final String chargeType;
         final int systemDiskGb;
         final int dataDiskGb;
+        final List<String> warnings;
 
         ResolvedLaunch(CloudCredential credential,
                        CloudProvider provider,
@@ -980,7 +993,8 @@ public class VmService {
                        String resolvedImageId,
                        String chargeType,
                        int systemDiskGb,
-                       int dataDiskGb) {
+                       int dataDiskGb,
+                       List<String> warnings) {
             this.credential = credential;
             this.provider = provider;
             this.regionId = regionId;
@@ -991,6 +1005,7 @@ public class VmService {
             this.chargeType = chargeType;
             this.systemDiskGb = systemDiskGb;
             this.dataDiskGb = dataDiskGb;
+            this.warnings = warnings == null ? Collections.<String>emptyList() : warnings;
         }
     }
 }

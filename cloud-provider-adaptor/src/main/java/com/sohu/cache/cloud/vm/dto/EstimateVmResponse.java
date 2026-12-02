@@ -5,6 +5,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -18,6 +19,13 @@ public class EstimateVmResponse {
     private InstanceSpec spec;
     private List<ZoneAssignment> zoneAssignments;
     private Double projectedMonthlyCost;
+    private List<String> warnings;
+
+    public EstimateVmResponse(InstanceSpec spec,
+                              List<ZoneAssignment> zoneAssignments,
+                              Double projectedMonthlyCost) {
+        this(spec, zoneAssignments, projectedMonthlyCost, Collections.<String>emptyList());
+    }
 
     @Data
     @NoArgsConstructor

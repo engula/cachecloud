@@ -512,6 +512,74 @@ public class VmServiceTest {
         assertEquals("replica", runCap.getAllValues().get(1).getTags().get("cpa:role"));
     }
 
+    @Test
+    public void multiSubnetInSameZoneProducesDistinctClientTokensWithin64Chars() {
+        CreateVmRequest req = new CreateVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setVpcId("vpc-local");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setCount(2);
+        req.setNamePrefix("multi-sub-");
+        CreateVmRequest.ZoneSubnet zs1 = new CreateVmRequest.ZoneSubnet();
+        zs1.setZoneId("devnet-1");
+        zs1.setSubnetId("subnet-devnet-1");
+        CreateVmRequest.ZoneSubnet zs2 = new CreateVmRequest.ZoneSubnet();
+        zs2.setZoneId("devnet-1");
+        zs2.setSubnetId("subnet-devnet-1b");
+        req.setZoneSubnets(Arrays.asList(zs1, zs2));
+
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), eq("vpc-local"), isNull()))
+                .thenReturn(Arrays.asList(
+                        new Subnet("subnet-devnet-1", "vpc-local", "devnet-1", "sub-1a", "10.228.0.0/25", 100),
+                        new Subnet("subnet-devnet-1b", "vpc-local", "devnet-1", "sub-1b", "10.228.0.128/25", 100)));
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-sub-1"))
+                .thenReturn(Collections.singletonList("cid-sub-2"));
+
+        OperationVO op = vmService.create(req, "cachecloud-web");
+        assertEquals(2, op.getVmIds().size());
+
+        ArgumentCaptor<String> tokenCap = ArgumentCaptor.forClass(String.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
+        String t1 = tokenCap.getAllValues().get(0);
+        String t2 = tokenCap.getAllValues().get(1);
+        assertFalse("同可用区不同子网组的 clientToken 不得冲突: " + t1, t1.equals(t2));
+        assertTrue(t1.length() <= 64 && t2.length() <= 64);
+    }
+
+    @Test
+    public void estimateFallsBackToCheapestEligibleWhenSavedAndYamlDefaultsIneligibleAndSurfacesWarnModeWarning() {
+        // 构造 warn 模式 NetworkGuard 与返回不合格默认机型的 LaunchSettingService
+        CpaProperties warnProps = new CpaProperties();
+        warnProps.getNetwork().setEnforceMode("warn");
+        warnProps.getNetwork().getHome().setVpcId("vpc-home");
+        warnProps.getNetwork().getHome().setRegionId("local");
+        warnProps.getVm().getDefaultInstanceType().put("docker", "dev-1vcpu-2gb");
+        VmRules warnRules = new VmRules(warnProps.getVm());
+
+        LaunchSettingService ls = mock(LaunchSettingService.class);
+        com.sohu.cache.cloud.vm.dto.LaunchSettingVO staleDefault = new com.sohu.cache.cloud.vm.dto.LaunchSettingVO();
+        staleDefault.setInstanceType("dev-1vcpu-2gb"); // 低于 min-vcpu 门槛
+        when(ls.resolveEffective(1L, "docker", "local", null)).thenReturn(staleDefault);
+
+        NetworkGuard warnGuard = new NetworkGuard(warnProps, null);
+        VmService svcWithGuard = new VmService(
+                vmDao, credentialService, providerRegistry, metadataService,
+                null, null, ls,
+                new ZonePlanner(), new LaunchRequestValidator(), new InstanceSpecSelector(), null, warnGuard,
+                operationService, bootstrapService, warnRules, warnProps);
+
+        CreateVmRequest req = validCreateRequest();
+        req.setInstanceType(null); // 未显式指定机型，应走降级链选中最便宜合规机型
+
+        com.sohu.cache.cloud.vm.dto.EstimateVmResponse est = svcWithGuard.estimate(req);
+        assertEquals("dev-2vcpu-4gb", est.getSpec().getInstanceType());
+        assertFalse("warn 模式下 estimate 应返回跨 VPC 告警", est.getWarnings().isEmpty());
+        assertTrue(est.getWarnings().get(0).contains("vpc-home"));
+    }
+
     private CloudVm existingVm(Long id, String instanceId, String status, String hostPoolStatus, int managed) {
         CloudVm vm = new CloudVm();
         vm.setId(id);

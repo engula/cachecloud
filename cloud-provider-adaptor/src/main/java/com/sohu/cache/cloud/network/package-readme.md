@@ -1,16 +1,10 @@
 # `com.sohu.cache.cloud.network`
 
-Module: `cloud-provider-adaptor` · VPC and subnet persistence, sync/adoption, and async create/delete.
+VPC 与子网的持久化、云端存量同步纳管（`managed=0`）以及异步创建/删除编排（`managed=1`）。
 
-## Key classes
-| Class | Role |
-|---|---|
-| `NetworkService` | Paginated DB queries, live `syncVpcs`/`syncSubnets` (adopting unknown cloud resources with `managed=0` while preserving `managed=1` on adaptor-created rows), async `createVpc`/`deleteVpc`/`createSubnet`/`deleteSubnet` via `OperationService`, and `loadSubnetsByVpc` lookup for launch validation. |
-| `VpcController` | `/v1/vpcs` (`GET`, `POST /sync`, `POST` → 202, `DELETE /{id}` → 202). |
-| `SubnetController` | `/v1/subnets` (`GET`, `POST /sync`, `POST` → 202, `DELETE /{id}` → 202). |
-| `dao/CloudVpcDao`, `dao/CloudSubnetDao` | MyBatis DAOs backed by `mapper/CloudVpcDao.xml` and `mapper/CloudSubnetDao.xml` (`cloud_vpc`, `cloud_subnet`). |
-| `entity/CloudVpc`, `entity/CloudSubnet` | Table entities matching `sql/1.0.sql`. |
-
-## Notes
-- Adopted rows (`managed=0`) cannot be deleted via the API (`409 CONFLICT`).
-- Local Docker mode refuses `createVpc`/`createSubnet` (`409 CONFLICT`); operators adopt `vpc-local` and `subnet-devnet-*` via `POST /v1/vpcs/sync` and `POST /v1/subnets/sync`.
+## 类清单
+- `entity/CloudVpc`、`entity/CloudSubnet` — 对应 `cloud_vpc` 与 `cloud_subnet` 表。
+- `dao/CloudVpcDao`、`dao/CloudSubnetDao` — MyBatis 接口，SQL 位于 `resources/mapper/CloudVpcDao.xml` 与 `CloudSubnetDao.xml`（全部参数化 `#{}`）。
+- `dto/*` — 请求与视图对象（`VpcVO`、`SubnetVO`、`CreateVpcRequest`、`CreateSubnetRequest`、`SyncVpcRequest`、`SyncSubnetRequest`、`SyncNetworkResponse`）。
+- `NetworkService` — 分页查询、云端同步与纳管（保留已有 `managed` 标记）、CIDR 校验、联动 `NetworkGuard` 校验同 VPC、删除前校验 `managed=1` 及子网/活跃云主机引用防护（409 `CONFLICT`），并提供 `loadSubnetsByVpc` 供启动校验优先读库回落云端。
+- `VpcController`、`SubnetController` — `/v1/vpcs/**` 与 `/v1/subnets/**` REST 接口（异步创建/删除返回 HTTP 202，查询与同步返回 HTTP 200）。

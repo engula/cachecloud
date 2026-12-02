@@ -289,7 +289,7 @@ assert_status 200 "POST /v1/prices/reload"
 cpa_req PUT "/v1/launch-settings" "{\"credentialId\":$CRED_ID,\"regionId\":\"local\",\"roleScope\":\"DEFAULT\",\"instanceType\":\"dev-1vcpu-2gb\",\"imageId\":\"$IMAGE_ID\",\"zoneId\":\"devnet-1\",\"subnetId\":\"subnet-devnet-1\"}"
 assert_status 400 "PUT /v1/launch-settings below-floor -> 400"
 
-cpa_req PUT "/v1/launch-settings" "{\"credentialId\":$CRED_ID,\"regionId\":\"local\",\"roleScope\":\"DEFAULT\",\"instanceType\":\"$INSTANCE_TYPE\",\"imageId\":\"$IMAGE_ID\",\"zoneId\":\"devnet-1\",\"subnetId\":\"subnet-devnet-1\",\"systemDiskGb\":40,\"dataDiskGb\":0,\"chargeType\":\"PostPaid\"}"
+cpa_req PUT "/v1/launch-settings" "{\"credentialId\":$CRED_ID,\"regionId\":\"local\",\"roleScope\":\"DEFAULT\",\"instanceType\":\"$INSTANCE_TYPE\",\"imageId\":\"$IMAGE_ID\",\"zoneId\":\"devnet-1\",\"subnetId\":\"subnet-devnet-1\",\"systemDiskGb\":40,\"dataDiskGb\":0}"
 assert_status 200 "PUT /v1/launch-settings valid"
 
 cpa_req GET "/v1/launch-settings?credentialId=$CRED_ID&regionId=local&roleScope=DEFAULT"

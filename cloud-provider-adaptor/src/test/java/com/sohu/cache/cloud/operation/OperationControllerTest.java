@@ -115,6 +115,19 @@ public class OperationControllerTest {
         mockMvc.perform(get("/v1/operations/88").param("waitSeconds", "31"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+
+        // 重复 ids=88,88 去重后按 1 个操作立即满足 waitFor=all
+        when(operationService.listByIds(Collections.singletonList(88L))).thenReturn(Collections.singletonList(done));
+        MvcResult dupRes = mockMvc.perform(get("/v1/operations")
+                        .param("ids", "88,88")
+                        .param("waitSeconds", "30")
+                        .param("waitFor", "all"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(dupRes))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].id").value(88))
+                .andExpect(jsonPath("$.data[0].status").value("SUCCESS"));
     }
 
     @Test

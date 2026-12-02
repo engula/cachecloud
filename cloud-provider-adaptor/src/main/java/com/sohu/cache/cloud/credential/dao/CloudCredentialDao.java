@@ -15,6 +15,8 @@ public interface CloudCredentialDao {
 
     int updateSelective(CloudCredential credential);
 
+    int updateById(CloudCredential credential);
+
     CloudCredential selectById(@Param("id") Long id);
 
     CloudCredential selectByName(@Param("name") String name);

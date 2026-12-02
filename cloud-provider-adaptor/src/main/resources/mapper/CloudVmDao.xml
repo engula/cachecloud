@@ -184,6 +184,24 @@
         </where>
     </select>
 
+    <select id="countActiveByVpc" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_vm
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND vpc_id = #{vpcId}
+          AND status &lt;&gt; 'TERMINATED'
+    </select>
+
+    <select id="countActiveBySubnet" resultType="long">
+        SELECT COUNT(1)
+        FROM cloud_vm
+        WHERE provider_code = #{providerCode}
+          AND region_id = #{regionId}
+          AND subnet_id = #{subnetId}
+          AND status &lt;&gt; 'TERMINATED'
+    </select>
+
     <delete id="deleteByIds">
         DELETE FROM cloud_vm
         WHERE id IN

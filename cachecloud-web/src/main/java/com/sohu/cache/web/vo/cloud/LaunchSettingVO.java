@@ -20,6 +20,7 @@ public class LaunchSettingVO {
     private String imageId;
     private String zoneId;
     private String subnetId;
+    private CreateCloudVmRequest.ZonePlan zonePlan;
     private String zonePlanJson;
     private Integer systemDiskGb;
     private Integer dataDiskGb;

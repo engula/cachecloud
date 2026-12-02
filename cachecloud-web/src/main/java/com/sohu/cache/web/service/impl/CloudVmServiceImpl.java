@@ -524,11 +524,26 @@ public class CloudVmServiceImpl implements CloudVmService {
             }
             boolean hasMultiZonePlan = req.getZonePlan() != null
                     || (req.getZoneSubnets() != null && !req.getZoneSubnets().isEmpty());
-            if (!hasMultiZonePlan && StringUtils.isBlank(req.getZoneId()) && StringUtils.isNotBlank(eff.getZoneId())) {
-                req.setZoneId(eff.getZoneId());
-            }
-            if (!hasMultiZonePlan && StringUtils.isBlank(req.getSubnetId()) && StringUtils.isNotBlank(eff.getSubnetId())) {
-                req.setSubnetId(eff.getSubnetId());
+            boolean hasExplicitZoneSpec = hasMultiZonePlan
+                    || StringUtils.isNotBlank(req.getZoneId())
+                    || StringUtils.isNotBlank(req.getSubnetId());
+            if (!hasExplicitZoneSpec) {
+                if (eff.getZonePlan() != null) {
+                    req.setZonePlan(eff.getZonePlan());
+                } else {
+                    if (StringUtils.isNotBlank(eff.getZoneId())) {
+                        req.setZoneId(eff.getZoneId());
+                    }
+                    if (StringUtils.isNotBlank(eff.getSubnetId())) {
+                        req.setSubnetId(eff.getSubnetId());
+                    }
+                }
+            } else if (!hasMultiZonePlan && StringUtils.isBlank(req.getSubnetId()) && StringUtils.isNotBlank(eff.getSubnetId())) {
+                // 仅当未指定 zoneId 或与默认 zoneId 一致时才补齐默认 subnetId，避免跨区子网错配
+                if (StringUtils.isBlank(req.getZoneId())
+                        || (StringUtils.isNotBlank(eff.getZoneId()) && req.getZoneId().trim().equals(eff.getZoneId().trim()))) {
+                    req.setSubnetId(eff.getSubnetId());
+                }
             }
             if (req.getSystemDiskGb() == null && eff.getSystemDiskGb() != null) {
                 req.setSystemDiskGb(eff.getSystemDiskGb());

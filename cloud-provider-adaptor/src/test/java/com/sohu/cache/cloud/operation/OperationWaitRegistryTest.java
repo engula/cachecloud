@@ -5,8 +5,13 @@ import com.sohu.cache.cloud.operation.dto.OperationVO;
 import org.junit.Test;
 import org.springframework.web.context.request.async.DeferredResult;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,6 +71,65 @@ public class OperationWaitRegistryTest {
         assertThat(body.getData()).hasSize(2);
         assertThat(registry.activeWaiterCount(1L)).isEqualTo(0);
         assertThat(registry.activeWaiterCount(2L)).isEqualTo(0);
+    }
+
+    @Test
+    public void concurrentAddAndRemoveNeverDropsSurvivingWaiter() throws Exception {
+        OperationWaitRegistry registry = new OperationWaitRegistry();
+        AtomicReference<OperationVO> running = new AtomicReference<OperationVO>(op(99L, "RUNNING"));
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<DeferredResult<ApiResponse<OperationVO>>> surviving = new ArrayList<DeferredResult<ApiResponse<OperationVO>>>();
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(4);
+
+            // 2 个线程反复注册并立即完成（触发 removeEntry），2 个线程注册持久等待者
+            for (int t = 0; t < 2; t++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 200; i++) {
+                            registry.registerSingle(99L, 30, () -> op(99L, "SUCCESS"));
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            for (int t = 0; t < 2; t++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 50; i++) {
+                            DeferredResult<ApiResponse<OperationVO>> dr = registry.registerSingle(99L, 30, running::get);
+                            synchronized (surviving) {
+                                surviving.add(dr);
+                            }
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+
+            start.countDown();
+            assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(registry.activeWaiterCount(99L)).isEqualTo(100);
+
+            running.set(op(99L, "SUCCESS"));
+            registry.notifyTerminal(99L);
+
+            for (DeferredResult<ApiResponse<OperationVO>> dr : surviving) {
+                assertThat(dr.hasResult()).isTrue();
+            }
+            assertThat(registry.activeWaiterCount(99L)).isEqualTo(0);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static OperationVO op(Long id, String status) {

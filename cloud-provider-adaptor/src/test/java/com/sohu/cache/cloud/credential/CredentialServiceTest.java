@@ -452,7 +452,7 @@ public class CredentialServiceTest {
         UpdateCredentialRequest upd = new UpdateCredentialRequest();
         upd.setAccountAlias("prod-aws");
         service.update(40L, upd, true, "cachecloud-web", "127.0.0.1");
-        verify(credentialDao).updateSelective(any(CloudCredential.class));
+        verify(credentialDao).updateById(any(CloudCredential.class));
         verify(clientRegistry).evict(40L);
 
         VerifyResultVO vr = service.verify(40L, "cachecloud-web", "127.0.0.1");
@@ -465,5 +465,47 @@ public class CredentialServiceTest {
 
         AssumeRoleTemplateVO tpl = service.assumeRoleTemplate(40L, "cachecloud-web", "127.0.0.1");
         assertThat(tpl.getExternalId()).isEqualTo("ext1234567890abc");
+    }
+
+    @Test
+    public void updateSwitchAssumeRoleStoredToRuntimeClearsSecretsToNullAndSubsequentUpdateWorks() {
+        CloudCredential existing = new CloudCredential();
+        existing.setId(41L);
+        existing.setName("role-switch");
+        existing.setProviderCode("aws");
+        existing.setAuthType("ASSUME_ROLE");
+        existing.setBaseSource("STORED");
+        existing.setAccessKeyId(cipher.encrypt("UNITTESTBASEAK0009"));
+        existing.setAccessKeySecret(cipher.encrypt("unit-test-base-sk-9"));
+        existing.setRoleArn("arn:aws:iam::112233445566:role/cachecloud-provider");
+        existing.setExternalId("ext1234567890xyz");
+        existing.setRoleSessionName("cachecloud-provider-adaptor");
+        existing.setRoleSessionDurationSeconds(3600);
+        existing.setStatus(1);
+
+        when(credentialDao.selectById(41L)).thenReturn(existing);
+        when(providerRegistry.get("aws")).thenReturn(provider);
+        when(provider.code()).thenReturn("aws");
+
+        UpdateCredentialRequest toRuntime = new UpdateCredentialRequest();
+        toRuntime.setBaseSource("RUNTIME");
+        service.update(41L, toRuntime, false, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<CloudCredential> cap = ArgumentCaptor.forClass(CloudCredential.class);
+        verify(credentialDao).updateById(cap.capture());
+        CloudCredential saved = cap.getValue();
+        assertThat(saved.getBaseSource()).isEqualTo("RUNTIME");
+        assertThat(saved.getAccessKeyId()).isNull();
+        assertThat(saved.getAccessKeySecret()).isNull();
+        assertThat(saved.getSecurityToken()).isNull();
+
+        // 即使历史行存在空串密文，再次更新也不会触发密文解密异常
+        saved.setProviderCode("aws");
+        saved.setAuthType("ASSUME_ROLE");
+        saved.setAccessKeyId("");
+        when(credentialDao.selectById(41L)).thenReturn(saved);
+        UpdateCredentialRequest rename = new UpdateCredentialRequest();
+        rename.setAccountAlias("runtime-aws");
+        service.update(41L, rename, false, "cachecloud-web", "127.0.0.1");
     }
 }

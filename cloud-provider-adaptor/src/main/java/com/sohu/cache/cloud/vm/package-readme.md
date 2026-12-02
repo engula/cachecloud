@@ -6,7 +6,7 @@
 - `entity/CloudVm`、`dao/CloudVmDao` — 对应 `cloud_vm` 表，SQL 位于 `resources/mapper/CloudVmDao.xml`。
 - `entity/CloudLaunchSetting`、`dao/CloudLaunchSettingDao` — 对应 `cloud_launch_setting` 表，SQL 位于 `resources/mapper/CloudLaunchSettingDao.xml`。
 - `dto/*` — 请求与视图对象（`CreateVmRequest`、`VmVO`、`PowerActionRequest`、`DeleteVmRequest`、`HostPoolStatusRequest`、`SyncVmRequest`、`SyncVmResponse`、`EstimateVmResponse`、`LaunchSettingVO`、`LaunchSettingsBundleVO`、`SaveLaunchSettingRequest`）。
-- `InstanceSpecSelector` — 依据 `VmRules` 与 `minVcpu`/`minMemoryGb`/`preferMemoryOptimized` 选择最优合规机型的纯函数。
+- `InstanceSpecSelector` — 按 `显式请求 → roleScope 默认 → DEFAULT 默认 → YAML 默认 → 最便宜合规机型` 优先级结合 `VmRules` 选择合规机型的纯函数。
 - `ZonePlanner` — 将 `zonePlan`（主从角色跨区亲和）或显式 `zoneSubnets`/`subnetId` 展开为有序槽位 `VmPlacementSlot` 的纯函数。
 - `LaunchRequestValidator` — 合并校验创建请求（规格/镜像/子网/配额/角色）与保存运行期默认设置的强校验器。
 - `LaunchSettingService`、`LaunchSettingController` — `/v1/launch-settings` 运行期默认启动配置的实时校验保存与 `DATA/SENTINEL → DEFAULT → YAML` 合并视图。

@@ -277,14 +277,44 @@ public class LaunchRequestValidator {
                 }
             }
         }
-        if (subnetsById != null && !subnetsById.isEmpty() && !isBlank(zp.getPrimarySubnetId())) {
-            Subnet ps = resolveSubnet(subnetsById, zp.getPrimarySubnetId());
-            if (ps == null) {
-                problems.add("zonePlan.primarySubnetId 不存在: " + zp.getPrimarySubnetId());
-            } else if (!isBlank(zp.getPrimaryZoneId()) && !isBlank(ps.getZoneId())
-                    && !zp.getPrimaryZoneId().trim().equals(ps.getZoneId())) {
-                problems.add("zonePlan.primarySubnetId(" + ps.getSubnetId() + ") 所在可用区(" + ps.getZoneId()
-                        + ")与 primaryZoneId(" + zp.getPrimaryZoneId() + ")不一致");
+        if (subnetsById != null && !subnetsById.isEmpty()) {
+            if (!isBlank(zp.getPrimarySubnetId())) {
+                Subnet ps = resolveSubnet(subnetsById, zp.getPrimarySubnetId());
+                if (ps == null) {
+                    problems.add("zonePlan.primarySubnetId 不存在: " + zp.getPrimarySubnetId());
+                } else {
+                    if (!isBlank(vpcId) && !isBlank(ps.getVpcId()) && !vpcId.trim().equals(ps.getVpcId())) {
+                        problems.add("zonePlan.primarySubnetId(" + ps.getSubnetId() + ") 不属于目标 VPC " + vpcId);
+                    }
+                    if (!isBlank(zp.getPrimaryZoneId()) && !isBlank(ps.getZoneId())
+                            && !zp.getPrimaryZoneId().trim().equals(ps.getZoneId())) {
+                        problems.add("zonePlan.primarySubnetId(" + ps.getSubnetId() + ") 所在可用区(" + ps.getZoneId()
+                                + ")与 primaryZoneId(" + zp.getPrimaryZoneId() + ")不一致");
+                    }
+                }
+            }
+            if (zp.getReplicaSubnetIds() != null && !zp.getReplicaSubnetIds().isEmpty()) {
+                List<String> replicaZones = zp.getReplicaZoneIds();
+                for (int i = 0; i < zp.getReplicaSubnetIds().size(); i++) {
+                    String rSubId = zp.getReplicaSubnetIds().get(i);
+                    if (isBlank(rSubId)) {
+                        continue;
+                    }
+                    Subnet rs = resolveSubnet(subnetsById, rSubId);
+                    if (rs == null) {
+                        problems.add("zonePlan.replicaSubnetIds[" + i + "] 不存在: " + rSubId);
+                        continue;
+                    }
+                    if (!isBlank(vpcId) && !isBlank(rs.getVpcId()) && !vpcId.trim().equals(rs.getVpcId())) {
+                        problems.add("zonePlan.replicaSubnetIds[" + i + "](" + rs.getSubnetId() + ") 不属于目标 VPC " + vpcId);
+                    }
+                    if (replicaZones != null && i < replicaZones.size()
+                            && !isBlank(replicaZones.get(i)) && !isBlank(rs.getZoneId())
+                            && !replicaZones.get(i).trim().equals(rs.getZoneId())) {
+                        problems.add("zonePlan.replicaSubnetIds[" + i + "](" + rs.getSubnetId() + ") 所在可用区("
+                                + rs.getZoneId() + ")与 replicaZoneIds[" + i + "](" + replicaZones.get(i) + ")不一致");
+                    }
+                }
             }
         }
     }

@@ -55,5 +55,13 @@ public interface CloudVmDao {
                    @Param("ip") String ip,
                    @Param("hostPoolStatus") String hostPoolStatus);
 
+    long countActiveByVpc(@Param("providerCode") String providerCode,
+                          @Param("regionId") String regionId,
+                          @Param("vpcId") String vpcId);
+
+    long countActiveBySubnet(@Param("providerCode") String providerCode,
+                             @Param("regionId") String regionId,
+                             @Param("subnetId") String subnetId);
+
     int deleteByIds(@Param("ids") List<Long> ids);
 }

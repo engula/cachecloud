@@ -230,7 +230,7 @@ public class OperationPoller {
                     if (vpcDao != null && op.getResourceId() != null) {
                         CloudVpc row = vpcDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
                         if (row != null) {
-                            vpcDao.updateStatus(row.getId(), live.getStatus());
+                            vpcDao.updateStatus(row.getId(), live.getStatus() == null ? "Available" : live.getStatus());
                         }
                     }
                     operationService.markSuccess(op.getId(), null);

@@ -24,6 +24,7 @@ import com.sohu.cache.cloud.provider.model.CloudCredential;
 import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.vm.NetworkGuard;
+import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -45,6 +46,7 @@ public class NetworkService {
 
     private final CloudVpcDao vpcDao;
     private final CloudSubnetDao subnetDao;
+    private final CloudVmDao vmDao;
     private final CredentialService credentialService;
     private final CloudProviderRegistry providerRegistry;
     private final OperationService operationService;
@@ -54,12 +56,14 @@ public class NetworkService {
     @Autowired
     public NetworkService(CloudVpcDao vpcDao,
                           CloudSubnetDao subnetDao,
+                          CloudVmDao vmDao,
                           CredentialService credentialService,
                           CloudProviderRegistry providerRegistry,
                           OperationService operationService,
                           NetworkGuard networkGuard) {
         this.vpcDao = vpcDao;
         this.subnetDao = subnetDao;
+        this.vmDao = vmDao;
         this.credentialService = credentialService;
         this.providerRegistry = providerRegistry;
         this.operationService = operationService;
@@ -70,8 +74,17 @@ public class NetworkService {
                           CloudSubnetDao subnetDao,
                           CredentialService credentialService,
                           CloudProviderRegistry providerRegistry,
+                          OperationService operationService,
+                          NetworkGuard networkGuard) {
+        this(vpcDao, subnetDao, null, credentialService, providerRegistry, operationService, networkGuard);
+    }
+
+    public NetworkService(CloudVpcDao vpcDao,
+                          CloudSubnetDao subnetDao,
+                          CredentialService credentialService,
+                          CloudProviderRegistry providerRegistry,
                           OperationService operationService) {
-        this(vpcDao, subnetDao, credentialService, providerRegistry, operationService, null);
+        this(vpcDao, subnetDao, null, credentialService, providerRegistry, operationService, null);
     }
 
     public PageResult<VpcVO> listVpcs(Long credentialId, String regionId, String vpcId, int page, int size) {
@@ -194,6 +207,12 @@ public class NetworkService {
         long subnetCount = subnetDao.countByVpc(vpc.getProviderCode(), vpc.getRegionId(), vpc.getVpcId());
         if (subnetCount > 0) {
             throw new CpaException(ErrorCode.CONFLICT, "该 VPC 下仍有 " + subnetCount + " 个子网，请先删除子网");
+        }
+        if (vmDao != null) {
+            long vmCount = vmDao.countActiveByVpc(vpc.getProviderCode(), vpc.getRegionId(), vpc.getVpcId());
+            if (vmCount > 0) {
+                throw new CpaException(ErrorCode.CONFLICT, "该 VPC 下仍有 " + vmCount + " 台活跃云主机，请先销毁云主机");
+            }
         }
         CloudCredential cred = credentialService.loadDto(vpc.getCredentialId());
         CloudProvider provider = providerRegistry.get(vpc.getProviderCode());
@@ -349,6 +368,12 @@ public class NetworkService {
         }
         if (subnet.getManaged() == null || subnet.getManaged() == 0) {
             throw new CpaException(ErrorCode.CONFLICT, "该子网为仅纳管资源(managed=0)，禁止通过适配器删除");
+        }
+        if (vmDao != null) {
+            long vmCount = vmDao.countActiveBySubnet(subnet.getProviderCode(), subnet.getRegionId(), subnet.getSubnetId());
+            if (vmCount > 0) {
+                throw new CpaException(ErrorCode.CONFLICT, "该子网下仍有 " + vmCount + " 台活跃云主机，请先销毁云主机");
+            }
         }
         CloudCredential cred = credentialService.loadDto(subnet.getCredentialId());
         CloudProvider provider = providerRegistry.get(subnet.getProviderCode());

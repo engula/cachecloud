@@ -22,6 +22,8 @@ import com.sohu.cache.web.vo.cloud.CloudVmRowVO;
 import com.sohu.cache.web.vo.cloud.CloudVmVO;
 import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
 import com.sohu.cache.web.vo.cloud.EstimateVmResult;
+import com.sohu.cache.web.vo.cloud.LaunchSettingVO;
+import com.sohu.cache.web.vo.cloud.LaunchSettingsBundleVO;
 import com.sohu.cache.web.vo.cloud.ProvisionPreview;
 import org.junit.Before;
 import org.junit.Test;
@@ -439,6 +441,64 @@ public class CloudVmServiceImplTest {
         CloudDeployPlanVO plan = service.planDeploy(req);
         assertTrue(plan.getShortfalls().isEmpty());
         assertEquals(4, plan.getDeployInfoList().size()); // 1 对主从 + 3 个哨兵
+    }
+
+    @Test
+    public void previewAppliesSavedZonePlanAndDoesNotOverwriteSubnetAcrossZones() {
+        CloudCredentialVO cred = new CloudCredentialVO();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        when(client.getCredential(1L)).thenReturn(cred);
+
+        // 场景 1：保存的 launch-settings 包含 zonePlan 且请求未显式指定可用区 -> 复制 zonePlan，不注入 YAML zoneId
+        LaunchSettingVO effWithPlan = new LaunchSettingVO();
+        effWithPlan.setInstanceType("dev-2vcpu-4gb");
+        effWithPlan.setImageId("cpa-dev-vm:ubuntu-22.04");
+        CreateCloudVmRequest.ZonePlan savedPlan = new CreateCloudVmRequest.ZonePlan();
+        savedPlan.setPrimaryZoneId("devnet-1");
+        savedPlan.setPrimarySubnetId("subnet-devnet-1");
+        savedPlan.setReplicaZoneIds(Collections.singletonList("devnet-2"));
+        savedPlan.setReplicaSubnetIds(Collections.singletonList("subnet-devnet-2"));
+        effWithPlan.setZonePlan(savedPlan);
+        LaunchSettingsBundleVO bundle1 = new LaunchSettingsBundleVO();
+        bundle1.setEffective(effWithPlan);
+        when(client.getLaunchSettings(1L, "local", "DEFAULT")).thenReturn(bundle1);
+
+        EstimateVmResult est = new EstimateVmResult();
+        est.setSpec(new CloudInstanceSpecVO());
+        when(client.estimate(any(CreateCloudVmRequest.class))).thenReturn(est);
+
+        CreateCloudVmRequest req1 = new CreateCloudVmRequest();
+        req1.setCredentialId(1L);
+        req1.setRegionId("local");
+        req1.setVpcId("vpc-local");
+        service.preview(req1);
+
+        ArgumentCaptor<CreateCloudVmRequest> cap1 = ArgumentCaptor.forClass(CreateCloudVmRequest.class);
+        verify(client).estimate(cap1.capture());
+        assertNotNull("应继承保存的 zonePlan", cap1.getValue().getZonePlan());
+        assertEquals("devnet-1", cap1.getValue().getZonePlan().getPrimaryZoneId());
+        assertEquals(null, cap1.getValue().getZoneId());
+
+        // 场景 2：调用方显式指定 zoneId=devnet-2 但未传 subnetId -> 不得填入 devnet-1 的默认 subnetId
+        LaunchSettingVO effSingle = new LaunchSettingVO();
+        effSingle.setZoneId("devnet-1");
+        effSingle.setSubnetId("subnet-devnet-1");
+        LaunchSettingsBundleVO bundle2 = new LaunchSettingsBundleVO();
+        bundle2.setEffective(effSingle);
+        when(client.getLaunchSettings(1L, "local", "DEFAULT")).thenReturn(bundle2);
+
+        CreateCloudVmRequest req2 = new CreateCloudVmRequest();
+        req2.setCredentialId(1L);
+        req2.setRegionId("local");
+        req2.setVpcId("vpc-local");
+        req2.setZoneId("devnet-2");
+        service.preview(req2);
+
+        ArgumentCaptor<CreateCloudVmRequest> cap2 = ArgumentCaptor.forClass(CreateCloudVmRequest.class);
+        verify(client, org.mockito.Mockito.times(2)).estimate(cap2.capture());
+        assertEquals("devnet-2", cap2.getAllValues().get(1).getZoneId());
+        assertEquals(null, cap2.getAllValues().get(1).getSubnetId());
     }
 
     private MachineMemStatInfo memStat(String ip, String rack, long freeMemMb, int cpu, int instNum, int useType) {

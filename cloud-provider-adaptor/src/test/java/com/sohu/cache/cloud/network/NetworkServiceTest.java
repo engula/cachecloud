@@ -20,6 +20,7 @@ import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
 import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.Vpc;
+import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -51,6 +52,8 @@ public class NetworkServiceTest {
     @Mock
     private CloudSubnetDao subnetDao;
     @Mock
+    private CloudVmDao vmDao;
+    @Mock
     private CredentialService credentialService;
     @Mock
     private CloudProviderRegistry providerRegistry;
@@ -69,7 +72,7 @@ public class NetworkServiceTest {
             ((CloudOperation) inv.getArgument(0)).setId(500L);
             return 1;
         });
-        service = new NetworkService(vpcDao, subnetDao, credentialService, providerRegistry, operationService);
+        service = new NetworkService(vpcDao, subnetDao, vmDao, credentialService, providerRegistry, operationService, null);
     }
 
     @Test
@@ -189,6 +192,42 @@ public class NetworkServiceTest {
         assertThat(delSubOp.getAction()).isEqualTo("DELETE_SUBNET");
         verify(provider).deleteSubnet(mockCred, "mock-region-1", "subnet-mock-10");
         verify(subnetDao).updateStatus(eq(5L), eq("Deleting"));
+    }
+
+    @Test
+    public void deleteVpcAndDeleteSubnetRejectWhenActiveVmsExist() {
+        CloudVpc vpc = new CloudVpc();
+        vpc.setId(7L);
+        vpc.setCredentialId(2L);
+        vpc.setProviderCode("mock");
+        vpc.setRegionId("mock-region-1");
+        vpc.setVpcId("vpc-busy");
+        vpc.setManaged(1);
+        when(vpcDao.selectById(7L)).thenReturn(vpc);
+        when(subnetDao.countByVpc("mock", "mock-region-1", "vpc-busy")).thenReturn(0L);
+        when(vmDao.countActiveByVpc("mock", "mock-region-1", "vpc-busy")).thenReturn(2L);
+
+        assertThatThrownBy(() -> service.deleteVpc(7L, "cachecloud-web"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT)
+                .hasMessageContaining("活跃云主机");
+
+        CloudSubnet sub = new CloudSubnet();
+        sub.setId(8L);
+        sub.setCredentialId(2L);
+        sub.setProviderCode("mock");
+        sub.setRegionId("mock-region-1");
+        sub.setSubnetId("subnet-busy");
+        sub.setManaged(1);
+        when(subnetDao.selectById(8L)).thenReturn(sub);
+        when(vmDao.countActiveBySubnet("mock", "mock-region-1", "subnet-busy")).thenReturn(1L);
+
+        assertThatThrownBy(() -> service.deleteSubnet(8L, "cachecloud-web"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT)
+                .hasMessageContaining("活跃云主机");
+        verify(provider, never()).deleteVpc(any(), any(), any());
+        verify(provider, never()).deleteSubnet(any(), any(), any());
     }
 
     private CloudCredential cred(Long id, String providerCode) {

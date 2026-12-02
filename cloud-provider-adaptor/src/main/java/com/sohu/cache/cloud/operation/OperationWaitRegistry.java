@@ -46,12 +46,14 @@ public class OperationWaitRegistry {
         });
 
         deferred.onTimeout(() -> {
+            removeEntry(entry);
             try {
                 deferred.setResult(ApiResponse.ok(recheckSupplier.get()));
             } catch (Exception ex) {
                 log.warn("长轮询超时回读操作失败: opId={}, reason={}", operationId, ex.getMessage());
             }
         });
+        deferred.onError(ex -> removeEntry(entry));
         deferred.onCompletion(() -> removeEntry(entry));
 
         // 1. 先注册等待者
@@ -85,12 +87,14 @@ public class OperationWaitRegistry {
         });
 
         deferred.onTimeout(() -> {
+            removeEntry(entry);
             try {
                 deferred.setResult(ApiResponse.<Object>ok(recheckSupplier.get()));
             } catch (Exception ex) {
                 log.warn("批量长轮询超时回读操作失败: opIds={}, reason={}", operationIds, ex.getMessage());
             }
         });
+        deferred.onError(ex -> removeEntry(entry));
         deferred.onCompletion(() -> removeEntry(entry));
 
         addEntry(entry);
@@ -153,19 +157,20 @@ public class OperationWaitRegistry {
 
     private void addEntry(WaitEntry entry) {
         for (Long opId : entry.watchedOpIds) {
-            waitersByOpId.computeIfAbsent(opId, k -> ConcurrentHashMap.<WaitEntry>newKeySet()).add(entry);
+            waitersByOpId.compute(opId, (k, existing) -> {
+                Set<WaitEntry> set = existing == null ? ConcurrentHashMap.<WaitEntry>newKeySet() : existing;
+                set.add(entry);
+                return set;
+            });
         }
     }
 
     private void removeEntry(WaitEntry entry) {
         for (Long opId : entry.watchedOpIds) {
-            Set<WaitEntry> set = waitersByOpId.get(opId);
-            if (set != null) {
-                set.remove(entry);
-                if (set.isEmpty()) {
-                    waitersByOpId.remove(opId, set);
-                }
-            }
+            waitersByOpId.computeIfPresent(opId, (k, existing) -> {
+                existing.remove(entry);
+                return existing.isEmpty() ? null : existing;
+            });
         }
     }
 

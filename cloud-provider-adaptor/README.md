@@ -121,7 +121,39 @@ CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-cu
 ### 6. 本地开发重置（`/v1/local/reset`，仅 `docker.enabled=true` 且 `local*` profile）
 | 方法与路径 | 说明 |
 |---|---|
-| `POST /v1/local/reset` | 清理本地 `cpa-vm-*` 容器并重置 `cloud_vm` / `cloud_operation` / `cloud_vpc` / `cloud_subnet` 测试状态 |
+| `POST /v1/local/reset` | 清理本地 `cpa-vm-*` 托管容器并将对应 `cloud_vm` 记录标记为 `TERMINATED` |
+
+### 典型响应示例
+
+```json
+// POST /v1/vms/estimate (200 OK)
+{
+  "success": true,
+  "code": "OK",
+  "message": null,
+  "data": {
+    "spec": { "instanceType": "dev-2vcpu-4gb", "cpu": 2, "memoryGb": 4, "arch": "x86_64", "eligible": true, "hourlyPrice": 0.02 },
+    "zoneAssignments": [
+      { "slotIndex": 0, "placementRole": "PRIMARY", "shardIndex": 0, "zoneId": "devnet-1", "subnetId": "subnet-devnet-1" },
+      { "slotIndex": 1, "placementRole": "REPLICA", "shardIndex": 0, "zoneId": "devnet-2", "subnetId": "subnet-devnet-2" }
+    ],
+    "projectedMonthlyCost": 29.2,
+    "warnings": []
+  },
+  "requestId": "9e88d183-4f19-4a2d-adfb-79fe11123620"
+}
+```
+
+```json
+// 跨 VPC 严格守卫拦截 (409 Conflict)
+{
+  "success": false,
+  "code": "VPC_MISMATCH",
+  "message": "目标VPC vpc-other(region local) 不是CacheCloud所在VPC vpc-local(local)...",
+  "data": { "targetVpcId": "vpc-other", "targetRegionId": "local", "homeVpcId": "vpc-local", "homeRegionId": "local", "enforceMode": "strict" },
+  "requestId": "e2844976-c31f-496e-8191-7e1877616fd8"
+}
+```
 
 ## 端口与配置
 

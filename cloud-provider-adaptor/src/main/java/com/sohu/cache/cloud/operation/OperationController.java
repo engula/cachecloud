@@ -14,7 +14,9 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.DeferredResult;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 异步操作查询与长轮询接口（§3.18）：支持单操作及批量 ids 的 DeferredResult 长轮询等待
@@ -98,21 +100,21 @@ public class OperationController {
 
     private static List<Long> parseIds(String raw) {
         String[] parts = raw.split(",");
-        List<Long> ids = new ArrayList<Long>(parts.length);
+        Set<Long> uniqueIds = new LinkedHashSet<Long>(parts.length);
         for (String part : parts) {
             String trimmed = part.trim();
             if (trimmed.isEmpty()) {
                 continue;
             }
             try {
-                ids.add(Long.valueOf(trimmed));
+                uniqueIds.add(Long.valueOf(trimmed));
             } catch (NumberFormatException ex) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "非法的 operation id: " + trimmed);
             }
         }
-        if (ids.size() > 50) {
+        if (uniqueIds.size() > 50) {
             throw new CpaException(ErrorCode.INVALID_PARAM, "单次批量查询操作数不能超过 50");
         }
-        return ids;
+        return new ArrayList<Long>(uniqueIds);
     }
 }
