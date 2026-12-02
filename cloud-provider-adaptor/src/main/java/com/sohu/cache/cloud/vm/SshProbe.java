@@ -4,7 +4,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
@@ -24,14 +23,14 @@ public class SshProbe {
         if ("mock".equalsIgnoreCase(providerCode)) {
             return true;
         }
-        if (host == null || host.trim().isEmpty() || port <= 0) {
+        if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) {
             return false;
         }
         int effectiveTimeout = Math.max(100, timeoutMs);
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host.trim(), port), effectiveTimeout);
             return true;
-        } catch (IOException ex) {
+        } catch (Exception ex) {
             log.debug("SSH 端口探测未就绪: host={}, port={}, reason={}", host, port, ex.getMessage());
             return false;
         }

@@ -3,8 +3,11 @@ package com.sohu.cache.cloud.vm;
 import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.GlobalExceptionHandler;
+import com.sohu.cache.cloud.common.PageResult;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
+import com.sohu.cache.cloud.provider.model.InstanceSpec;
 import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
+import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
 import com.sohu.cache.cloud.vm.dto.SyncVmRequest;
 import com.sohu.cache.cloud.vm.dto.SyncVmResponse;
 import com.sohu.cache.cloud.vm.dto.VmVO;
@@ -15,6 +18,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -119,5 +123,62 @@ public class VmControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.synced").value(2))
                 .andExpect(jsonPath("$.data.adopted").value(1));
+    }
+
+    @Test
+    public void estimateListGetStartRebootAndValidationReturnExpectedStatus() throws Exception {
+        InstanceSpec spec = new InstanceSpec();
+        spec.setInstanceType("dev-2vcpu-4gb");
+        EstimateVmResponse est = new EstimateVmResponse(
+                spec,
+                Collections.singletonList(new EstimateVmResponse.ZoneAssignment(0, "ANY", 0, "devnet-1", "subnet-devnet-1")),
+                null);
+        when(vmService.estimate(any(CreateVmRequest.class))).thenReturn(est);
+
+        mockMvc.perform(post("/v1/vms/estimate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"credentialId\":1,\"regionId\":\"local\",\"vpcId\":\"vpc-local\",\"subnetId\":\"subnet-devnet-1\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.spec.instanceType").value("dev-2vcpu-4gb"));
+
+        VmVO vo = new VmVO();
+        vo.setId(101L);
+        vo.setStatus("RUNNING");
+        when(vmService.page(1L, "local", null, null, null, null, null, 1, 20))
+                .thenReturn(PageResult.of(1L, 1, 20, Collections.singletonList(vo)));
+        when(vmService.get(101L, true)).thenReturn(vo);
+
+        mockMvc.perform(get("/v1/vms").param("credentialId", "1").param("regionId", "local"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1));
+
+        mockMvc.perform(get("/v1/vms/101").param("refresh", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(101));
+
+        OperationVO startOp = new OperationVO();
+        startOp.setId(701L);
+        startOp.setStatus("RUNNING");
+        when(vmService.start(eq(101L), anyString())).thenReturn(startOp);
+        mockMvc.perform(post("/v1/vms/101/start"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.id").value(701));
+
+        OperationVO rebootOp = new OperationVO();
+        rebootOp.setId(702L);
+        rebootOp.setStatus("SUCCESS");
+        when(vmService.reboot(eq(101L), eq(true), anyString())).thenReturn(rebootOp);
+        mockMvc.perform(post("/v1/vms/101/reboot")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"force\":true}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.status").value("SUCCESS"));
+
+        // 缺少必填 credentialId/regionId/vpcId 触发 @Valid 400
+        mockMvc.perform(post("/v1/vms")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
     }
 }

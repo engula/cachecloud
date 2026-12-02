@@ -1,34 +1,42 @@
 #!/usr/bin/env bash
 # 本地 Docker 模式端到端生命周期验证脚本（M2.7）
+# 用法: CPA_AK=cachecloud-web CPA_SK=<密钥> bash cloud-provider-adaptor/script/local-loop.sh
 # 覆盖：状态检查 -> 估算 -> 批量创建(2台) -> 轮询+SSH探活 -> 关机/开机(IP不变)/重启 ->
 #       主机池REGISTERED防误删(409) -> 强制销毁 -> 释放IP复用 -> sync -> reset 清理
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8081}"
 CPA_AK="${CPA_AK:-cachecloud-web}"
-CPA_SK="${CPA_SK:-local-dev-hmac-secret-change-in-prod}"
+CPA_SK="${CPA_SK:?请通过环境变量 CPA_SK 传入调用方 HMAC 密钥}"
 IMAGE_ID="${IMAGE_ID:-cpa-dev-vm:ubuntu-22.04}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-dev-2vcpu-4gb}"
 POLL_TIMEOUT_SEC="${POLL_TIMEOUT_SEC:-45}"
 
 LAST_STATUS=""
 LAST_BODY=""
+REQ_TMP=""
+cleanup() {
+  if [ -n "$REQ_TMP" ] && [ -f "$REQ_TMP" ]; then
+    rm -f "$REQ_TMP"
+  fi
+}
+trap cleanup EXIT
 
 cpa_req() {
   local method="$1"
   local path_q="$2"
   local body="${3:-}"
   local path_only="${path_q%%\?*}"
-  local ts nonce body_hash sig tmp
+  local ts nonce body_hash sig
 
   ts="$(date +%s)"
   nonce="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)"
   body_hash="$(printf '%s' "$body" | openssl dgst -sha256 -hex | awk '{print $NF}')"
   sig="$(printf '%s\n%s\n%s\n%s\n%s' "$method" "$path_only" "$ts" "$nonce" "$body_hash" | openssl dgst -sha256 -hmac "$CPA_SK" -binary | base64)"
 
-  tmp="$(mktemp)"
+  REQ_TMP="$(mktemp)"
   local args=(
-    -s -o "$tmp" -w '%{http_code}'
+    -s -o "$REQ_TMP" -w '%{http_code}'
     -X "$method"
     "$BASE_URL$path_q"
     -H "X-CPA-Access-Key: $CPA_AK"
@@ -40,15 +48,16 @@ cpa_req() {
     args+=(-H 'Content-Type: application/json' -d "$body")
   fi
   LAST_STATUS="$(curl "${args[@]}")"
-  LAST_BODY="$(cat "$tmp")"
-  rm -f "$tmp"
+  LAST_BODY="$(cat "$REQ_TMP")"
+  rm -f "$REQ_TMP"
+  REQ_TMP=""
 }
 
 assert_status() {
   local expected="$1"
   local label="$2"
   if [ "$LAST_STATUS" != "$expected" ]; then
-    echo "[FAIL] $label: expected HTTP $expected, got $LAST_STATUS; body=$LAST_BODY" >&2
+    echo "[FAIL] $label: 期望 HTTP $expected，实际 $LAST_STATUS; body=$LAST_BODY" >&2
     exit 1
   fi
 }
@@ -102,7 +111,18 @@ assert_status 200 "POST /v1/local/reset (pre-clean)"
 echo "=== 2. 查找 local-docker 凭证 ==="
 cpa_req GET "/v1/credentials?providerCode=docker"
 assert_status 200 "GET /v1/credentials?providerCode=docker"
-CRED_ID="$(json_get data.items.0.id)"
+CRED_ID="$(python3 -c '
+import json, sys
+items = json.load(sys.stdin)["data"]["items"]
+for item in items:
+    if item.get("name") == "local-docker":
+        print(item["id"])
+        sys.exit(0)
+if items:
+    print(items[0]["id"])
+    sys.exit(0)
+sys.exit(1)
+' <<< "$LAST_BODY")"
 echo "[OK] local-docker credentialId=$CRED_ID"
 
 echo "=== 3. 调用 POST /v1/vms/estimate (无副作用) ==="

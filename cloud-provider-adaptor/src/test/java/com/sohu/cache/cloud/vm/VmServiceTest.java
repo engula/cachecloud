@@ -327,7 +327,136 @@ public class VmServiceTest {
         assertEquals("REMOVED", rem.getHostPoolStatus());
         verify(vmDao).updateHostPoolStatus(30L, "REMOVED");
 
+        // REMOVED 且仍 RUNNING 允许重新 REGISTERED
+        VmVO rereg = vmService.updateHostPool(30L, "REGISTERED");
+        assertEquals("REGISTERED", rereg.getHostPoolStatus());
+
         assertInvalidParam(() -> vmService.updateHostPool(30L, "INVALID"));
+
+        // TERMINATED 不允许标记为 REGISTERED (409)
+        CloudVm terminated = existingVm(31L, "cid-31", "TERMINATED", "REMOVED", 1);
+        when(vmDao.selectById(31L)).thenReturn(terminated);
+        try {
+            vmService.updateHostPool(31L, "REGISTERED");
+            fail("expected 409 CONFLICT");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.CONFLICT, ex.getCode());
+        }
+    }
+
+    @Test
+    public void createPartialProviderReturnPreservesResultJsonClearsTargetStatusAndDeletesUnbacked() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        // 期望创建 2 台，云厂商仅返回 1 台
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-only-1"));
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("expected ProviderException");
+        } catch (ProviderException ex) {
+            assertEquals("InstanceCountMismatch", ex.getProviderErrorCode());
+        }
+
+        // 保留已创建的 101 并清空其 target_status，删除未回填的 102，并在 operation.result_json 记录保留的 101
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(101L));
+        verify(vmDao).deleteByIds(Collections.singletonList(102L));
+        ArgumentCaptor<String> resultCaptor = ArgumentCaptor.forClass(String.class);
+        verify(operationDao).updateStatus(eq(501L), eq(OperationService.STATUS_FAILED),
+                eq("InstanceCountMismatch"), anyString(), resultCaptor.capture(), any());
+        assertNotNull(resultCaptor.getValue());
+        assertTrue(resultCaptor.getValue().contains("cid-only-1"));
+        assertTrue(resultCaptor.getValue().contains("101"));
+    }
+
+    @Test
+    public void syncWithVpcFilterUpdatesExistingUkInstanceRowInsteadOfInsertingDuplicate() {
+        CloudVm existingNullVpc = existingVm(40L, "cid-shared", "RUNNING", "NOT_REGISTERED", 1);
+        existingNullVpc.setVpcId(null);
+        when(vmDao.selectByCredentialAndRegion(1L, "local"))
+                .thenReturn(Collections.singletonList(existingNullVpc));
+        when(vmDao.selectByCloudId("docker", "local", "cid-shared")).thenReturn(existingNullVpc);
+
+        VmInstance inst = new VmInstance();
+        inst.setInstanceId("cid-shared");
+        inst.setVpcId("vpc-local");
+        inst.setStatus(VmStatus.RUNNING);
+        inst.setPrivateIp("10.228.0.20");
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(inst));
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setVpcId("vpc-local");
+
+        SyncVmResponse res = vmService.sync(req);
+
+        assertEquals(1, res.getSynced());
+        assertEquals(0, res.getAdopted());
+        verify(vmDao, never()).insert(any(CloudVm.class));
+        verify(vmDao).updateSelective(any(CloudVm.class));
+    }
+
+    @Test
+    public void createDefaultsSpecWhenNullAndTrimsRegionAndVpc() {
+        CreateVmRequest req = validCreateRequest();
+        req.setInstanceType(null);
+        req.setRegionId("  local  ");
+        req.setVpcId("  vpc-local ");
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-trimmed"));
+
+        OperationVO op = vmService.create(req, "cachecloud-web");
+
+        assertEquals("local", op.getRegionId());
+        ArgumentCaptor<CloudVm> vmCaptor = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao).insert(vmCaptor.capture());
+        assertEquals("dev-2vcpu-4gb", vmCaptor.getValue().getInstanceType());
+        assertEquals("local", vmCaptor.getValue().getRegionId());
+        assertEquals("vpc-local", vmCaptor.getValue().getVpcId());
+    }
+
+    @Test
+    public void getWithRefreshAndGetByIpCoverHitAndMissingTransitions() {
+        CloudVm vm = existingVm(50L, "cid-50", "STARTING", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(50L)).thenReturn(vm);
+
+        VmInstance live = new VmInstance();
+        live.setInstanceId("cid-50");
+        live.setStatus(VmStatus.RUNNING);
+        live.setPrivateIp("10.228.0.50");
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-50"))).thenReturn(live);
+
+        VmVO refreshed = vmService.get(50L, true);
+        assertEquals("RUNNING", refreshed.getStatus());
+        assertEquals("10.228.0.50", refreshed.getPrivateIp());
+
+        // 云端消失：TERMINATING -> TERMINATED
+        CloudVm terminating = existingVm(51L, "cid-51", "TERMINATING", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(51L)).thenReturn(terminating);
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-51"))).thenReturn(null);
+        assertEquals("TERMINATED", vmService.get(51L, true).getStatus());
+
+        // 云端消失：RUNNING -> UNKNOWN
+        CloudVm runningGone = existingVm(52L, "cid-52", "RUNNING", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(52L)).thenReturn(runningGone);
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-52"))).thenReturn(null);
+        assertEquals("UNKNOWN", vmService.get(52L, true).getStatus());
+
+        // getByIp 命中与 404
+        vm.setPrivateIp("10.228.0.50");
+        when(vmDao.selectByPrivateIp("10.228.0.50")).thenReturn(vm);
+        assertEquals(Long.valueOf(50L), vmService.getByIp("10.228.0.50").getId());
+
+        when(vmDao.selectByPrivateIp("10.228.0.99")).thenReturn(null);
+        try {
+            vmService.getByIp("10.228.0.99");
+            fail("expected 404 NOT_FOUND");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.NOT_FOUND, ex.getCode());
+        }
     }
 
     private CreateVmRequest validCreateRequest() {

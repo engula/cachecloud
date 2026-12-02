@@ -1,5 +1,8 @@
 package com.sohu.cache.cloud.vm;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
@@ -7,8 +10,10 @@ import com.sohu.cache.cloud.provider.model.CloudCredential;
 import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
@@ -97,5 +102,34 @@ public class SshKeyPairServiceTest {
         assertNotNull(fp1);
         assertEquals(64, fp1.length());
         assertEquals(fp1, fp2);
+    }
+
+    @Test
+    public void evictClearsCacheAndLogsNeverContainPublicKeyBody() {
+        Logger logger = (Logger) LoggerFactory.getLogger(SshKeyPairService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            CloudCredential cred = new CloudCredential();
+            cred.setId(7L);
+            cred.setProviderCode("aws");
+
+            SshKeyPairRef expected = new SshKeyPairRef("cachecloud-web", "fp-7777", true);
+            when(awsProvider.ensureSshKeyPair(eq(cred), eq("us-east-1"), eq("cachecloud-web"), eq(TEST_PUB_KEY)))
+                    .thenReturn(expected);
+
+            service.ensure(cred, "us-east-1");
+            service.evict(7L);
+            service.ensure(cred, "us-east-1");
+
+            verify(awsProvider, times(2)).ensureSshKeyPair(eq(cred), eq("us-east-1"), eq("cachecloud-web"), eq(TEST_PUB_KEY));
+            for (ILoggingEvent event : appender.list) {
+                String msg = event.getFormattedMessage();
+                assertFalse("日志严禁包含 SSH 公钥明文", msg.contains("AAAAB3NzaC1yc2E"));
+            }
+        } finally {
+            logger.detachAppender(appender);
+        }
     }
 }

@@ -72,13 +72,15 @@ public class VmBootstrapService {
      */
     public String buildSafeRequestJson(CreateVmRequest req,
                                        InstanceSpec spec,
+                                       String resolvedRegionId,
+                                       String resolvedVpcId,
                                        String resolvedZoneId,
                                        String resolvedSubnetId) {
         Map<String, Object> safe = new LinkedHashMap<String, Object>();
         safe.put("credentialId", req.getCredentialId());
-        safe.put("regionId", req.getRegionId());
+        safe.put("regionId", resolvedRegionId);
         safe.put("zoneId", resolvedZoneId);
-        safe.put("vpcId", req.getVpcId());
+        safe.put("vpcId", resolvedVpcId);
         safe.put("subnetId", resolvedSubnetId);
         safe.put("instanceType", spec != null ? spec.getInstanceType() : req.getInstanceType());
         safe.put("imageId", req.getImageId());

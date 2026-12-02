@@ -99,7 +99,17 @@ public class OperationPoller {
     public void pollOnce() {
         List<CloudOperation> runningOps = operationDao.selectRunning(BATCH_LIMIT);
         if (runningOps == null || runningOps.isEmpty()) {
+            sshProbeStartedAt.clear();
             return;
+        }
+        if (runningOps.size() < BATCH_LIMIT) {
+            Set<Long> activeIds = new LinkedHashSet<Long>(runningOps.size());
+            for (CloudOperation op : runningOps) {
+                if (op.getId() != null) {
+                    activeIds.add(op.getId());
+                }
+            }
+            sshProbeStartedAt.keySet().retainAll(activeIds);
         }
 
         Map<GroupKey, List<CloudOperation>> vmGroups = new LinkedHashMap<GroupKey, List<CloudOperation>>();
@@ -119,14 +129,21 @@ public class OperationPoller {
 
         Instant now = clock.instant();
         for (Map.Entry<GroupKey, List<CloudOperation>> entry : vmGroups.entrySet()) {
-            pollVmGroup(entry.getKey(), entry.getValue(), now);
+            try {
+                pollVmGroup(entry.getKey(), entry.getValue(), now);
+            } catch (Exception ex) {
+                log.error("分组轮询异常，跳过本组并继续其他分组: credentialId={}, provider={}, region={}",
+                        entry.getKey().credentialId, entry.getKey().providerCode, entry.getKey().regionId, ex);
+            }
         }
     }
 
     private void pollVmGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
         CloudCredential credential;
+        CloudProvider provider;
         try {
             credential = credentialService.loadDto(groupKey.credentialId);
+            provider = providerRegistry.get(groupKey.providerCode);
         } catch (CpaException ex) {
             failGroup(ops, ex.getCode().name(), ex.getMessage());
             return;
@@ -135,8 +152,6 @@ public class OperationPoller {
             failGroup(ops, ErrorCode.CREDENTIAL_EXPIRED.name(), "STS 临时凭证已过期，无法继续轮询操作状态");
             return;
         }
-
-        CloudProvider provider = providerRegistry.get(groupKey.providerCode);
         Map<Long, List<CloudVm>> opVmsMap = new HashMap<Long, List<CloudVm>>();
         Set<String> allInstanceIds = new LinkedHashSet<String>();
         for (CloudOperation op : ops) {
@@ -218,19 +233,19 @@ public class OperationPoller {
         if (vms != null) {
             for (CloudVm vm : vms) {
                 VmInstance inst = vm.getInstanceId() != null ? providerMap.get(vm.getInstanceId()) : null;
-                if (inst != null) {
-                    syncVmFromProvider(vm, inst);
-                }
-                String effectiveStatus = inst != null && inst.getStatus() != null
-                        ? inst.getStatus().name()
-                        : vm.getStatus();
-                String effectiveIp = inst != null && inst.getPrivateIp() != null
-                        ? inst.getPrivateIp()
-                        : vm.getPrivateIp();
-                if (!VmStatus.RUNNING.name().equals(effectiveStatus)) {
+                if (inst == null) {
+                    // 必须由本轮云厂商实时返回 RUNNING 状态，禁止回退到过期 DB 状态
                     allRunning = false;
-                } else if (effectiveIp != null && !effectiveIp.isEmpty()) {
-                    privateIps.add(effectiveIp);
+                    continue;
+                }
+                syncVmFromProvider(vm, inst);
+                if (inst.getStatus() != VmStatus.RUNNING) {
+                    allRunning = false;
+                    continue;
+                }
+                String liveIp = inst.getPrivateIp();
+                if (liveIp != null && !liveIp.isEmpty()) {
+                    privateIps.add(liveIp);
                 } else if (properties.getOperation().isSshProbeEnabled()) {
                     allRunning = false;
                 }
@@ -305,6 +320,7 @@ public class OperationPoller {
             }
             sshProbeStartedAt.remove(op.getId());
             operationService.markSuccess(op.getId(), null);
+            log.info("异步操作完成: opId={}, action={}, provider={}", op.getId(), op.getAction(), op.getProviderCode());
             return;
         }
         if (vms != null) {

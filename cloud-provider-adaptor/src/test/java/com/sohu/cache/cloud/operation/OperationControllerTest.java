@@ -1,5 +1,7 @@
 package com.sohu.cache.cloud.operation;
 
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.GlobalExceptionHandler;
 import com.sohu.cache.cloud.common.PageResult;
 import com.sohu.cache.cloud.common.RequestIdFilter;
@@ -66,5 +68,29 @@ public class OperationControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(1))
                 .andExpect(jsonPath("$.data.items[0].id").value(42));
+    }
+
+    @Test
+    public void returns404OnUnknownIdAnd400OnInvalidIdsParam() throws Exception {
+        when(operationService.get(999L)).thenThrow(new CpaException(ErrorCode.NOT_FOUND, "操作记录不存在: 999"));
+
+        mockMvc.perform(get("/v1/operations/999"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+
+        mockMvc.perform(get("/v1/operations").param("ids", "1,abc"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+
+        StringBuilder tooMany = new StringBuilder();
+        for (int i = 1; i <= 51; i++) {
+            if (i > 1) {
+                tooMany.append(',');
+            }
+            tooMany.append(i);
+        }
+        mockMvc.perform(get("/v1/operations").param("ids", tooMany.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
     }
 }

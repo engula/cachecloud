@@ -43,4 +43,12 @@ public class SshProbeTest {
         assertFalse(probe.isOpen("docker", "", 22, 100));
         assertFalse(probe.isOpen("docker", null, 22, 100));
     }
+
+    @Test
+    public void isOpenReturnsFalseForOutOfRangePort() {
+        SshProbe probe = new SshProbe();
+        assertFalse(probe.isOpen("docker", "127.0.0.1", -1, 100));
+        assertFalse(probe.isOpen("docker", "127.0.0.1", 0, 100));
+        assertFalse(probe.isOpen("docker", "127.0.0.1", 70000, 100));
+    }
 }

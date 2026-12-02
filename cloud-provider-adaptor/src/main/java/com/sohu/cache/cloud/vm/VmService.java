@@ -101,13 +101,13 @@ public class VmService {
 
     public OperationVO create(CreateVmRequest req, String createdBy) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, true);
-        SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, req.getRegionId());
+        SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
         String sgId = isBlank(req.getSecurityGroupId())
-                ? bootstrapService.ensureSecurityGroup(launch.credential, req.getRegionId(),
-                req.getVpcId(), launch.subnet.getCidrBlock())
+                ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
+                launch.vpcId, launch.subnet.getCidrBlock())
                 : req.getSecurityGroupId().trim();
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
-                req, launch.spec, launch.subnet.getZoneId(), launch.subnet.getSubnetId());
+                req, launch.spec, launch.regionId, launch.vpcId, launch.subnet.getZoneId(), launch.subnet.getSubnetId());
         String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
 
         int totalDiskGb = launch.systemDiskGb + launch.dataDiskGb;
@@ -117,7 +117,7 @@ public class VmService {
                 OperationAction.CREATE_VM,
                 launch.credential.getId(),
                 launch.credential.getProviderCode(),
-                req.getRegionId(),
+                launch.regionId,
                 null,
                 null,
                 safeRequestJson,
@@ -128,14 +128,14 @@ public class VmService {
                         CloudVm vm = new CloudVm();
                         vm.setCredentialId(launch.credential.getId());
                         vm.setProviderCode(launch.credential.getProviderCode());
-                        vm.setRegionId(req.getRegionId());
+                        vm.setRegionId(launch.regionId);
                         vm.setZoneId(launch.subnet.getZoneId());
                         vm.setInstanceId(null);
                         vm.setCreateOperationId(op.getId());
                         vm.setInstanceName(namePrefix + (i + 1));
                         vm.setInstanceType(launch.spec.getInstanceType());
                         vm.setImageId(req.getImageId().trim());
-                        vm.setVpcId(req.getVpcId().trim());
+                        vm.setVpcId(launch.vpcId);
                         vm.setSubnetId(launch.subnet.getSubnetId());
                         vm.setStatus(VmStatus.PENDING.name());
                         vm.setTargetStatus(VmStatus.RUNNING.name());
@@ -153,11 +153,11 @@ public class VmService {
                     }
 
                     RunVmRequest runReq = new RunVmRequest();
-                    runReq.setRegionId(req.getRegionId());
+                    runReq.setRegionId(launch.regionId);
                     runReq.setZoneId(launch.subnet.getZoneId());
                     runReq.setInstanceType(launch.spec.getInstanceType());
                     runReq.setImageId(req.getImageId().trim());
-                    runReq.setVpcId(req.getVpcId().trim());
+                    runReq.setVpcId(launch.vpcId);
                     runReq.setSubnetId(launch.subnet.getSubnetId());
                     runReq.setSecurityGroupId(sgId);
                     runReq.setCount(launch.count);
@@ -182,21 +182,31 @@ public class VmService {
                         throw ex;
                     }
 
-                    if (instanceIds == null || instanceIds.size() < vmIds.size()) {
-                        int created = instanceIds == null ? 0 : instanceIds.size();
-                        for (int i = 0; i < created; i++) {
+                    int returned = instanceIds == null ? 0 : instanceIds.size();
+                    if (returned != vmIds.size()) {
+                        int keptCount = Math.min(returned, vmIds.size());
+                        List<Long> keptVmIds = new ArrayList<Long>(keptCount);
+                        List<String> keptInstanceIds = new ArrayList<String>(keptCount);
+                        for (int i = 0; i < keptCount; i++) {
                             CloudVm patch = new CloudVm();
                             patch.setId(vmIds.get(i));
                             patch.setInstanceId(instanceIds.get(i));
                             vmDao.updateSelective(patch);
+                            keptVmIds.add(vmIds.get(i));
+                            keptInstanceIds.add(instanceIds.get(i));
                         }
-                        List<Long> unbacked = vmIds.subList(created, vmIds.size());
-                        if (!unbacked.isEmpty()) {
-                            vmDao.deleteByIds(new ArrayList<Long>(unbacked));
+                        if (!keptVmIds.isEmpty()) {
+                            vmDao.clearTargetStatusByIds(keptVmIds);
                         }
-                        throw new ProviderException(launch.credential.getProviderCode(),
+                        if (keptCount < vmIds.size()) {
+                            List<Long> unbacked = new ArrayList<Long>(vmIds.subList(keptCount, vmIds.size()));
+                            vmDao.deleteByIds(unbacked);
+                        }
+                        String partialJson = keptVmIds.isEmpty() ? null : buildCreateResultJson(keptVmIds, keptInstanceIds);
+                        ProviderException mismatch = new ProviderException(launch.credential.getProviderCode(),
                                 "InstanceCountMismatch",
-                                "云厂商返回实例数量不足: 期望 " + vmIds.size() + "，实际 " + created);
+                                "云厂商返回实例数量不匹配: 期望 " + vmIds.size() + "，实际 " + returned);
+                        throw OperationService.partialFailure(mismatch, partialJson);
                     }
 
                     for (int i = 0; i < vmIds.size(); i++) {
@@ -300,12 +310,17 @@ public class VmService {
         int terminated = 0;
         Set<String> seenIds = new HashSet<String>();
 
+        String regionId = req.getRegionId().trim();
         for (VmInstance inst : providerInstances) {
             if (inst == null || isBlank(inst.getInstanceId())) {
                 continue;
             }
             seenIds.add(inst.getInstanceId());
             CloudVm existing = existingByInstanceId.get(inst.getInstanceId());
+            if (existing == null) {
+                // 避免受 vpcId 过滤或跨凭证同账号影响触发 uk_instance(provider_code, region_id, instance_id) 唯一键冲突
+                existing = vmDao.selectByCloudId(cred.getProviderCode(), regionId, inst.getInstanceId());
+            }
             if (existing != null) {
                 applyProviderInstance(existing, inst);
                 synced++;
@@ -313,7 +328,7 @@ public class VmService {
                 CloudVm adoptedRow = new CloudVm();
                 adoptedRow.setCredentialId(cred.getId());
                 adoptedRow.setProviderCode(cred.getProviderCode());
-                adoptedRow.setRegionId(req.getRegionId().trim());
+                adoptedRow.setRegionId(regionId);
                 adoptedRow.setZoneId(isBlank(inst.getZoneId()) ? "unknown" : inst.getZoneId());
                 adoptedRow.setInstanceId(inst.getInstanceId());
                 adoptedRow.setInstanceName(inst.getName());
@@ -514,20 +529,23 @@ public class VmService {
         CloudCredential cred = credentialService.loadDto(req.getCredentialId());
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
 
+        String regionId = req.getRegionId().trim();
+        String vpcId = req.getVpcId().trim();
+
         // 实时校验子网归属 VPC
-        List<Subnet> vpcSubnets = provider.listSubnets(cred, req.getRegionId().trim(), req.getVpcId().trim(), null);
+        List<Subnet> vpcSubnets = provider.listSubnets(cred, regionId, vpcId, null);
         Subnet matchedSubnet = matchSubnet(cred.getProviderCode(), vpcSubnets, req.getSubnetId(), req.getZoneId());
         if (matchedSubnet == null) {
             throw new CpaException(ErrorCode.INVALID_PARAM,
-                    "子网不属于指定 VPC 或不存在: vpcId=" + req.getVpcId() + ", subnetId=" + req.getSubnetId());
+                    "子网不属于指定 VPC 或不存在: vpcId=" + vpcId + ", subnetId=" + req.getSubnetId());
         }
 
         // 按目录与 VmRules 校验或选择实例规格
         List<InstanceSpec> catalog = metadataService.listInstanceSpecs(
-                cred.getId(), req.getRegionId().trim(), matchedSubnet.getZoneId());
+                cred.getId(), regionId, matchedSubnet.getZoneId());
         InstanceSpec spec = resolveSpec(cred.getProviderCode(), catalog, req.getInstanceType());
 
-        return new ResolvedLaunch(cred, provider, matchedSubnet, spec, count, chargeType, role, systemDiskGb, dataDiskGb);
+        return new ResolvedLaunch(cred, provider, regionId, vpcId, matchedSubnet, spec, count, chargeType, role, systemDiskGb, dataDiskGb);
     }
 
     private Subnet matchSubnet(String providerCode, List<Subnet> vpcSubnets, String subnetId, String zoneId) {
@@ -715,6 +733,8 @@ public class VmService {
     private static final class ResolvedLaunch {
         final CloudCredential credential;
         final CloudProvider provider;
+        final String regionId;
+        final String vpcId;
         final Subnet subnet;
         final InstanceSpec spec;
         final int count;
@@ -725,6 +745,8 @@ public class VmService {
 
         ResolvedLaunch(CloudCredential credential,
                        CloudProvider provider,
+                       String regionId,
+                       String vpcId,
                        Subnet subnet,
                        InstanceSpec spec,
                        int count,
@@ -734,6 +756,8 @@ public class VmService {
                        int dataDiskGb) {
             this.credential = credential;
             this.provider = provider;
+            this.regionId = regionId;
+            this.vpcId = vpcId;
             this.subnet = subnet;
             this.spec = spec;
             this.count = count;

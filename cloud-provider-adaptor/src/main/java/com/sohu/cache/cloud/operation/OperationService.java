@@ -2,6 +2,7 @@ package com.sohu.cache.cloud.operation;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.util.concurrent.Striped;
 import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.PageResult;
@@ -18,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 
 /**
@@ -34,6 +36,7 @@ public class OperationService {
     private final CloudOperationDao operationDao;
     private final Clock clock;
     private final ObjectMapper objectMapper;
+    private final Striped<Lock> submitLocks = Striped.lock(64);
 
     @Autowired
     public OperationService(CloudOperationDao operationDao) {
@@ -66,25 +69,31 @@ public class OperationService {
                               String safeRequestJson,
                               String createdBy,
                               Function<CloudOperation, SyncOutcome> syncPart) {
-        if (hasRunning(action.getResourceType(), resourceId, createOperationId)) {
-            throw new CpaException(ErrorCode.CONFLICT, "该资源存在进行中的操作，请等待完成后重试");
-        }
-
-        Date now = Date.from(clock.instant());
         CloudOperation op = new CloudOperation();
-        op.setCredentialId(credentialId);
-        op.setProviderCode(providerCode);
-        op.setRegionId(regionId);
-        op.setResourceType(action.getResourceType());
-        op.setResourceId(resourceId);
-        op.setAction(action.name());
-        op.setStatus(STATUS_PENDING);
-        op.setTargetStatus(action.getTargetStatus());
-        op.setRequestJson(truncate(safeRequestJson, 4096));
-        op.setCreatedBy(createdBy);
-        op.setCreateTime(now);
-        op.setUpdateTime(now);
-        operationDao.insert(op);
+        Lock lock = resolveSubmitLock(action.getResourceType(), resourceId, createOperationId);
+        lock.lock();
+        try {
+            if (hasRunning(action.getResourceType(), resourceId, createOperationId)) {
+                throw new CpaException(ErrorCode.CONFLICT, "该资源存在进行中的操作，请等待完成后重试");
+            }
+
+            Date now = Date.from(clock.instant());
+            op.setCredentialId(credentialId);
+            op.setProviderCode(providerCode);
+            op.setRegionId(regionId);
+            op.setResourceType(action.getResourceType());
+            op.setResourceId(resourceId);
+            op.setAction(action.name());
+            op.setStatus(STATUS_PENDING);
+            op.setTargetStatus(action.getTargetStatus());
+            op.setRequestJson(truncate(safeRequestJson, 4096));
+            op.setCreatedBy(createdBy);
+            op.setCreateTime(now);
+            op.setUpdateTime(now);
+            operationDao.insert(op);
+        } finally {
+            lock.unlock();
+        }
 
         try {
             SyncOutcome outcome = syncPart.apply(op);
@@ -111,11 +120,26 @@ public class OperationService {
                 vo.setVmIds(outcome.getVmIds());
             }
             return vo;
+        } catch (PartialFailureException ex) {
+            ProviderException cause = ex.getProviderException();
+            Date finishTime = Date.from(clock.instant());
+            operationDao.updateStatus(op.getId(), STATUS_FAILED,
+                    truncate(cause.getProviderErrorCode(), 64),
+                    truncate(cause.getProviderMessage(), 1024),
+                    truncate(ex.getPartialResultJson(), 4096), finishTime);
+            throw cause;
         } catch (ProviderException ex) {
             Date finishTime = Date.from(clock.instant());
             operationDao.updateStatus(op.getId(), STATUS_FAILED,
                     truncate(ex.getProviderErrorCode(), 64),
                     truncate(ex.getProviderMessage(), 1024),
+                    null, finishTime);
+            throw ex;
+        } catch (CpaException ex) {
+            Date finishTime = Date.from(clock.instant());
+            operationDao.updateStatus(op.getId(), STATUS_FAILED,
+                    ex.getCode().name(),
+                    truncate(ex.getMessage(), 1024),
                     null, finishTime);
             throw ex;
         } catch (RuntimeException ex) {
@@ -126,6 +150,22 @@ public class OperationService {
                     null, finishTime);
             throw ex;
         }
+    }
+
+    public static PartialFailureException partialFailure(ProviderException cause, String partialResultJson) {
+        return new PartialFailureException(cause, partialResultJson);
+    }
+
+    private Lock resolveSubmitLock(String resourceType, String resourceId, Long createOperationId) {
+        String key;
+        if (resourceId != null && !resourceId.isEmpty()) {
+            key = resourceType + ":" + resourceId;
+        } else if (createOperationId != null) {
+            key = resourceType + ":op:" + createOperationId;
+        } else {
+            key = resourceType + ":new";
+        }
+        return submitLocks.get(key);
     }
 
     public OperationVO get(Long id) {
@@ -279,6 +319,28 @@ public class OperationService {
 
         public String getResultJson() {
             return resultJson;
+        }
+    }
+
+    /**
+     * 携带部分成功结果快照的厂商异常包装，用于在标记 FAILED 时保留已创建资源 ID
+     */
+    public static final class PartialFailureException extends RuntimeException {
+        private final ProviderException providerException;
+        private final String partialResultJson;
+
+        public PartialFailureException(ProviderException providerException, String partialResultJson) {
+            super(providerException.getMessage(), providerException);
+            this.providerException = providerException;
+            this.partialResultJson = partialResultJson;
+        }
+
+        public ProviderException getProviderException() {
+            return providerException;
+        }
+
+        public String getPartialResultJson() {
+            return partialResultJson;
         }
     }
 }

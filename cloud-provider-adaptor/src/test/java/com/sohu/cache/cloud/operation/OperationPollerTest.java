@@ -267,6 +267,81 @@ public class OperationPollerTest {
         verify(vmDao).clearTargetStatusByIds(Collections.singletonList(61L));
     }
 
+    @Test
+    public void batchCreateDoesNotCompleteWhenRunningVmVanishesMidBatch() {
+        properties.getOperation().setSshProbeEnabled(false);
+        CloudOperation op = runningOp(701L, OperationAction.CREATE_VM, null);
+        // vm1 之前轮询已写入 DB 状态 RUNNING，但本轮已从云端消失
+        CloudVm vm1 = vmRow(71L, "c-vanished", "RUNNING", "RUNNING", 701L);
+        vm1.setPrivateIp("10.228.0.11");
+        CloudVm vm2 = vmRow(72L, "c-alive", "STARTING", "RUNNING", 701L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(701L)).thenReturn(Arrays.asList(vm1, vm2));
+        // 云端本轮仅返回 vm2，vm1 已消失
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-alive", "10.228.0.12", VmStatus.RUNNING)));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markSuccess(eq(701L), any());
+        verify(operationService).touch(701L);
+    }
+
+    @Test
+    public void failingGroupDoesNotStarveHealthyGroupInSameTick() {
+        CloudOperation brokenOp = runningOp(801L, OperationAction.START_VM, "c-broken");
+        brokenOp.setCredentialId(99L);
+        brokenOp.setProviderCode("missing-provider");
+
+        CloudOperation healthyOp = runningOp(802L, OperationAction.START_VM, "c-ok");
+        CloudVm healthyVm = vmRow(82L, "c-ok", "STARTING", "RUNNING", null);
+
+        CloudCredential cred99 = new CloudCredential();
+        cred99.setId(99L);
+        cred99.setProviderCode("missing-provider");
+        cred99.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        when(credentialService.loadDto(99L)).thenReturn(cred99);
+        when(providerRegistry.get("missing-provider"))
+                .thenThrow(new com.sohu.cache.cloud.common.CpaException(
+                        com.sohu.cache.cloud.common.ErrorCode.INVALID_PARAM, "厂商未启用"));
+
+        when(operationDao.selectRunning(50)).thenReturn(Arrays.asList(brokenOp, healthyOp));
+        when(vmDao.selectByCloudId("docker", "local", "c-ok")).thenReturn(healthyVm);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-ok", "10.228.0.12", VmStatus.RUNNING)));
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(801L), eq("INVALID_PARAM"), anyString(), isNull());
+        verify(operationService).markSuccess(eq(802L), isNull());
+    }
+
+    @Test
+    public void prunesStaleSshProbeEntriesWhenOperationLeavesRunningSet() {
+        CloudOperation op = runningOp(901L, OperationAction.CREATE_VM, "c-1");
+        CloudVm vm1 = vmRow(91L, "c-1", "PENDING", "RUNNING", 901L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(901L)).thenReturn(Collections.singletonList(vm1));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-1", "10.228.0.11", VmStatus.RUNNING)));
+        when(sshProbe.isOpen(eq("docker"), eq("10.228.0.11"), eq(22), anyInt())).thenReturn(false);
+
+        // 第 1 次记录 SSH 探测起点
+        poller.pollOnce();
+
+        // 操作在外部结束（不再出现在 selectRunning），触发清理
+        when(operationDao.selectRunning(50)).thenReturn(Collections.<CloudOperation>emptyList());
+        poller.pollOnce();
+
+        // 若之后同一 opId 重新出现，探测起点应被重置（推进 299 秒不超时）
+        clock.advanceSeconds(400);
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        poller.pollOnce();
+        verify(operationService, never()).markFailed(eq(901L), eq("TIMEOUT"), anyString(), isNull());
+    }
+
     private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {
         CloudOperation op = new CloudOperation();
         op.setId(id);
