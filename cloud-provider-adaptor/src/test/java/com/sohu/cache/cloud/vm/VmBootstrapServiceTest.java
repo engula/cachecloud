@@ -102,4 +102,15 @@ public class VmBootstrapServiceTest {
         }
         assertTrue(count == 1);
     }
+
+    @Test
+    public void renderUserDataBase64ReturnsNullForDockerAndCloudConfigForAliyun() {
+        org.junit.Assert.assertNull(service.renderUserDataBase64("docker", null));
+
+        String b64 = service.renderUserDataBase64("aliyun", "password");
+        org.junit.Assert.assertNotNull(b64);
+        String decoded = new String(java.util.Base64.getDecoder().decode(b64), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(decoded.startsWith("#cloud-config\n"));
+        assertTrue(decoded.contains("PasswordAuthentication yes"));
+    }
 }

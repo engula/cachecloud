@@ -102,6 +102,7 @@ public class AliyunCloudProvider implements CloudProvider {
     private static final Logger log = LoggerFactory.getLogger(AliyunCloudProvider.class);
 
     private static final int INSTANCE_TYPE_BATCH_SIZE = 100;
+    private static final int INSTANCE_FILTER_BATCH_SIZE = 100;
     private static final int MAX_SPEC_PAGES = 20;
     private static final int MAX_IMAGE_PAGES = 5;
     private static final int MAX_LIST_PAGES = 50;
@@ -119,6 +120,12 @@ public class AliyunCloudProvider implements CloudProvider {
             "InvalidSecurityToken",
             "SecurityToken.Expired",
             "IncompleteSignature"
+    ));
+
+    private static final Set<String> STS_POLICY_FALLBACK_CODES = new HashSet<String>(Arrays.asList(
+            "NoPermission",
+            "Forbidden.RAM",
+            "Forbidden.NoPermission"
     ));
 
     private final AliyunClientFactory clientFactory;
@@ -484,52 +491,87 @@ public class AliyunCloudProvider implements CloudProvider {
     public List<VmInstance> listInstances(CloudCredential credential, String regionId, VmFilter filter) {
         return invoke(() -> {
             com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
-            List<VmInstance> result = new ArrayList<VmInstance>();
-            for (int page = 1; page <= MAX_LIST_PAGES; page++) {
-                DescribeInstancesRequest req = new DescribeInstancesRequest()
-                        .setRegionId(regionId)
-                        .setPageNumber(page)
-                        .setPageSize(100);
-                if (filter != null) {
-                    if (!isBlank(filter.getVpcId())) {
-                        req.setVpcId(filter.getVpcId().trim());
-                    }
-                    if (!isBlank(filter.getSubnetId())) {
-                        req.setVSwitchId(filter.getSubnetId().trim());
-                    }
-                    if (!isBlank(filter.getZoneId())) {
-                        req.setZoneId(filter.getZoneId().trim());
-                    }
-                    if (filter.getInstanceIds() != null && !filter.getInstanceIds().isEmpty()) {
-                        req.setInstanceIds(toJsonArray(filter.getInstanceIds()));
-                    }
-                    if (filter.getPrivateIps() != null && !filter.getPrivateIps().isEmpty()) {
-                        req.setPrivateIpAddresses(toJsonArray(filter.getPrivateIps()));
-                    }
+            List<String> instanceIdChunks = filter == null || filter.getInstanceIds() == null
+                    ? Collections.<String>emptyList()
+                    : new ArrayList<String>(filter.getInstanceIds());
+            List<String> ipChunks = filter == null || filter.getPrivateIps() == null
+                    ? Collections.<String>emptyList()
+                    : new ArrayList<String>(filter.getPrivateIps());
+
+            // 阿里云 DescribeInstances 对 InstanceIds / PrivateIpAddresses 单次最多接受 100 个，超限时分批查询并按 instanceId 去重合并
+            if (instanceIdChunks.size() > INSTANCE_FILTER_BATCH_SIZE) {
+                Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
+                for (int i = 0; i < instanceIdChunks.size(); i += INSTANCE_FILTER_BATCH_SIZE) {
+                    List<String> subIds = instanceIdChunks.subList(i, Math.min(instanceIdChunks.size(), i + INSTANCE_FILTER_BATCH_SIZE));
+                    queryInstancesBatch(ecs, regionId, filter, subIds, ipChunks, merged);
                 }
-                DescribeInstancesResponse resp = ecs.describeInstances(req);
-                List<DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance> rows =
-                        (resp != null && resp.getBody() != null && resp.getBody().getInstances() != null)
-                                ? resp.getBody().getInstances().getInstance()
-                                : null;
-                if (rows == null || rows.isEmpty()) {
-                    break;
+                return new ArrayList<VmInstance>(merged.values());
+            }
+            if (ipChunks.size() > INSTANCE_FILTER_BATCH_SIZE) {
+                Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
+                for (int i = 0; i < ipChunks.size(); i += INSTANCE_FILTER_BATCH_SIZE) {
+                    List<String> subIps = ipChunks.subList(i, Math.min(ipChunks.size(), i + INSTANCE_FILTER_BATCH_SIZE));
+                    queryInstancesBatch(ecs, regionId, filter, instanceIdChunks, subIps, merged);
                 }
-                String roleFilter = (filter == null || isBlank(filter.getPlacementRole()))
-                        ? null
-                        : filter.getPlacementRole().trim().toUpperCase(Locale.ROOT);
-                for (DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance row : rows) {
-                    VmInstance vm = AliyunModelMapper.toVmInstance(row, null);
-                    if (vm != null && (roleFilter == null || roleFilter.equalsIgnoreCase(vm.getPlacementRole()))) {
-                        result.add(vm);
-                    }
+                return new ArrayList<VmInstance>(merged.values());
+            }
+
+            Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
+            queryInstancesBatch(ecs, regionId, filter, instanceIdChunks, ipChunks, merged);
+            return new ArrayList<VmInstance>(merged.values());
+        });
+    }
+
+    private void queryInstancesBatch(com.aliyun.ecs20140526.Client ecs,
+                                     String regionId,
+                                     VmFilter filter,
+                                     List<String> instanceIds,
+                                     List<String> privateIps,
+                                     Map<String, VmInstance> out) throws Exception {
+        String roleFilter = (filter == null || isBlank(filter.getPlacementRole()))
+                ? null
+                : filter.getPlacementRole().trim().toUpperCase(Locale.ROOT);
+        for (int page = 1; page <= MAX_LIST_PAGES; page++) {
+            DescribeInstancesRequest req = new DescribeInstancesRequest()
+                    .setRegionId(regionId)
+                    .setPageNumber(page)
+                    .setPageSize(100);
+            if (filter != null) {
+                if (!isBlank(filter.getVpcId())) {
+                    req.setVpcId(filter.getVpcId().trim());
                 }
-                if (rows.size() < 100) {
-                    break;
+                if (!isBlank(filter.getSubnetId())) {
+                    req.setVSwitchId(filter.getSubnetId().trim());
+                }
+                if (!isBlank(filter.getZoneId())) {
+                    req.setZoneId(filter.getZoneId().trim());
                 }
             }
-            return result;
-        });
+            if (instanceIds != null && !instanceIds.isEmpty()) {
+                req.setInstanceIds(toJsonArray(instanceIds));
+            }
+            if (privateIps != null && !privateIps.isEmpty()) {
+                req.setPrivateIpAddresses(toJsonArray(privateIps));
+            }
+            DescribeInstancesResponse resp = ecs.describeInstances(req);
+            List<DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance> rows =
+                    (resp != null && resp.getBody() != null && resp.getBody().getInstances() != null)
+                            ? resp.getBody().getInstances().getInstance()
+                            : null;
+            if (rows == null || rows.isEmpty()) {
+                break;
+            }
+            for (DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance row : rows) {
+                VmInstance vm = AliyunModelMapper.toVmInstance(row, null);
+                if (vm != null && !isBlank(vm.getInstanceId())
+                        && (roleFilter == null || roleFilter.equalsIgnoreCase(vm.getPlacementRole()))) {
+                    out.put(vm.getInstanceId(), vm);
+                }
+            }
+            if (rows.size() < 100) {
+                break;
+            }
+        }
     }
 
     @Override
@@ -607,6 +649,8 @@ public class AliyunCloudProvider implements CloudProvider {
         int amount = Math.max(1, request.getCount());
         String chargeType = isBlank(request.getChargeType()) ? "PostPaid" : request.getChargeType().trim();
         String baseName = isBlank(request.getNamePrefix()) ? "cpa-vm" : trimTrailingDash(request.getNamePrefix().trim());
+        boolean uniqueSuffix = amount > 1;
+        String safeHostName = sanitizeHostName(baseName, uniqueSuffix);
 
         RunInstancesRequest sdkReq = new RunInstancesRequest()
                 .setRegionId(request.getRegionId())
@@ -618,8 +662,8 @@ public class AliyunCloudProvider implements CloudProvider {
                 .setInstanceChargeType(chargeType)
                 .setAmount(amount)
                 .setInstanceName(baseName)
-                .setHostName(baseName)
-                .setUniqueSuffix(amount > 1);
+                .setHostName(safeHostName)
+                .setUniqueSuffix(uniqueSuffix);
 
         if (!isBlank(clientToken)) {
             sdkReq.setClientToken(clientToken.trim());
@@ -926,12 +970,41 @@ public class AliyunCloudProvider implements CloudProvider {
         return res;
     }
 
+    /**
+     * 按阿里云 Linux HostName 规则（2~64 字符、仅 [a-zA-Z0-9.-]、无首尾 '.'/'-'、无连续 '..'）清洗主机名
+     */
+    static String sanitizeHostName(String raw, boolean uniqueSuffix) {
+        if (isBlank(raw)) {
+            return "cpa-vm";
+        }
+        String cleaned = raw.trim().replace('_', '-').replaceAll("[^a-zA-Z0-9.\\-]", "-");
+        while (cleaned.contains("..")) {
+            cleaned = cleaned.replace("..", ".");
+        }
+        cleaned = cleaned.replaceAll("^[.\\-]+", "").replaceAll("[.\\-]+$", "");
+        int maxLen = uniqueSuffix ? 58 : 64;
+        if (cleaned.length() > maxLen) {
+            cleaned = cleaned.substring(0, maxLen).replaceAll("[.\\-]+$", "");
+        }
+        if (cleaned.length() < 2) {
+            return "cpa-vm";
+        }
+        return cleaned;
+    }
+
     private static boolean isHardAuthFailure(String errCode) {
         if (isBlank(errCode)) {
             return false;
         }
+        String trimmed = errCode.trim();
+        if (STS_POLICY_FALLBACK_CODES.contains(trimmed)) {
+            return false;
+        }
+        if (trimmed.startsWith("Forbidden")) {
+            return true;
+        }
         for (String prefix : HARD_AUTH_ERROR_PREFIXES) {
-            if (errCode.startsWith(prefix)) {
+            if (trimmed.startsWith(prefix)) {
                 return true;
             }
         }

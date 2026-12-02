@@ -101,6 +101,11 @@ public class AliyunClientFactoryTest {
         assertThatThrownBy(() -> factory.buildCredentialConfig(bad))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        // null 凭证抛 INVALID_PARAM 而非 NPE
+        assertThatThrownBy(() -> factory.ecsClient(null, "cn-hangzhou"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
     }
 
     @Test

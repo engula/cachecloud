@@ -24,6 +24,9 @@ public class RunVmRequest {
     private Integer systemDiskGb;
     private Integer dataDiskGb;
     private boolean assignPublicIp;
+    /**
+     * 已由 CloudInitUserData.renderBase64 完成 Base64 编码的 #cloud-config 文本；云厂商实现应原样透传，严禁二次编码或打印日志
+     */
     private String userData;
     private String sshKeyPairName;
     private String chargeType;

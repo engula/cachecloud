@@ -110,6 +110,11 @@ public class AssumeRoleTemplateService {
         statement.put("Effect", "Allow");
         statement.put("Principal", Collections.<String, Object>singletonMap(
                 "RAM", Collections.singletonList("acs:ram::<TRUSTED_ACCOUNT_UID>:root")));
+        if (externalId != null && !externalId.trim().isEmpty()) {
+            Map<String, Object> condition = new LinkedHashMap<String, Object>();
+            condition.put("StringEquals", Collections.<String, Object>singletonMap("sts:ExternalId", externalId));
+            statement.put("Condition", condition);
+        }
 
         Map<String, Object> trustPolicy = new LinkedHashMap<String, Object>();
         trustPolicy.put("Version", "1");
@@ -127,6 +132,7 @@ public class AssumeRoleTemplateService {
                 "ecs:DescribeKeyPairs",
                 "ecs:ImportKeyPair",
                 "ecs:DescribeSecurityGroups",
+                "ecs:DescribeSecurityGroupAttribute",
                 "ecs:CreateSecurityGroup",
                 "ecs:AuthorizeSecurityGroup",
                 "ecs:DescribeInstances",

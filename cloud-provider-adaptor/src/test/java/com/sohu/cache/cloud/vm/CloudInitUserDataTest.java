@@ -34,30 +34,32 @@ public class CloudInitUserDataTest {
         assertThat(yaml).contains("lock_passwd: false");
         assertThat(yaml).contains("cachecloud-open:unit-test-pw-123");
         assertThat(yaml).contains("PasswordAuthentication yes");
+        assertThat(yaml).doesNotContain("KbdInteractiveAuthentication");
+        assertThat(yaml).contains("  - cachecloud-open\n");
         assertThat(yaml).contains("vm.overcommit_memory=1");
         assertThat(yaml).contains("/opt/cachecloud/conf");
         assertThat(yaml).contains("/data/redis");
     }
 
     @Test
-    public void rendersKeypairModeWithoutEnablingPasswordAuth() {
+    public void rendersKeypairModeWithoutEnablingPasswordAuthAndEscapesQuotes() {
         CpaProperties.Bootstrap bs = new CpaProperties.Bootstrap();
         bs.setSshUser("cachecloud-open");
         bs.setSshUid(400);
         bs.setSshMode("keypair");
-        bs.setSshPublicKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey cachecloud@ops");
+        bs.setSshPublicKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey ops'key@host");
 
         String yaml = CloudInitUserData.renderYaml(bs, null);
 
         assertThat(yaml).contains("ssh_authorized_keys:");
-        assertThat(yaml).contains("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey cachecloud@ops");
+        assertThat(yaml).contains("'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey ops''key@host'");
         assertThat(yaml).doesNotContain("ssh_pwauth: true");
         assertThat(yaml).doesNotContain("chpasswd:");
         assertThat(yaml).contains("chown -R cachecloud-open:cachecloud-open /opt/cachecloud /tmp/cachecloud /data/redis");
     }
 
     @Test
-    public void rejectsInvalidModeOrMissingSecrets() {
+    public void rejectsInvalidModeMissingSecretsNewlinePasswordOrUnsafeUser() {
         CpaProperties.Bootstrap bs = new CpaProperties.Bootstrap();
         bs.setSshMode("keypair");
         bs.setSshPublicKey("");
@@ -67,6 +69,21 @@ public class CloudInitUserDataTest {
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
 
         assertThatThrownBy(() -> CloudInitUserData.renderYaml(bs, "unknown"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        CpaProperties.Bootstrap badPw = new CpaProperties.Bootstrap();
+        badPw.setSshMode("password");
+        badPw.setSshPassword("line1\nline2");
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badPw, null))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        CpaProperties.Bootstrap badUser = new CpaProperties.Bootstrap();
+        badUser.setSshMode("password");
+        badUser.setSshPassword("ok-pw-123");
+        badUser.setSshUser("bad;user");
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badUser, null))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
     }

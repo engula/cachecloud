@@ -8,6 +8,9 @@ import com.aliyun.ecs20140526.models.DeleteInstanceRequest;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceRequest;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponse;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponseBody;
+import com.aliyun.ecs20140526.models.DescribeImagesRequest;
+import com.aliyun.ecs20140526.models.DescribeImagesResponse;
+import com.aliyun.ecs20140526.models.DescribeImagesResponseBody;
 import com.aliyun.ecs20140526.models.DescribeInstanceTypesRequest;
 import com.aliyun.ecs20140526.models.DescribeInstanceTypesResponse;
 import com.aliyun.ecs20140526.models.DescribeInstanceTypesResponseBody;
@@ -19,12 +22,16 @@ import com.aliyun.ecs20140526.models.DescribeKeyPairsResponse;
 import com.aliyun.ecs20140526.models.DescribeKeyPairsResponseBody;
 import com.aliyun.ecs20140526.models.DescribeRegionsRequest;
 import com.aliyun.ecs20140526.models.DescribeRegionsResponse;
+import com.aliyun.ecs20140526.models.DescribeRegionsResponseBody;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeRequest;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeResponse;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupAttributeResponseBody;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupsRequest;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupsResponse;
 import com.aliyun.ecs20140526.models.DescribeSecurityGroupsResponseBody;
+import com.aliyun.ecs20140526.models.DescribeZonesRequest;
+import com.aliyun.ecs20140526.models.DescribeZonesResponse;
+import com.aliyun.ecs20140526.models.DescribeZonesResponseBody;
 import com.aliyun.ecs20140526.models.ImportKeyPairRequest;
 import com.aliyun.ecs20140526.models.ImportKeyPairResponse;
 import com.aliyun.ecs20140526.models.ImportKeyPairResponseBody;
@@ -37,21 +44,36 @@ import com.aliyun.ecs20140526.models.StopInstanceRequest;
 import com.aliyun.sts20150401.models.GetCallerIdentityResponse;
 import com.aliyun.sts20150401.models.GetCallerIdentityResponseBody;
 import com.aliyun.tea.TeaException;
+import com.aliyun.tea.TeaUnretryableException;
 import com.aliyun.vpc20160428.models.CreateVSwitchRequest;
 import com.aliyun.vpc20160428.models.CreateVSwitchResponse;
 import com.aliyun.vpc20160428.models.CreateVSwitchResponseBody;
 import com.aliyun.vpc20160428.models.CreateVpcRequest;
 import com.aliyun.vpc20160428.models.CreateVpcResponse;
 import com.aliyun.vpc20160428.models.CreateVpcResponseBody;
+import com.aliyun.vpc20160428.models.DeleteVSwitchRequest;
+import com.aliyun.vpc20160428.models.DeleteVpcRequest;
+import com.aliyun.vpc20160428.models.DescribeVSwitchesRequest;
+import com.aliyun.vpc20160428.models.DescribeVSwitchesResponse;
+import com.aliyun.vpc20160428.models.DescribeVSwitchesResponseBody;
+import com.aliyun.vpc20160428.models.DescribeVpcsRequest;
+import com.aliyun.vpc20160428.models.DescribeVpcsResponse;
+import com.aliyun.vpc20160428.models.DescribeVpcsResponseBody;
 import com.sohu.cache.cloud.provider.CallerIdentity;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.Image;
 import com.sohu.cache.cloud.provider.model.InstanceSpec;
+import com.sohu.cache.cloud.provider.model.Region;
 import com.sohu.cache.cloud.provider.model.RunVmRequest;
 import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
 import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
+import com.sohu.cache.cloud.provider.model.Subnet;
+import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.Vpc;
+import com.sohu.cache.cloud.provider.model.Zone;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -366,6 +388,157 @@ public class AliyunCloudProviderTest {
                 .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()));
         VmInstance missing = provider.getInstance(cred, "cn-hangzhou", "i-gone");
         assertThat(missing).isNull();
+
+        // TeaUnretryableException -> ProviderException(NetworkError)
+        org.mockito.Mockito.doThrow(new TeaUnretryableException()).when(ecsClient)
+                .describeRegions(any(DescribeRegionsRequest.class));
+        assertThatThrownBy(() -> provider.listRegions(cred))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "NetworkError".equals(((ProviderException) e).getProviderErrorCode()));
+
+        // Forbidden.AccessKeyDisabled 为硬鉴权错误，不得回退 DescribeRegions
+        org.mockito.Mockito.doThrow(teaException("Forbidden.AccessKeyDisabled", "AK disabled", "req-fb"))
+                .when(stsClient).getCallerIdentity();
+        assertThatThrownBy(() -> provider.verifyCredential(cred))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> "Forbidden.AccessKeyDisabled".equals(((ProviderException) e).getProviderErrorCode()));
+    }
+
+    @Test
+    public void coversMetadataNetworkChunkedListInstancesAndHostNameSanitization() throws Exception {
+        // 1. HostName 清洗（含下划线、连续点、单字符回退）
+        assertThat(AliyunCloudProvider.sanitizeHostName("redis_node-", false)).isEqualTo("redis-node");
+        assertThat(AliyunCloudProvider.sanitizeHostName("a..b..c.", true)).isEqualTo("a.b.c");
+        assertThat(AliyunCloudProvider.sanitizeHostName("a-", false)).isEqualTo("cpa-vm");
+
+        // 2. listRegions / listZones / listImages(osType 过滤) / listInstanceSpecs(NextToken 分页)
+        when(ecsClient.describeRegions(any(DescribeRegionsRequest.class)))
+                .thenReturn(new DescribeRegionsResponse().setBody(new DescribeRegionsResponseBody()
+                        .setRegions(new DescribeRegionsResponseBody.DescribeRegionsResponseBodyRegions()
+                                .setRegion(Collections.singletonList(
+                                        new DescribeRegionsResponseBody.DescribeRegionsResponseBodyRegionsRegion()
+                                                .setRegionId("cn-hangzhou").setLocalName("华东1"))))));
+        List<Region> regions = provider.listRegions(cred);
+        assertThat(regions).hasSize(1);
+        assertThat(regions.get(0).getRegionId()).isEqualTo("cn-hangzhou");
+
+        when(ecsClient.describeZones(any(DescribeZonesRequest.class)))
+                .thenReturn(new DescribeZonesResponse().setBody(new DescribeZonesResponseBody()
+                        .setZones(new DescribeZonesResponseBody.DescribeZonesResponseBodyZones()
+                                .setZone(Collections.singletonList(
+                                        new DescribeZonesResponseBody.DescribeZonesResponseBodyZonesZone()
+                                                .setZoneId("cn-hangzhou-h").setLocalName("可用区H"))))));
+        List<Zone> zones = provider.listZones(cred, "cn-hangzhou");
+        assertThat(zones).hasSize(1);
+
+        when(ecsClient.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(new DescribeImagesResponse().setBody(new DescribeImagesResponseBody()
+                        .setImages(new DescribeImagesResponseBody.DescribeImagesResponseBodyImages()
+                                .setImage(Arrays.asList(
+                                        new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                .setImageId("img-ubuntu").setPlatform("Ubuntu").setArchitecture("x86_64"),
+                                        new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                .setImageId("img-centos").setPlatform("CentOS").setArchitecture("x86_64"))))));
+        List<Image> ubuntuImgs = provider.listImages(cred, "cn-hangzhou", "ubuntu");
+        assertThat(ubuntuImgs).extracting(Image::getImageId).containsExactly("img-ubuntu");
+
+        when(ecsClient.describeInstanceTypes(any(DescribeInstanceTypesRequest.class)))
+                .thenReturn(new DescribeInstanceTypesResponse().setBody(new DescribeInstanceTypesResponseBody()
+                        .setNextToken("tok-2")
+                        .setInstanceTypes(new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypes()
+                                .setInstanceType(Collections.singletonList(
+                                        new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType()
+                                                .setInstanceTypeId("ecs.g7.large").setCpuCoreCount(2).setMemorySize(8.0f))))))
+                .thenReturn(new DescribeInstanceTypesResponse().setBody(new DescribeInstanceTypesResponseBody()
+                        .setInstanceTypes(new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypes()
+                                .setInstanceType(Collections.singletonList(
+                                        new DescribeInstanceTypesResponseBody.DescribeInstanceTypesResponseBodyInstanceTypesInstanceType()
+                                                .setInstanceTypeId("ecs.r7.large").setCpuCoreCount(2).setMemorySize(16.0f))))));
+        List<InstanceSpec> allSpecs = provider.listInstanceSpecs(cred, "cn-hangzhou", null);
+        assertThat(allSpecs).extracting(InstanceSpec::getInstanceType).containsExactly("ecs.g7.large", "ecs.r7.large");
+
+        // 3. listVpcs / deleteVpc / listSubnets / deleteSubnet
+        when(vpcClient.describeVpcs(any(DescribeVpcsRequest.class)))
+                .thenReturn(new DescribeVpcsResponse().setBody(new DescribeVpcsResponseBody()
+                        .setVpcs(new DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcs()
+                                .setVpc(Collections.singletonList(
+                                        new DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcsVpc()
+                                                .setVpcId("vpc-1").setVpcName("prod").setCidrBlock("10.0.0.0/16"))))));
+        List<Vpc> vpcs = provider.listVpcs(cred, "cn-hangzhou", Collections.singletonList("vpc-1"));
+        assertThat(vpcs).extracting(Vpc::getVpcId).containsExactly("vpc-1");
+        provider.deleteVpc(cred, "cn-hangzhou", "vpc-1");
+        verify(vpcClient).deleteVpc(any(DeleteVpcRequest.class));
+
+        when(vpcClient.describeVSwitches(any(DescribeVSwitchesRequest.class)))
+                .thenReturn(new DescribeVSwitchesResponse().setBody(new DescribeVSwitchesResponseBody()
+                        .setVSwitches(new DescribeVSwitchesResponseBody.DescribeVSwitchesResponseBodyVSwitches()
+                                .setVSwitch(Collections.singletonList(
+                                        new DescribeVSwitchesResponseBody.DescribeVSwitchesResponseBodyVSwitchesVSwitch()
+                                                .setVSwitchId("vsw-1").setVpcId("vpc-1").setZoneId("cn-hangzhou-h")
+                                                .setCidrBlock("10.0.1.0/24").setAvailableIpAddressCount(200L))))));
+        List<Subnet> subs = provider.listSubnets(cred, "cn-hangzhou", "vpc-1", "cn-hangzhou-h");
+        assertThat(subs).extracting(Subnet::getSubnetId).containsExactly("vsw-1");
+        provider.deleteSubnet(cred, "cn-hangzhou", "vsw-1");
+        verify(vpcClient).deleteVSwitch(any(DeleteVSwitchRequest.class));
+
+        // 4. listInstances >100 instanceIds 自动分 2 批调用并按 placementRole 过滤
+        java.util.List<String> manyIds = new java.util.ArrayList<String>(120);
+        for (int i = 0; i < 120; i++) {
+            manyIds.add("i-batch-" + i);
+        }
+        DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance vmPrimary =
+                new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance()
+                        .setInstanceId("i-batch-0").setStatus("Running")
+                        .setTags(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstanceTags()
+                                .setTag(Collections.singletonList(
+                                        new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstanceTagsTag()
+                                                .setTagKey("cpa:role").setTagValue("primary"))));
+        DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance vmReplica =
+                new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance()
+                        .setInstanceId("i-batch-105").setStatus("Running")
+                        .setTags(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstanceTags()
+                                .setTag(Collections.singletonList(
+                                        new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstanceTagsTag()
+                                                .setTagKey("cpa:role").setTagValue("replica"))));
+        when(ecsClient.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()
+                        .setInstances(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstances()
+                                .setInstance(Collections.singletonList(vmPrimary)))))
+                .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()
+                        .setInstances(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstances()
+                                .setInstance(Collections.singletonList(vmReplica)))));
+
+        VmFilter f = new VmFilter();
+        f.setInstanceIds(manyIds);
+        f.setVpcId("vpc-1");
+        f.setPlacementRole("PRIMARY");
+        List<VmInstance> filtered = provider.listInstances(cred, "cn-hangzhou", f);
+        assertThat(filtered).extracting(VmInstance::getInstanceId).containsExactly("i-batch-0");
+        verify(ecsClient, times(2)).describeInstances(any(DescribeInstancesRequest.class));
+
+        // 5. ensureSecurityGroup 复用已有安全组（不调用 createSecurityGroup）
+        when(ecsClient.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+                .thenReturn(new DescribeSecurityGroupsResponse().setBody(new DescribeSecurityGroupsResponseBody()
+                        .setSecurityGroups(new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroups()
+                                .setSecurityGroup(Collections.singletonList(
+                                        new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup()
+                                                .setSecurityGroupId("sg-existing").setSecurityGroupName("cachecloud-redis-sg"))))));
+        when(ecsClient.describeSecurityGroupAttribute(any(DescribeSecurityGroupAttributeRequest.class)))
+                .thenReturn(new DescribeSecurityGroupAttributeResponse().setBody(new DescribeSecurityGroupAttributeResponseBody()));
+        String reusedSg = provider.ensureSecurityGroup(cred, "cn-hangzhou", "vpc-1",
+                new SecurityGroupSpec("cachecloud-redis-sg", Collections.<String>emptyList(), Collections.<String>emptyList(), null));
+        assertThat(reusedSg).isEqualTo("sg-existing");
+        verify(ecsClient, never()).createSecurityGroup(any(CreateSecurityGroupRequest.class));
+
+        // 6. ensureSshKeyPair 不存在时直接以原名导入
+        String pubKey = "ssh-rsa " + Base64.getEncoder().encodeToString("fresh-key".getBytes(StandardCharsets.UTF_8)) + " ops@cc";
+        when(ecsClient.describeKeyPairs(any(DescribeKeyPairsRequest.class)))
+                .thenReturn(new DescribeKeyPairsResponse().setBody(new DescribeKeyPairsResponseBody()));
+        when(ecsClient.importKeyPair(any(ImportKeyPairRequest.class)))
+                .thenReturn(new ImportKeyPairResponse().setBody(new ImportKeyPairResponseBody().setKeyPairFingerPrint("abc123")));
+        SshKeyPairRef freshKp = provider.ensureSshKeyPair(cred, "cn-hangzhou", "cachecloud-web", pubKey);
+        assertThat(freshKp.getName()).isEqualTo("cachecloud-web");
+        assertThat(freshKp.isImported()).isTrue();
     }
 
     private static TeaException teaException(String code, String message, String requestId) {

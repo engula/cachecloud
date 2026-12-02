@@ -38,8 +38,13 @@ public final class CloudInitUserData {
 
         String publicKey = isBlank(bootstrap.getSshPublicKey()) ? null : singleLine(bootstrap.getSshPublicKey());
         String password = bootstrap.getSshPassword();
-        if (passwordMode && isBlank(password)) {
-            throw new CpaException(ErrorCode.INVALID_PARAM, "password 模式下缺少 cpa.bootstrap.ssh-password");
+        if (passwordMode) {
+            if (isBlank(password)) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "password 模式下缺少 cpa.bootstrap.ssh-password");
+            }
+            if (password.indexOf('\n') >= 0 || password.indexOf('\r') >= 0) {
+                throw new CpaException(ErrorCode.INVALID_PARAM, "cpa.bootstrap.ssh-password 不能包含换行符");
+            }
         }
         if (keypairMode && isBlank(publicKey)) {
             throw new CpaException(ErrorCode.INVALID_PARAM, "keypair 模式下缺少 cpa.bootstrap.ssh-public-key");
@@ -48,7 +53,7 @@ public final class CloudInitUserData {
         StringBuilder sb = new StringBuilder(1024);
         sb.append("#cloud-config\n");
         sb.append("groups:\n");
-        sb.append("  - ").append(user).append(": [").append(user).append("]\n");
+        sb.append("  - ").append(user).append("\n");
         sb.append("users:\n");
         sb.append("  - default\n");
         sb.append("  - name: ").append(user).append("\n");
@@ -69,13 +74,12 @@ public final class CloudInitUserData {
             sb.append("chpasswd:\n");
             sb.append("  expire: false\n");
             sb.append("  list: |\n");
-            sb.append("    ").append(user).append(":").append(singleLine(password)).append("\n");
+            sb.append("    ").append(user).append(":").append(password).append("\n");
             sb.append("write_files:\n");
             sb.append("  - path: /etc/ssh/sshd_config.d/99-cachecloud.conf\n");
             sb.append("    permissions: '0644'\n");
             sb.append("    content: |\n");
             sb.append("      PasswordAuthentication yes\n");
-            sb.append("      KbdInteractiveAuthentication yes\n");
         }
 
         sb.append("runcmd:\n");

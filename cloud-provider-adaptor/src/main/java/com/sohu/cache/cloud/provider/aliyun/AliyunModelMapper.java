@@ -87,10 +87,10 @@ public final class AliyunModelMapper {
         }
         if (!isBlank(instanceTypeOrName)) {
             String lower = instanceTypeOrName.trim().toLowerCase(Locale.ROOT);
-            // 阿里云倚天 ARM64 规格族通常以 y 结尾（如 ecs.g8y / ecs.c8y / ecs.r8y / ecs.g6r）或名称含 arm64/aarch64
+            // 阿里云倚天 ARM64 规格族通常以 y 或 6r 结尾（如 ecs.g8y / ecs.c8y / ecs.r8y / ecs.g6r / ecs.c6r）或名称含 arm64/aarch64
             if (lower.contains("arm64") || lower.contains("aarch64")
                     || lower.matches("^ecs\\.[a-z]+\\d+y\\..*$")
-                    || lower.matches("^ecs\\.g6r\\..*$")) {
+                    || lower.matches("^ecs\\.[a-z]+6r\\..*$")) {
                 return "arm64";
             }
         }

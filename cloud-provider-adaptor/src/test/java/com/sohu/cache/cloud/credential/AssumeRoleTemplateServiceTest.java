@@ -40,16 +40,26 @@ public class AssumeRoleTemplateServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void generatesAliyunRamTemplateForAliyunProvider() {
         CloudCredential entity = new CloudCredential();
         entity.setProviderCode("aliyun");
         entity.setAuthType("ASSUME_ROLE");
         entity.setRoleArn("acs:ram::1234567890123456:role/cachecloud-provider");
+        entity.setExternalId("aliExt1234567890");
 
         AssumeRoleTemplateVO vo = service.generate(entity);
 
         assertThat(vo.getProviderCode()).isEqualTo("aliyun");
         assertThat(vo.getTrustPolicy().get("Version")).isEqualTo("1");
+        List<Map<String, Object>> stmts = (List<Map<String, Object>>) vo.getTrustPolicy().get("Statement");
+        Map<String, Object> cond = (Map<String, Object>) stmts.get(0).get("Condition");
+        Map<String, Object> eqMap = (Map<String, Object>) cond.get("StringEquals");
+        assertThat(eqMap.get("sts:ExternalId")).isEqualTo("aliExt1234567890");
+
+        List<Map<String, Object>> permStmts = (List<Map<String, Object>>) vo.getPermissionPolicy().get("Statement");
+        List<String> actions = (List<String>) permStmts.get(0).get("Action");
+        assertThat(actions).contains("ecs:DescribeSecurityGroupAttribute", "ecs:RunInstances", "vpc:DescribeVpcs");
         assertThat(vo.getCommands()).anyMatch(cmd -> cmd.contains("aliyun ram CreateRole --RoleName cachecloud-provider"));
     }
 

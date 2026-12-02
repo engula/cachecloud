@@ -24,7 +24,7 @@
 - **FR-4 (`AliyunCloudProvider`):**
   - `@Component("aliyunCloudProvider")`, `code() = "aliyun"`, `displayName() = "阿里云 (Alibaba Cloud)"`.
   - Wraps every SDK call catching `TeaException` / `TeaUnretryableException` → `ProviderException(code, errCode, errMsg, reqId, isThrottling(errCode))`.
-  - `verifyCredential`: calls STS `GetCallerIdentity`; if STS call fails with permission/endpoint issue on minimal policies, falls back to `DescribeRegions` (while rethrowing auth failures like `InvalidAccessKeyId*`, `SignatureDoesNotMatch`, `Forbidden*`, `InvalidSecurityToken*`).
+  - `verifyCredential`: calls STS `GetCallerIdentity`; if STS call fails with minimal-policy STS denial (`NoPermission`, `Forbidden.RAM`, `Forbidden.NoPermission`) or non-auth endpoint issue, falls back to `DescribeRegions` (while immediately rethrowing hard auth failures like `InvalidAccessKeyId*`, `SignatureDoesNotMatch`, `InvalidSecurityToken*`, and other `Forbidden.*` account/key errors such as `Forbidden.AccessKeyDisabled`).
   - `listRegions`, `listZones`, `listInstanceSpecs` (`DescribeAvailableResource(DestinationResource=InstanceType, InstanceChargeType=PostPaid)` when `zoneId != null` + `DescribeInstanceTypes`), `listImages` (`ImageOwnerAlias=system`, `OSType=linux`, optional `osType` filter).
   - `listVpcs`/`createVpc`/`deleteVpc`, `listSubnets`/`createSubnet`/`deleteSubnet` (VSwitch).
   - `ensureSecurityGroup`: idempotent by `(VpcId, SecurityGroupName)`; adds missing ingress rules for SSH (tcp/22), Redis (tcp/6379-65535), and intra-subnet all traffic.

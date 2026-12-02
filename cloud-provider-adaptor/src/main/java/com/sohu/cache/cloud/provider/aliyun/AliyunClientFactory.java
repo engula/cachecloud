@@ -31,6 +31,7 @@ public class AliyunClientFactory {
     }
 
     public com.aliyun.ecs20140526.Client ecsClient(CloudCredential credential, String regionId) {
+        requireCredential(credential);
         String effectiveRegion = isBlank(regionId) ? DEFAULT_REGION : regionId.trim();
         if (credential.getId() == null) {
             return createEcsClient(credential, effectiveRegion);
@@ -41,6 +42,7 @@ public class AliyunClientFactory {
     }
 
     public com.aliyun.vpc20160428.Client vpcClient(CloudCredential credential, String regionId) {
+        requireCredential(credential);
         String effectiveRegion = isBlank(regionId) ? DEFAULT_REGION : regionId.trim();
         if (credential.getId() == null) {
             return createVpcClient(credential, effectiveRegion);
@@ -51,6 +53,7 @@ public class AliyunClientFactory {
     }
 
     public com.aliyun.sts20150401.Client stsClient(CloudCredential credential) {
+        requireCredential(credential);
         if (credential.getId() == null) {
             return createStsClient(credential);
         }
@@ -60,12 +63,19 @@ public class AliyunClientFactory {
     }
 
     com.aliyun.credentials.Client credentialClient(CloudCredential credential) {
+        requireCredential(credential);
         if (credential.getId() == null) {
             return createCredentialClient(credential);
         }
         String cacheKey = CredentialClientRegistry.cacheKeyOf(credential);
         return clientRegistry.get(credential.getId(), cacheKey, "aliyun-cred",
                 com.aliyun.credentials.Client.class, () -> createCredentialClient(credential));
+    }
+
+    private static void requireCredential(CloudCredential credential) {
+        if (credential == null) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "阿里云凭证不能为空");
+        }
     }
 
     /**
@@ -129,8 +139,11 @@ public class AliyunClientFactory {
             if (!isBlank(credential.getSessionPolicyJson())) {
                 config.setPolicy(credential.getSessionPolicyJson().trim());
             }
+            int defaultDuration = properties.getCredential().getDefaultRoleDurationSeconds() > 0
+                    ? properties.getCredential().getDefaultRoleDurationSeconds()
+                    : DEFAULT_ROLE_DURATION_SECONDS;
             int duration = credential.getRoleSessionDurationSeconds() == null
-                    ? DEFAULT_ROLE_DURATION_SECONDS
+                    ? defaultDuration
                     : credential.getRoleSessionDurationSeconds();
             config.setRoleSessionExpiration(duration);
             return config;
