@@ -1,0 +1,104 @@
+spring:
+  application:
+    name: cloud-provider-adaptor
+  profiles:
+    active: local
+  jackson:
+    serialization:
+      WRITE_DATES_AS_TIMESTAMPS: false
+    time-zone: Asia/Shanghai
+
+server:
+  port: 8081
+  address: 127.0.0.1
+
+management:
+  server:
+    port: 8889
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  type-aliases-package: com.sohu.cache.cloud.credential.entity,com.sohu.cache.cloud.network.entity,com.sohu.cache.cloud.vm.entity,com.sohu.cache.cloud.operation.entity
+  configuration:
+    map-underscore-to-camel-case: true
+
+cpa:
+  security:
+    clock-skew-seconds: 300
+    allowed-cidrs: []
+    clients:
+      - access-key: cachecloud-web
+        secret-key: ${CPA_CLIENT_CACHECLOUD_WEB_SECRET:}
+        name: cachecloud-web
+  credential:
+    encrypt-key: ${CPA_CREDENTIAL_ENCRYPT_KEY:}
+    token-expiry-warn-minutes: 15
+    default-role-duration-seconds: 3600
+  provider:
+    metadata-cache-minutes: 10
+    default-timeout-ms: 20000
+    aws:
+      default-region: us-east-1
+      sts-region: us-east-1
+      image-owner-ids: amazon,099720109477
+  operation:
+    poll-interval-ms: 10000
+    timeout-minutes: 30
+    wait-max-seconds: 30
+    ssh-probe-timeout-minutes: 5
+    ssh-probe-enabled: true
+  bootstrap:
+    ssh-user: cachecloud-open
+    ssh-mode: password
+    ssh-password: ${CPA_BOOTSTRAP_SSH_PASSWORD:}
+    ssh-public-key: ${CPA_BOOTSTRAP_SSH_PUBLIC_KEY:}
+    ssh-uid: 400
+    key-pair-name: cachecloud-web
+    import-key-pair: true
+    allow-ssh-cidrs:
+      - 127.0.0.1/32
+    allow-redis-cidrs:
+      - 127.0.0.1/32
+    security-group-name: cachecloud-redis-sg
+  mock:
+    enabled: false
+  docker:
+    enabled: false
+    network: cpa-devnet
+    subnet-cidr: ${CPA_DOCKER_SUBNET:172.28.0.0/24}
+    ip-start: ${CPA_DOCKER_IP_START:172.28.0.11}
+    zones: devnet-1,devnet-2
+    images: cpa-dev-vm:ubuntu-22.04(ubuntu),cpa-dev-vm:debian-12(debian)
+    instance-specs: dev-1vcpu-2gb(1,2048,x86_64),dev-2vcpu-4gb(2,4096,x86_64),dev-4vcpu-8gb(4,8192,x86_64),dev-8vcpu-16gb(8,16384,x86_64),dev-2vcpu-4gb-arm(2,4096,arm64)
+    disk-gb: 40
+    stop-timeout-seconds: 5
+    publish-debug-ports: false
+    cli-timeout-ms: 30000
+  vm:
+    min-vcpu: 2
+    allow-arm64: false
+    allowed-families:
+      aliyun: []
+      aws: []
+      docker: []
+    default-instance-type:
+      aliyun: ecs.g7.large
+      aws: m6i.large
+      docker: dev-2vcpu-4gb
+    min-disk-gb: 10
+    max-disk-gb: 2048
+  price-table-file: classpath:price-table.json
+  network:
+    enforce-mode: strict
+    home:
+      provider-code: ""
+      region-id: ""
+      vpc-id: ""
+      private-ip: ""
+      subnet-id: ""
+    allowed-vpcs: []
+    metadata-timeout-ms: 1000

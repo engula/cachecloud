@@ -8,6 +8,7 @@
     <modules>
         <module>cachecloud-web</module>
         <module>cachecloud-custom</module>
+        <module>cloud-provider-adaptor</module>
     </modules>
 
     <properties>

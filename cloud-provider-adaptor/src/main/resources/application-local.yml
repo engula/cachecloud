@@ -1,0 +1,22 @@
+server:
+  address: 0.0.0.0
+
+cpa:
+  docker:
+    enabled: true
+  operation:
+    poll-interval-ms: 2000
+  bootstrap:
+    ssh-password: ${CPA_BOOTSTRAP_SSH_PASSWORD:cachecloud-open}
+  network:
+    enforce-mode: off
+
+spring:
+  datasource:
+    url: ${CPA_DB_URL:jdbc:mysql://127.0.0.1:3306/cloud_provider_adaptor?useUnicode=true&characterEncoding=UTF8&autoReconnect=true&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${CPA_DB_USERNAME:cpa}
+    password: ${CPA_DB_PASSWORD:cpa}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 5

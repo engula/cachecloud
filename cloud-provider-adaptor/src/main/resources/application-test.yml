@@ -1,0 +1,18 @@
+server:
+  address: 127.0.0.1
+
+cpa:
+  docker:
+    enabled: false
+  network:
+    enforce-mode: warn
+
+spring:
+  datasource:
+    url: ${CPA_DB_URL:jdbc:mysql://127.0.0.1:3306/cloud_provider_adaptor?useUnicode=true&characterEncoding=UTF8&autoReconnect=true&serverTimezone=Asia/Shanghai&useSSL=false}
+    username: ${CPA_DB_USERNAME:cpa}
+    password: ${CPA_DB_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 5
