@@ -9,7 +9,7 @@ cpa:
   bootstrap:
     ssh-password: ${CPA_BOOTSTRAP_SSH_PASSWORD:cachecloud-open}
   network:
-    enforce-mode: off
+    enforce-mode: "off"
 
 spring:
   datasource:
