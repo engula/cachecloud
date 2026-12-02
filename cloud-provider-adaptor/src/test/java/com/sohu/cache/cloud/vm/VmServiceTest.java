@@ -1,0 +1,383 @@
+package com.sohu.cache.cloud.vm;
+
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.config.VmRules;
+import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.operation.OperationAction;
+import com.sohu.cache.cloud.operation.OperationService;
+import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
+import com.sohu.cache.cloud.operation.dto.OperationVO;
+import com.sohu.cache.cloud.operation.entity.CloudOperation;
+import com.sohu.cache.cloud.provider.CloudProvider;
+import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.CredentialAuthType;
+import com.sohu.cache.cloud.provider.MetadataService;
+import com.sohu.cache.cloud.provider.ProviderException;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.InstanceSpec;
+import com.sohu.cache.cloud.provider.model.RunVmRequest;
+import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
+import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
+import com.sohu.cache.cloud.provider.model.Subnet;
+import com.sohu.cache.cloud.provider.model.VmFilter;
+import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.vm.dao.CloudVmDao;
+import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
+import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
+import com.sohu.cache.cloud.vm.dto.SyncVmRequest;
+import com.sohu.cache.cloud.vm.dto.SyncVmResponse;
+import com.sohu.cache.cloud.vm.dto.VmVO;
+import com.sohu.cache.cloud.vm.entity.CloudVm;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * VmService 单元测试：覆盖创建校验、批量创建与回滚、估算、启停重启、删除保护、同步纳管与主机池回写
+ */
+public class VmServiceTest {
+
+    private CloudVmDao vmDao;
+    private CloudOperationDao operationDao;
+    private OperationService operationService;
+    private CredentialService credentialService;
+    private CloudProviderRegistry providerRegistry;
+    private CloudProvider provider;
+    private MetadataService metadataService;
+    private SshKeyPairService sshKeyPairService;
+    private VmBootstrapService bootstrapService;
+    private CpaProperties properties;
+    private VmService vmService;
+
+    private AtomicLong vmIdSeq;
+    private AtomicLong opIdSeq;
+
+    @Before
+    public void setUp() {
+        vmDao = mock(CloudVmDao.class);
+        operationDao = mock(CloudOperationDao.class);
+        credentialService = mock(CredentialService.class);
+        providerRegistry = mock(CloudProviderRegistry.class);
+        provider = mock(CloudProvider.class);
+        metadataService = mock(MetadataService.class);
+        sshKeyPairService = mock(SshKeyPairService.class);
+
+        properties = new CpaProperties();
+        properties.getVm().getDefaultInstanceType().put("docker", "dev-2vcpu-4gb");
+        VmRules vmRules = new VmRules(properties);
+
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-01T12:00:00Z"), ZoneOffset.UTC);
+        operationService = new OperationService(operationDao, fixedClock);
+        bootstrapService = new VmBootstrapService(properties, providerRegistry, sshKeyPairService);
+
+        vmIdSeq = new AtomicLong(100L);
+        opIdSeq = new AtomicLong(500L);
+
+        doAnswer(inv -> {
+            CloudVm vm = inv.getArgument(0);
+            vm.setId(vmIdSeq.incrementAndGet());
+            return 1;
+        }).when(vmDao).insert(any(CloudVm.class));
+
+        doAnswer(inv -> {
+            CloudOperation op = inv.getArgument(0);
+            op.setId(opIdSeq.incrementAndGet());
+            return 1;
+        }).when(operationDao).insert(any(CloudOperation.class));
+
+        CloudCredential cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        cred.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        when(credentialService.loadDto(1L)).thenReturn(cred);
+        when(providerRegistry.get("docker")).thenReturn(provider);
+
+        Subnet s1 = new Subnet("subnet-devnet-1", "vpc-local", "devnet-1", "subnet-devnet-1", "10.228.0.0/24", 240);
+        Subnet s2 = new Subnet("subnet-devnet-2", "vpc-local", "devnet-2", "subnet-devnet-2", "10.228.0.0/24", 240);
+        when(provider.listSubnets(eq(cred), eq("local"), eq("vpc-local"), isNull()))
+                .thenReturn(Arrays.asList(s1, s2));
+        when(provider.ensureSecurityGroup(eq(cred), eq("local"), eq("vpc-local"), any(SecurityGroupSpec.class)))
+                .thenReturn("sg-local");
+        when(sshKeyPairService.ensure(eq(cred), eq("local")))
+                .thenReturn(new SshKeyPairRef("local-docker", "local-docker", false));
+
+        InstanceSpec eligible = spec("dev-2vcpu-4gb", 2, 4096, "x86_64", true, null);
+        InstanceSpec small = spec("dev-1vcpu-2gb", 1, 2048, "x86_64", false, "BELOW_FLOOR");
+        when(metadataService.listInstanceSpecs(1L, "local", "devnet-1"))
+                .thenReturn(Arrays.asList(small, eligible));
+
+        vmService = new VmService(vmDao, credentialService, providerRegistry, metadataService,
+                operationService, bootstrapService, vmRules, properties);
+    }
+
+    @Test
+    public void createBatchPersistsRowsBackfillsInstanceIdsAndReturnsVmIds() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        req.setSubnetId("subnet-devnet"); // 验证 docker 别名兼容
+
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Arrays.asList("cid-1", "cid-2"));
+
+        OperationVO op = vmService.create(req, "cachecloud-web");
+
+        assertEquals(OperationService.STATUS_RUNNING, op.getStatus());
+        assertEquals(OperationAction.CREATE_VM.name(), op.getAction());
+        assertEquals(Arrays.asList(101L, 102L), op.getVmIds());
+        verify(vmDao, times(2)).insert(any(CloudVm.class));
+        verify(vmDao, times(2)).updateSelective(any(CloudVm.class));
+
+        ArgumentCaptor<CloudOperation> opCaptor = ArgumentCaptor.forClass(CloudOperation.class);
+        verify(operationDao).insert(opCaptor.capture());
+        String requestJson = opCaptor.getValue().getRequestJson();
+        assertNotNull(requestJson);
+        assertFalse(requestJson.contains("userData"));
+        assertFalse(requestJson.contains("password"));
+    }
+
+    @Test
+    public void createRejectsInvalidCountChargeTypeSpecAndSubnet() {
+        CreateVmRequest badCount = validCreateRequest();
+        badCount.setCount(11);
+        assertInvalidParam(() -> vmService.create(badCount, "cachecloud-web"));
+
+        CreateVmRequest zeroCount = validCreateRequest();
+        zeroCount.setCount(0);
+        assertInvalidParam(() -> vmService.create(zeroCount, "cachecloud-web"));
+
+        CreateVmRequest prePaid = validCreateRequest();
+        prePaid.setChargeType("PrePaid");
+        assertInvalidParam(() -> vmService.create(prePaid, "cachecloud-web"));
+
+        CreateVmRequest ineligibleSpec = validCreateRequest();
+        ineligibleSpec.setInstanceType("dev-1vcpu-2gb");
+        assertInvalidParam(() -> vmService.create(ineligibleSpec, "cachecloud-web"));
+
+        CreateVmRequest foreignSubnet = validCreateRequest();
+        foreignSubnet.setSubnetId("subnet-other-vpc");
+        assertInvalidParam(() -> vmService.create(foreignSubnet, "cachecloud-web"));
+    }
+
+    @Test
+    public void createCleansUpUnbackedVmRowsOnProviderException() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenThrow(new ProviderException("docker", "ImageNotFound", "镜像不存在"));
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("expected ProviderException");
+        } catch (ProviderException ex) {
+            assertEquals("ImageNotFound", ex.getProviderErrorCode());
+        }
+
+        verify(vmDao).deleteByIds(Arrays.asList(101L, 102L));
+        verify(operationDao).updateStatus(eq(501L), eq(OperationService.STATUS_FAILED),
+                eq("ImageNotFound"), eq("镜像不存在"), isNull(), any());
+    }
+
+    @Test
+    public void estimateValidatesWithoutSideEffects() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+
+        EstimateVmResponse res = vmService.estimate(req);
+
+        assertEquals("dev-2vcpu-4gb", res.getSpec().getInstanceType());
+        assertEquals(2, res.getZoneAssignments().size());
+        assertEquals("devnet-1", res.getZoneAssignments().get(0).getZoneId());
+        verify(vmDao, never()).insert(any(CloudVm.class));
+        verify(provider, never()).runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString());
+    }
+
+    @Test
+    public void powerActionsStartStopRebootFollowOperationEngine() {
+        CloudVm vm = existingVm(10L, "cid-10", "STOPPED", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(10L)).thenReturn(vm);
+
+        OperationVO startOp = vmService.start(10L, "cachecloud-web");
+        assertEquals(OperationService.STATUS_RUNNING, startOp.getStatus());
+        verify(provider).startInstance(any(CloudCredential.class), eq("local"), eq("cid-10"));
+
+        vm.setStatus("RUNNING");
+        OperationVO stopOp = vmService.stop(10L, false, "cachecloud-web");
+        assertEquals(OperationService.STATUS_RUNNING, stopOp.getStatus());
+        verify(provider).stopInstance(any(CloudCredential.class), eq("local"), eq("cid-10"), eq(false));
+
+        OperationVO rebootOp = vmService.reboot(10L, true, "cachecloud-web");
+        assertEquals(OperationService.STATUS_SUCCESS, rebootOp.getStatus());
+        verify(provider).rebootInstance(any(CloudCredential.class), eq("local"), eq("cid-10"), eq(true));
+    }
+
+    @Test
+    public void deleteRejectsRegisteredWithoutForceAndUnmanagedVms() {
+        CloudVm registered = existingVm(11L, "cid-11", "RUNNING", "REGISTERED", 1);
+        when(vmDao.selectById(11L)).thenReturn(registered);
+
+        try {
+            vmService.delete(11L, false, true, "cachecloud-web");
+            fail("expected 409 CONFLICT");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.CONFLICT, ex.getCode());
+        }
+        verify(provider, never()).deleteInstance(any(CloudCredential.class), anyString(), anyString());
+
+        // force=true 允许销毁，并将 host_pool_status 置为 REMOVED
+        OperationVO forcedOp = vmService.delete(11L, true, true, "cachecloud-web");
+        assertEquals(OperationService.STATUS_RUNNING, forcedOp.getStatus());
+        verify(provider).deleteInstance(any(CloudCredential.class), eq("local"), eq("cid-11"));
+        verify(vmDao).updateHostPoolStatus(11L, "REMOVED");
+
+        // managed=0 即使 force=true 也拒绝销毁
+        CloudVm unmanaged = existingVm(12L, "cid-12", "RUNNING", "NOT_REGISTERED", 0);
+        when(vmDao.selectById(12L)).thenReturn(unmanaged);
+        try {
+            vmService.delete(12L, true, true, "cachecloud-web");
+            fail("expected 409 CONFLICT for unmanaged");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.CONFLICT, ex.getCode());
+        }
+    }
+
+    @Test
+    public void syncRefreshesExistingAdoptsUnknownAndMarksMissing() {
+        CloudVm existingRunning = existingVm(20L, "cid-keep", "STARTING", "NOT_REGISTERED", 1);
+        CloudVm missingTerminating = existingVm(21L, "cid-gone-term", "TERMINATING", "NOT_REGISTERED", 1);
+        CloudVm missingRunning = existingVm(22L, "cid-gone-run", "RUNNING", "NOT_REGISTERED", 1);
+        when(vmDao.selectByCredentialAndRegion(1L, "local"))
+                .thenReturn(Arrays.asList(existingRunning, missingTerminating, missingRunning));
+
+        VmInstance instKeep = new VmInstance();
+        instKeep.setInstanceId("cid-keep");
+        instKeep.setStatus(VmStatus.RUNNING);
+        instKeep.setPrivateIp("10.228.0.11");
+        instKeep.setZoneId("devnet-1");
+
+        VmInstance instNew = new VmInstance();
+        instNew.setInstanceId("cid-adopt");
+        instNew.setName("manual-container");
+        instNew.setStatus(VmStatus.RUNNING);
+        instNew.setPrivateIp("10.228.0.15");
+        instNew.setZoneId("devnet-1");
+        instNew.setVpcId("vpc-local");
+        instNew.setSubnetId("subnet-devnet-1");
+
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Arrays.asList(instKeep, instNew));
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+
+        SyncVmResponse res = vmService.sync(req);
+
+        assertEquals(2, res.getSynced());
+        assertEquals(1, res.getAdopted());
+        assertEquals(1, res.getTerminated());
+
+        ArgumentCaptor<CloudVm> insertCaptor = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao).insert(insertCaptor.capture());
+        assertEquals(Integer.valueOf(0), insertCaptor.getValue().getManaged());
+        assertEquals("cid-adopt", insertCaptor.getValue().getInstanceId());
+
+        verify(vmDao).updateStatusByIds(Collections.singletonList(21L), "TERMINATED", null);
+        verify(vmDao).updateStatusByIds(Collections.singletonList(22L), "UNKNOWN", null);
+    }
+
+    @Test
+    public void updateHostPoolSupportsRegisteredAndRemovedTransitions() {
+        CloudVm vm = existingVm(30L, "cid-30", "RUNNING", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(30L)).thenReturn(vm);
+
+        VmVO reg = vmService.updateHostPool(30L, "REGISTERED");
+        assertEquals("REGISTERED", reg.getHostPoolStatus());
+        verify(vmDao).updateHostPoolStatus(30L, "REGISTERED");
+
+        VmVO rem = vmService.updateHostPool(30L, "REMOVED");
+        assertEquals("REMOVED", rem.getHostPoolStatus());
+        verify(vmDao).updateHostPoolStatus(30L, "REMOVED");
+
+        assertInvalidParam(() -> vmService.updateHostPool(30L, "INVALID"));
+    }
+
+    private CreateVmRequest validCreateRequest() {
+        CreateVmRequest req = new CreateVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setVpcId("vpc-local");
+        req.setSubnetId("subnet-devnet-1");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(1);
+        req.setNamePrefix("redis-node-");
+        req.setChargeType("PostPaid");
+        return req;
+    }
+
+    private CloudVm existingVm(Long id, String instanceId, String status, String hostPoolStatus, int managed) {
+        CloudVm vm = new CloudVm();
+        vm.setId(id);
+        vm.setCredentialId(1L);
+        vm.setProviderCode("docker");
+        vm.setRegionId("local");
+        vm.setZoneId("devnet-1");
+        vm.setInstanceId(instanceId);
+        vm.setStatus(status);
+        vm.setHostPoolStatus(hostPoolStatus);
+        vm.setManaged(managed);
+        return vm;
+    }
+
+    private InstanceSpec spec(String type, int cpu, int memMb, String arch, boolean eligible, String reason) {
+        InstanceSpec s = new InstanceSpec();
+        s.setInstanceType(type);
+        s.setCpu(cpu);
+        s.setMemoryMb(memMb);
+        s.setMemoryGb(memMb / 1024);
+        s.setArch(arch);
+        s.setAvailableInZone(true);
+        s.setEligible(eligible);
+        s.setIneligibleReason(reason);
+        return s;
+    }
+
+    private void assertInvalidParam(Runnable r) {
+        try {
+            r.run();
+            fail("expected 400 INVALID_PARAM");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.INVALID_PARAM, ex.getCode());
+        }
+    }
+}

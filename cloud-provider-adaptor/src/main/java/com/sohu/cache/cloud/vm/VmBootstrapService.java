@@ -1,0 +1,118 @@
+package com.sohu.cache.cloud.vm;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.provider.CloudProvider;
+import com.sohu.cache.cloud.provider.CloudProviderRegistry;
+import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.InstanceSpec;
+import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
+import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
+import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 新建云主机初始化编排：安全组幂等确保、SSH 密钥对委托、脱敏请求快照构建（严禁持久化密钥或 userData）
+ */
+@Service
+public class VmBootstrapService {
+
+    private final CpaProperties properties;
+    private final CloudProviderRegistry providerRegistry;
+    private final SshKeyPairService sshKeyPairService;
+    private final ObjectMapper objectMapper;
+
+    public VmBootstrapService(CpaProperties properties,
+                              CloudProviderRegistry providerRegistry,
+                              SshKeyPairService sshKeyPairService) {
+        this.properties = properties;
+        this.providerRegistry = providerRegistry;
+        this.sshKeyPairService = sshKeyPairService;
+        this.objectMapper = new ObjectMapper();
+    }
+
+    public SshKeyPairRef ensureSshKeyPair(CloudCredential credential, String regionId) {
+        return sshKeyPairService.ensure(credential, regionId);
+    }
+
+    public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, String subnetCidr) {
+        CpaProperties.Bootstrap bootstrap = properties.getBootstrap();
+        List<String> sshCidrs = new ArrayList<String>();
+        if (bootstrap.getAllowSshCidrs() != null) {
+            sshCidrs.addAll(bootstrap.getAllowSshCidrs());
+        }
+        List<String> redisCidrs = new ArrayList<String>();
+        if (bootstrap.getAllowRedisCidrs() != null) {
+            redisCidrs.addAll(bootstrap.getAllowRedisCidrs());
+        }
+        String homeIp = properties.getNetwork().getHome().getPrivateIp();
+        if (homeIp != null && !homeIp.trim().isEmpty()) {
+            String homeCidr = homeIp.trim().contains("/") ? homeIp.trim() : homeIp.trim() + "/32";
+            if (!sshCidrs.contains(homeCidr)) {
+                sshCidrs.add(homeCidr);
+            }
+            if (!redisCidrs.contains(homeCidr)) {
+                redisCidrs.add(homeCidr);
+            }
+        }
+        SecurityGroupSpec spec = new SecurityGroupSpec(
+                bootstrap.getSecurityGroupName(), sshCidrs, redisCidrs, subnetCidr);
+        CloudProvider provider = providerRegistry.get(credential.getProviderCode());
+        return provider.ensureSecurityGroup(credential, regionId, vpcId, spec);
+    }
+
+    /**
+     * 仅按白名单字段构建 cloud_operation.request_json，绝不写入 userData、SSH 密码或密钥
+     */
+    public String buildSafeRequestJson(CreateVmRequest req,
+                                       InstanceSpec spec,
+                                       String resolvedZoneId,
+                                       String resolvedSubnetId) {
+        Map<String, Object> safe = new LinkedHashMap<String, Object>();
+        safe.put("credentialId", req.getCredentialId());
+        safe.put("regionId", req.getRegionId());
+        safe.put("zoneId", resolvedZoneId);
+        safe.put("vpcId", req.getVpcId());
+        safe.put("subnetId", resolvedSubnetId);
+        safe.put("instanceType", spec != null ? spec.getInstanceType() : req.getInstanceType());
+        safe.put("imageId", req.getImageId());
+        safe.put("count", req.getCount() == null ? 1 : req.getCount());
+        safe.put("namePrefix", req.getNamePrefix());
+        safe.put("chargeType", req.getChargeType() == null ? "PostPaid" : req.getChargeType());
+        safe.put("systemDiskGb", req.getSystemDiskGb());
+        safe.put("dataDiskGb", req.getDataDiskGb());
+        safe.put("placementRole", req.getPlacementRole() == null ? "ANY" : req.getPlacementRole());
+        safe.put("affinityGroup", req.getAffinityGroup());
+        safe.put("assignPublicIp", Boolean.TRUE.equals(req.getAssignPublicIp()));
+        try {
+            return objectMapper.writeValueAsString(safe);
+        } catch (JsonProcessingException ex) {
+            return "{}";
+        }
+    }
+
+    public String buildVmExtraJson(SshKeyPairRef keyPair, String securityGroupId) {
+        Map<String, Object> extra = new LinkedHashMap<String, Object>();
+        if (securityGroupId != null && !securityGroupId.isEmpty()) {
+            extra.put("securityGroupId", securityGroupId);
+        }
+        if (keyPair != null) {
+            extra.put("sshKeyPairName", keyPair.getName());
+            extra.put("sshKeyFingerprint", keyPair.getFingerprint());
+        }
+        if (extra.isEmpty()) {
+            return null;
+        }
+        try {
+            return objectMapper.writeValueAsString(extra);
+        } catch (JsonProcessingException ex) {
+            return null;
+        }
+    }
+}
