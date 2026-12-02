@@ -2,6 +2,10 @@ package com.sohu.cache.cloud.operation;
 
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.network.dao.CloudSubnetDao;
+import com.sohu.cache.cloud.network.dao.CloudVpcDao;
+import com.sohu.cache.cloud.network.entity.CloudSubnet;
+import com.sohu.cache.cloud.network.entity.CloudVpc;
 import com.sohu.cache.cloud.operation.dao.CloudOperationDao;
 import com.sohu.cache.cloud.operation.entity.CloudOperation;
 import com.sohu.cache.cloud.provider.CloudProvider;
@@ -9,9 +13,11 @@ import com.sohu.cache.cloud.provider.CloudProviderRegistry;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.vm.SshProbe;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.entity.CloudVm;
@@ -51,6 +57,8 @@ public class OperationPollerTest {
     private CloudOperationDao operationDao;
     private OperationService operationService;
     private CloudVmDao vmDao;
+    private CloudVpcDao vpcDao;
+    private CloudSubnetDao subnetDao;
     private CredentialService credentialService;
     private CloudProviderRegistry providerRegistry;
     private CloudProvider provider;
@@ -64,6 +72,8 @@ public class OperationPollerTest {
         operationDao = mock(CloudOperationDao.class);
         operationService = mock(OperationService.class);
         vmDao = mock(CloudVmDao.class);
+        vpcDao = mock(CloudVpcDao.class);
+        subnetDao = mock(CloudSubnetDao.class);
         credentialService = mock(CredentialService.class);
         providerRegistry = mock(CloudProviderRegistry.class);
         provider = mock(CloudProvider.class);
@@ -81,7 +91,7 @@ public class OperationPollerTest {
         when(credentialService.loadDto(1L)).thenReturn(cred);
         when(providerRegistry.get("docker")).thenReturn(provider);
 
-        poller = new OperationPoller(operationDao, operationService, vmDao,
+        poller = new OperationPoller(operationDao, operationService, vmDao, vpcDao, subnetDao,
                 credentialService, providerRegistry, sshProbe, properties, clock);
     }
 
@@ -340,6 +350,74 @@ public class OperationPollerTest {
         when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
         poller.pollOnce();
         verify(operationService, never()).markFailed(eq(901L), eq("TIMEOUT"), anyString(), isNull());
+    }
+
+    @Test
+    public void vpcCreateAndDeletePollAndThrottleSkipTick() {
+        CloudOperation opCreate = runningOp(1001L, OperationAction.CREATE_VPC, "vpc-new");
+        CloudOperation opDelete = runningOp(1002L, OperationAction.DELETE_VPC, "vpc-old");
+        when(operationDao.selectRunning(50)).thenReturn(Arrays.asList(opCreate, opDelete));
+
+        // 1. 限流时跳过本轮，既不 fail 也不 touch
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenThrow(new ProviderException("docker", "Throttling", "限流", "req-v1", true));
+        poller.pollOnce();
+        verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
+        verify(operationService, never()).touch(anyLong());
+
+        // 2. 正常返回：vpc-new 已 Available，vpc-old 已消失
+        Vpc liveNew = new Vpc();
+        liveNew.setVpcId("vpc-new");
+        liveNew.setStatus("Available");
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(liveNew));
+
+        CloudVpc rowNew = new CloudVpc();
+        rowNew.setId(51L);
+        CloudVpc rowOld = new CloudVpc();
+        rowOld.setId(52L);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-new")).thenReturn(rowNew);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-old")).thenReturn(rowOld);
+
+        poller.pollOnce();
+
+        verify(vpcDao).updateStatus(51L, "Available");
+        verify(operationService).markSuccess(eq(1001L), isNull());
+        verify(vpcDao).deleteById(52L);
+        verify(operationService).markSuccess(eq(1002L), isNull());
+    }
+
+    @Test
+    public void subnetCreateAndDeletePollAndThrottleSkipTick() {
+        CloudOperation opCreate = runningOp(1101L, OperationAction.CREATE_SUBNET, "subnet-new");
+        CloudOperation opDelete = runningOp(1102L, OperationAction.DELETE_SUBNET, "subnet-old");
+        when(operationDao.selectRunning(50)).thenReturn(Arrays.asList(opCreate, opDelete));
+
+        // 1. 限流跳过本轮
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), isNull(), isNull()))
+                .thenThrow(new ProviderException("docker", "RequestLimitExceeded", "限流", "req-s1", true));
+        poller.pollOnce();
+        verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
+
+        // 2. 正常完成创建与删除
+        Subnet liveNew = new Subnet();
+        liveNew.setSubnetId("subnet-new");
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), isNull(), isNull()))
+                .thenReturn(Collections.singletonList(liveNew));
+
+        CloudSubnet rowNew = new CloudSubnet();
+        rowNew.setId(61L);
+        CloudSubnet rowOld = new CloudSubnet();
+        rowOld.setId(62L);
+        when(subnetDao.selectByCloudId("docker", "local", "subnet-new")).thenReturn(rowNew);
+        when(subnetDao.selectByCloudId("docker", "local", "subnet-old")).thenReturn(rowOld);
+
+        poller.pollOnce();
+
+        verify(subnetDao).updateStatus(61L, "Available");
+        verify(operationService).markSuccess(eq(1101L), isNull());
+        verify(subnetDao).deleteById(62L);
+        verify(operationService).markSuccess(eq(1102L), isNull());
     }
 
     private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {

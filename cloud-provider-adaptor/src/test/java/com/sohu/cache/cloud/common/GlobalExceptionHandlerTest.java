@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 
 import javax.validation.Valid;
 import javax.validation.constraints.Min;
@@ -92,6 +93,27 @@ public class GlobalExceptionHandlerTest {
                 .andExpect(jsonPath("$.code").value("PROVIDER_ERROR"))
                 .andExpect(jsonPath("$.data.providerCode").value("docker"))
                 .andExpect(jsonPath("$.data.providerErrorCode").value("ImageNotFound"))
+                .andExpect(jsonPath("$.data.providerRequestId").value("req-1"))
+                .andExpect(jsonPath("$.data.throttling").value(false))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
+    public void mapsThrottlingProviderExceptionWithThrottlingTrue() throws Exception {
+        mockMvc.perform(get("/test/provider-throttle"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("PROVIDER_ERROR"))
+                .andExpect(jsonPath("$.data.providerErrorCode").value("Throttling"))
+                .andExpect(jsonPath("$.data.throttling").value(true));
+    }
+
+    @Test
+    public void mapsAsyncRequestTimeoutToStructuredJson503() throws Exception {
+        mockMvc.perform(get("/test/async-timeout"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("INTERNAL_ERROR"))
                 .andExpect(jsonPath("$.requestId").isNotEmpty());
     }
 
@@ -128,6 +150,16 @@ public class GlobalExceptionHandlerTest {
         @GetMapping("/test/provider-error")
         public ApiResponse<Void> providerError() {
             throw new ProviderException("docker", "ImageNotFound", "镜像不存在", "req-1", false);
+        }
+
+        @GetMapping("/test/provider-throttle")
+        public ApiResponse<Void> providerThrottle() {
+            throw new ProviderException("aliyun", "Throttling", "请求限流", "req-2", true);
+        }
+
+        @GetMapping("/test/async-timeout")
+        public ApiResponse<Void> asyncTimeout() {
+            throw new AsyncRequestTimeoutException();
         }
 
         @GetMapping("/test/ok")
