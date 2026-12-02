@@ -5,6 +5,7 @@ import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.common.GlobalExceptionHandler;
 import com.sohu.cache.cloud.common.PageResult;
 import com.sohu.cache.cloud.common.RequestIdFilter;
+import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
 import org.junit.Before;
 import org.junit.Test;
@@ -12,18 +13,22 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * OperationController MockMvc 单元测试
+ * OperationController MockMvc 单元测试：覆盖短轮询、异步长轮询唤醒与 waitSeconds 边界校验
  */
 @RunWith(MockitoJUnitRunner.class)
 public class OperationControllerTest {
@@ -31,11 +36,15 @@ public class OperationControllerTest {
     @Mock
     private OperationService operationService;
 
+    private OperationWaitRegistry waitRegistry;
     private MockMvc mockMvc;
 
     @Before
     public void setUp() {
-        mockMvc = MockMvcBuilders.standaloneSetup(new OperationController(operationService))
+        waitRegistry = new OperationWaitRegistry();
+        CpaProperties props = new CpaProperties();
+        props.getOperation().setWaitMaxSeconds(30);
+        mockMvc = MockMvcBuilders.standaloneSetup(new OperationController(operationService, waitRegistry, props))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .addFilters(new RequestIdFilter())
                 .build();
@@ -54,20 +63,58 @@ public class OperationControllerTest {
         when(operationService.page("RUNNING", "VM", null, 1, 20))
                 .thenReturn(PageResult.of(1L, 1, 20, Collections.singletonList(op1)));
 
-        mockMvc.perform(get("/v1/operations/42"))
+        MvcResult r1 = mockMvc.perform(get("/v1/operations/42"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(r1))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.id").value(42))
                 .andExpect(jsonPath("$.data.status").value("SUCCESS"))
                 .andExpect(jsonPath("$.data.vmIds[0]").value(101));
 
-        mockMvc.perform(get("/v1/operations").param("ids", "42,43"))
+        MvcResult r2 = mockMvc.perform(get("/v1/operations").param("ids", "42,43"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(r2))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].id").value(42));
 
-        mockMvc.perform(get("/v1/operations").param("status", "RUNNING").param("resourceType", "VM"))
+        MvcResult r3 = mockMvc.perform(get("/v1/operations").param("status", "RUNNING").param("resourceType", "VM"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(r3))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(1))
                 .andExpect(jsonPath("$.data.items[0].id").value(42));
+    }
+
+    @Test
+    public void longPollWakesUpWhenPollerMarksOperationTerminalAndRejectsOutOfBoundWaitSeconds() throws Exception {
+        OperationVO running = new OperationVO();
+        running.setId(88L);
+        running.setStatus("RUNNING");
+        OperationVO done = new OperationVO();
+        done.setId(88L);
+        done.setStatus("SUCCESS");
+        AtomicReference<OperationVO> ref = new AtomicReference<OperationVO>(running);
+        when(operationService.get(88L)).thenAnswer(inv -> ref.get());
+
+        MvcResult asyncResult = mockMvc.perform(get("/v1/operations/88").param("waitSeconds", "30"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        ref.set(done);
+        waitRegistry.notifyTerminal(88L);
+
+        mockMvc.perform(asyncDispatch(asyncResult))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(88))
+                .andExpect(jsonPath("$.data.status").value("SUCCESS"));
+
+        // waitSeconds=31 超过上限 30 -> 400 INVALID_PARAM
+        mockMvc.perform(get("/v1/operations/88").param("waitSeconds", "31"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
     }
 
     @Test

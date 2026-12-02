@@ -34,19 +34,33 @@ public class OperationService {
     public static final String STATUS_FAILED = "FAILED";
 
     private final CloudOperationDao operationDao;
+    private final OperationWaitRegistry waitRegistry;
     private final Clock clock;
     private final ObjectMapper objectMapper;
     private final Striped<Lock> submitLocks = Striped.lock(64);
 
     @Autowired
+    public OperationService(CloudOperationDao operationDao, OperationWaitRegistry waitRegistry) {
+        this(operationDao, waitRegistry, Clock.systemUTC());
+    }
+
     public OperationService(CloudOperationDao operationDao) {
-        this(operationDao, Clock.systemUTC());
+        this(operationDao, null, Clock.systemUTC());
     }
 
     public OperationService(CloudOperationDao operationDao, Clock clock) {
+        this(operationDao, null, clock);
+    }
+
+    public OperationService(CloudOperationDao operationDao, OperationWaitRegistry waitRegistry, Clock clock) {
         this.operationDao = operationDao;
+        this.waitRegistry = waitRegistry;
         this.clock = clock;
         this.objectMapper = new ObjectMapper();
+    }
+
+    public static boolean isTerminal(String status) {
+        return STATUS_SUCCESS.equals(status) || STATUS_FAILED.equals(status);
     }
 
     public boolean hasRunning(String resourceType, String resourceId, Long createOperationId) {
@@ -207,12 +221,20 @@ public class OperationService {
     public void markSuccess(Long operationId, String resultJson) {
         operationDao.updateStatus(operationId, STATUS_SUCCESS, null, null,
                 truncate(resultJson, 4096), Date.from(clock.instant()));
+        notifyWaiters(operationId);
     }
 
     public void markFailed(Long operationId, String errorCode, String errorMessage, String resultJson) {
         operationDao.updateStatus(operationId, STATUS_FAILED,
                 truncate(errorCode, 64), truncate(errorMessage, 1024),
                 truncate(resultJson, 4096), Date.from(clock.instant()));
+        notifyWaiters(operationId);
+    }
+
+    private void notifyWaiters(Long operationId) {
+        if (waitRegistry != null && operationId != null) {
+            waitRegistry.notifyTerminal(operationId);
+        }
     }
 
     public void touch(Long operationId) {
