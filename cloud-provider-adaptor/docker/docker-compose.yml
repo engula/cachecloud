@@ -9,6 +9,9 @@ services:
     ports:
       - "${CPA_MYSQL_PORT:-3306}:3306"
     volumes:
+      # initdb 脚本按文件名字典序执行：01 建 cachecloud-web 库 → 02 建适配器库(1.0) → 99 建账号
+      # 注意：1.1.sql 不能直接放进 initdb.d（该目录脚本的默认库是 MYSQL_DATABASE=cachecloud_open，
+      #       而 1.1.sql 的 ALTER 未带库名，会报 1146），改由 db-upgrade 一次性任务按库名执行
       - ../../cachecloud-web/sql/3.3.sql:/docker-entrypoint-initdb.d/01-cachecloud-open.sql:ro
       - ../sql/1.0.sql:/docker-entrypoint-initdb.d/02-cloud-provider-adaptor.sql:ro
       - ./mysql-init/99-users.sql:/docker-entrypoint-initdb.d/99-users.sql:ro
@@ -18,7 +21,9 @@ services:
       timeout: 5s
       retries: 20
     networks:
-      - cpa-devnet
+      cpa-devnet:
+        # 固定地址，避免 Docker IPAM 从 .2 起顺序分配时占用适配器的静态 IP 池（.11 起）
+        ipv4_address: ${CPA_MYSQL_IP:-172.28.0.2}
 
   redis:
     image: redis:6-alpine
@@ -26,7 +31,8 @@ services:
     ports:
       - "${CPA_REDIS_PORT:-6379}:6379"
     networks:
-      - cpa-devnet
+      cpa-devnet:
+        ipv4_address: ${CPA_REDIS_IP:-172.28.0.3}
 
   cpa-dev-repo:
     image: nginx:alpine
@@ -34,7 +40,37 @@ services:
     volumes:
       - ./repo:/usr/share/nginx/html:ro
     networks:
+      cpa-devnet:
+        ipv4_address: ${CPA_REPO_IP:-172.28.0.4}
+
+  # 一次性任务：把 sql/1.1.sql 应用到 cloud_provider_adaptor 库（1.0 → 1.1 增量变更）
+  # 幂等：每次 compose up 都会重跑一次，MODIFY COLUMN 可重复执行
+  db-upgrade:
+    image: mysql:8.0
+    container_name: cpa-dev-db-upgrade
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CPA_MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_HOST: mysql
+    volumes:
+      - ../sql/1.1.sql:/sql/1.1.sql:ro
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        for i in $$(seq 1 30); do
+          if mysqladmin ping -h "$$MYSQL_HOST" -uroot -p"$$MYSQL_ROOT_PASSWORD" --silent >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        mysql -h "$$MYSQL_HOST" -uroot -p"$$MYSQL_ROOT_PASSWORD" -D cloud_provider_adaptor < /sql/1.1.sql
+        echo "sql/1.1.sql 已应用到 cloud_provider_adaptor 库"
+    networks:
       - cpa-devnet
+    restart: "no"
 
 networks:
   cpa-devnet:
@@ -44,4 +80,6 @@ networks:
       cpa.devnet: "true"
     ipam:
       config:
+        # 基础组件网段；适配器的静态 IP 池（cpa.docker.ip-start，默认 172.28.0.11）位于同一网段，
+        # 因此本网络内的容器一律显式指定地址（.2-.9 为基础设施保留段），Docker 不再自动分配
         - subnet: ${CPA_DOCKER_SUBNET:-172.28.0.0/24}
