@@ -378,43 +378,52 @@ Cloud subnets (Alibaba Cloud vSwitch / AWS Subnet) are **single-AZ resources**, 
 | `AwsModelMapper` | SDK → normalized (pure) | `toVmStatus(stateName, action)`: `pending` → `PENDING` (CREATE/unknown) or `STARTING` (START); `shutting-down` → `TERMINATING`; `stopping` → `STOPPING`; `running/stopped/terminated` direct; `toVmInstance(Instance, az)`: cpu = `cpuOptions.coreCount × threadsPerCore` (fallback `vCpuInfo`), memory from the spec catalog, disk = Σ `blockDeviceMappings.ebs.volumeSize`; `toCallerIdentity` |
 | `AwsCloudProvider` | `@Component("awsCloudProvider")` | `invoke()` catches `Ec2Exception` / `StsException` → `ProviderException`; `runInstances`: `MinCount=MaxCount`, `ClientToken`, `UserData` (Base64), `TagSpecifications` (`Name = namePrefix + index` + request tags), `BlockDeviceMappings`, and when `assignPublicIp` is set `NetworkInterfaces(DeviceIndex 0, SubnetId, Groups, AssociatePublicIpAddress)` **instead of** top-level `SubnetId`/`SecurityGroupIds`; `listInstances` by `instance-id` / `private-ip-address` filters; `ensureSecurityGroup` via `describeSecurityGroups` → `createSecurityGroup` → `authorizeSecurityGroupIngress` for missing `IpPermissions`; `deleteInstance` → `terminateInstances`; `ensureSshKeyPair`: `describeKeyPairs` / `importKeyPair` per §3.17 |
 
+### 3.9b `provider.gcp`
+
+| Class | Responsibility | Key points |
+|---|---|---|
+| `GcpClientFactory` | Google Auth + REST clients | Official `google-auth-library-oauth2-http` (Java 8, zero gRPC/Netty/Protobuf/`log4j-api`). Reuses the 4 `CredentialAuthType` values without DDL changes (`projectId` from `extra.projectId`, fallback SA JSON `project_id` or GCE metadata): `AK_SK` → `ServiceAccountCredentials.fromStream(accessKeySecret)` (`accessKeyId` = SA `client_email`, auto-extracted when omitted); `STS_TOKEN` → `GoogleCredentials.create(new AccessToken(securityToken, tokenExpiration))`; `ASSUME_ROLE` → `ImpersonatedCredentials.create(sourceCredentials, targetPrincipal=roleArn, ..., lifetime)` with `baseSource=STORED` (base SA JSON) or `baseSource=RUNTIME` (host ADC / GCE metadata); `RUNTIME_IDENTITY` → `GoogleCredentials.getApplicationDefault()`. Scoped to `https://www.googleapis.com/auth/compute`. Cached per `(credentialId, cacheKey)` in `CredentialClientRegistry`. |
+| `GcpComputeClient` | Compute Engine v1 REST client | Lightweight Jackson + `HttpURLConnection` wrapper around `https://compute.googleapis.com/compute/v1/projects/{project}/...` using `GoogleCredentials.getRequestMetadata()` Bearer auth and configured timeouts. Handles `nextPageToken` pagination, `404` resource-not-found, `409` duplicate, and `429`/`503`/`rateLimitExceeded`/`quotaExceeded` → `ProviderException(..., throttling=true)`. |
+| `GcpModelMapper` | REST JSON → normalized (pure) | `toVmStatus(gceStatus, action)`: `PROVISIONING`/`STAGING` → `PENDING` (`STARTING` on `START_VM`); `RUNNING` → `RUNNING`; `STOPPING`/`SUSPENDING` → `STOPPING`; **`TERMINATED`/`SUSPENDED` → `STOPPED`** (GCE calls a stopped VM `TERMINATED`, while a deleted VM disappears with 404); `toInstanceSpec` maps `guestCpus`, `memoryMb`, ARM64 (`t2a`/`c4a`), family & category; normalizes GCP labels (`[a-z0-9_-]`) and canonical instance IDs (`<zone>/<name>`). |
+| `GcpCloudProvider` | `@Component("gcpCloudProvider")` | `code = "gcp"`, `displayName = "GCP (Google Cloud Platform)"`. `verifyCredential` validates token + `GET /projects/{project}`; `listRegions`/`listZones`/`listInstanceSpecs`/`listImages` (`cpa.provider.gcp.image-projects`); `listVpcs`/`createVpc` (custom subnet mode)/`deleteVpc`; `listSubnets`/`createSubnet`/`deleteSubnet`; `ensureSecurityGroup` idempotently creates/updates VPC firewall rules targeting network tag `securityGroupName` (`tcp:22`, `tcp:6379-65535`, intra-subnet `all`); `ensureSshKeyPair` validates and returns key ref (injected via GCE metadata `ssh-keys` at launch); `runInstances` submits per-instance `instances.insert` with deterministic UUID `requestId` from `clientToken`, decodes Base64 `userData` to raw `#cloud-config` UTF-8 for GCE metadata `user-data`, attaches `ONE_TO_ONE_NAT` only when `assignPublicIp=true`, boot/data `pd-balanced` disks (`autoDelete=true`), network tag & labels; `listInstances` via `aggregated/instances`; `start`/`stop`/`reset`/`delete`. |
+
 ### 3.10 Provider API mapping and status mapping
 
-| Capability | Alibaba Cloud (ECS `20140526`, VPC `20160428`) | AWS (EC2 / STS, SDK v2) |
-|---|---|---|
-| Verify credential / caller identity | STS `GetCallerIdentity` (`AccountId`, `Arn`, `UserIdentityType`); fallback `DescribeRegions` | `StsClient.getCallerIdentity()` (`Account`, `Arn`, `UserId`) |
-| Regions / zones | `DescribeRegions` / `DescribeZones(RegionId)` | `describeRegions(allRegions=false)` / `describeAvailabilityZones` |
-| Types available in a zone | `DescribeAvailableResource(DestinationResource=InstanceType, ZoneId, InstanceChargeType=PostPaid)` | `describeInstanceTypeOfferings(LocationType=availability-zone)` |
-| Specs + arch | `DescribeInstanceTypes` → `Cpu`, `Memory`, `CpuArchitecture` (verify; fallback name) | `describeInstanceTypes` → `VCpuInfo.DefaultVCpus`, `MemoryInfo.SizeInMiB`, `ProcessorInfo.SupportedArchitectures` |
-| Images + arch | `DescribeImages(ImageOwnerAlias=system, OSType=linux, Platform∈{CentOS,Ubuntu})` → `Architecture` (verify) | `describeImages(Owners=<configured ids>, Filters state=available)` → `Architecture` |
-| VPC create / delete / list | `CreateVpc` / `DeleteVpc` / `DescribeVpcs` | `createVpc` / `deleteVpc` / `describeVpcs` |
-| Subnet create / delete / list | `CreateVSwitch` / `DeleteVSwitch` / `DescribeVSwitches` | `createSubnet` / `deleteSubnet` / `describeSubnets` |
-| Security group | `CreateSecurityGroup(VpcId)`, `AuthorizeSecurityGroup` (ingress), `DescribeSecurityGroups`, `DescribeSecurityGroupAttribute` | `createSecurityGroup(VpcId)`, `authorizeSecurityGroupIngress`, `describeSecurityGroups` |
-| SSH key pair (import CacheCloud's public key) | `DescribeKeyPairs(KeyPairFingerprint)`, `ImportKeyPair(KeyPairName, PublicKeyBody)`, `RunInstances(KeyPairName)` | `describeKeyPairs(KeyNames)` → `KeyFingerprint`, `importKeyPair(KeyName, PublicKeyMaterial)`, `runInstances(KeyName)` |
-| Create VMs | `RunInstances(InstanceChargeType=PostPaid, ZoneId, VSwitchId, SecurityGroupId, KeyPairName, UserData(b64), SystemDisk.Size, DataDisk.N.Size, InternetMaxBandwidthOut when assignPublicIp, Amount, ClientToken)` | `runInstances(ImageId, InstanceType, Min=Max=count, ClientToken, KeyName, UserData, BlockDeviceMappings, TagSpecifications [, NetworkInterfaces])` |
-| List / get VMs | `DescribeInstances(InstanceIds=[…])` → `PrivateIpAddress.IpAddress[]`, `Status`, `Cpu`, `Memory` | `describeInstances(Filters instance-id=…)` → `Reservations → Instances` |
-| Start / stop / reboot | `StartInstance` / `StopInstance(ForceStop, StoppedMode=StopCharging)` / `RebootInstance(ForceStop)` | `startInstances` / `stopInstances(Force)` / `rebootInstances` |
-| Delete VM | `DeleteInstance(Terminate=true)` | `terminateInstances` |
-| Idempotency token | `ClientToken` = `cpa-op-<operationId>-<zone>` | `ClientToken` = same |
-| "Gone" after release | instance vanishes from `DescribeInstances` | `terminated`, later vanishes |
-| Static credentials | `credentials-java` `Config.type = access_key` / `sts` (+`securityToken`) | `StaticCredentialsProvider` with `AwsBasicCredentials` / `AwsSessionCredentials` |
-| Assume role (auto-refresh) | `Config.type = ram_role_arn` + `roleArn`, `roleSessionName`, `externalId`, `policy`, `roleSessionExpiration` | `StsAssumeRoleCredentialsProvider` with `refreshRequest(AssumeRoleRequest{…})` |
-| Runtime identity | `new Client()` default chain (`ALIBABA_CLOUD_*` env, `~/.alibabacloud/credentials`, ECS RAM role, OIDC role) | `DefaultCredentialsProvider.create()` (env/system props, shared file, ECS container, EC2 instance profile, `AWS_WEB_IDENTITY_TOKEN_FILE`) |
+| Capability | Alibaba Cloud (ECS `20140526`, VPC `20160428`) | AWS (EC2 / STS, SDK v2) | GCP (Compute Engine v1 REST + `google-auth`) |
+|---|---|---|---|
+| Verify credential / caller identity | STS `GetCallerIdentity` (`AccountId`, `Arn`, `UserIdentityType`); fallback `DescribeRegions` | `StsClient.getCallerIdentity()` (`Account`, `Arn`, `UserId`) | OAuth2 token refresh + `GET /projects/{project}` → `accountId=projectId`, `arn=gcp:project:<project>:sa:<email>` |
+| Regions / zones | `DescribeRegions` / `DescribeZones(RegionId)` | `describeRegions(allRegions=false)` / `describeAvailabilityZones` | `regions.list` / `zones.list` (filtered by region) |
+| Types available in a zone | `DescribeAvailableResource(DestinationResource=InstanceType, ZoneId, InstanceChargeType=PostPaid)` | `describeInstanceTypeOfferings(LocationType=availability-zone)` | `zones/{zone}/machineTypes` (or region `aggregated/machineTypes`) |
+| Specs + arch | `DescribeInstanceTypes` → `Cpu`, `Memory`, `CpuArchitecture` (verify; fallback name) | `describeInstanceTypes` → `VCpuInfo.DefaultVCpus`, `MemoryInfo.SizeInMiB`, `ProcessorInfo.SupportedArchitectures` | `machineTypes` → `guestCpus`, `memoryMb`, `t2a`/`c4a` → `arm64` else `x86_64` |
+| Images + arch | `DescribeImages(ImageOwnerAlias=system, OSType=linux, Platform∈{CentOS,Ubuntu})` → `Architecture` (verify) | `describeImages(Owners=<configured ids>, Filters state=available)` → `Architecture` | `projects/{imageProject}/global/images` (non-deprecated, `architecture`) |
+| VPC create / delete / list | `CreateVpc` / `DeleteVpc` / `DescribeVpcs` | `createVpc` / `deleteVpc` / `describeVpcs` | `global/networks` (`autoCreateSubnetworks=false` on create) |
+| Subnet create / delete / list | `CreateVSwitch` / `DeleteVSwitch` / `DescribeVSwitches` | `createSubnet` / `deleteSubnet` / `describeSubnets` | `regions/{region}/subnetworks` |
+| Security group | `CreateSecurityGroup(VpcId)`, `AuthorizeSecurityGroup` (ingress), `DescribeSecurityGroups`, `DescribeSecurityGroupAttribute` | `createSecurityGroup(VpcId)`, `authorizeSecurityGroupIngress`, `describeSecurityGroups` | `global/firewalls` (idempotent ingress rules per VPC scoped by `targetTags=[sgName]`) |
+| SSH key pair (import CacheCloud's public key) | `DescribeKeyPairs(KeyPairFingerprint)`, `ImportKeyPair(KeyPairName, PublicKeyBody)`, `RunInstances(KeyPairName)` | `describeKeyPairs(KeyNames)` → `KeyFingerprint`, `importKeyPair(KeyName, PublicKeyMaterial)`, `runInstances(KeyName)` | Deterministic ref + GCE instance metadata `ssh-keys` (`<user>:<pubKey>`) + `cloud-init` `user-data` |
+| Create VMs | `RunInstances(InstanceChargeType=PostPaid, ZoneId, VSwitchId, SecurityGroupId, KeyPairName, UserData(b64), SystemDisk.Size, DataDisk.N.Size, InternetMaxBandwidthOut when assignPublicIp, Amount, ClientToken)` | `runInstances(ImageId, InstanceType, Min=Max=count, ClientToken, KeyName, UserData, BlockDeviceMappings, TagSpecifications [, NetworkInterfaces])` | `zones/{zone}/instances` (`insert`, `requestId=UUID(clientToken+i)`, raw `#cloud-config` in `metadata.user-data`, `pd-balanced` disks, `ONE_TO_ONE_NAT` if `assignPublicIp`, tags & labels) |
+| List / get VMs | `DescribeInstances(InstanceIds=[…])` → `PrivateIpAddress.IpAddress[]`, `Status`, `Cpu`, `Memory` | `describeInstances(Filters instance-id=…)` → `Reservations → Instances` | `aggregated/instances` & `zones/{zone}/instances/{name}` (canonical ID `<zone>/<name>`) |
+| Start / stop / reboot | `StartInstance` / `StopInstance(ForceStop, StoppedMode=StopCharging)` / `RebootInstance(ForceStop)` | `startInstances` / `stopInstances(Force)` / `rebootInstances` | `instances.start` / `instances.stop` / `instances.reset` |
+| Delete VM | `DeleteInstance(Terminate=true)` | `terminateInstances` | `instances.delete` |
+| Idempotency token | `ClientToken` = `cpa-op-<operationId>-<zone>` | `ClientToken` = same | `requestId` = deterministic UUIDv3 from `clientToken + "-" + index` |
+| "Gone" after release | instance vanishes from `DescribeInstances` | `terminated`, later vanishes | HTTP `404` / vanishes from `aggregated/instances` |
+| Static credentials | `credentials-java` `Config.type = access_key` / `sts` (+`securityToken`) | `StaticCredentialsProvider` with `AwsBasicCredentials` / `AwsSessionCredentials` | `ServiceAccountCredentials.fromStream` (`AK_SK`) / `GoogleCredentials.create(AccessToken)` (`STS_TOKEN`) |
+| Assume role (auto-refresh) | `Config.type = ram_role_arn` + `roleArn`, `roleSessionName`, `externalId`, `policy`, `roleSessionExpiration` | `StsAssumeRoleCredentialsProvider` with `refreshRequest(AssumeRoleRequest{…})` | `ImpersonatedCredentials` (`targetPrincipal=roleArn`, `baseSource=STORED|RUNTIME`, `lifetime`) |
+| Runtime identity | `new Client()` default chain (`ALIBABA_CLOUD_*` env, `~/.alibabacloud/credentials`, ECS RAM role, OIDC role) | `DefaultCredentialsProvider.create()` (env/system props, shared file, ECS container, EC2 instance profile, `AWS_WEB_IDENTITY_TOKEN_FILE`) | `GoogleCredentials.getApplicationDefault()` (GCE metadata server, GKE Workload Identity, `GOOGLE_APPLICATION_CREDENTIALS`) |
 
-SDK exceptions (`com.aliyun.tea.TeaException`, `software.amazon.awssdk.services.ec2.model.Ec2Exception`, `StsException`) → `ProviderException(providerCode, code, message)`; throttling (`Throttling`, `Throttling.User`, `RequestLimitExceeded`) inside the poller → skip the tick instead of failing the operation.
+SDK exceptions (`com.aliyun.tea.TeaException`, `software.amazon.awssdk.services.ec2.model.Ec2Exception`, `StsException`, GCE REST error JSON) → `ProviderException(providerCode, code, message)`; throttling (`Throttling`, `Throttling.User`, `RequestLimitExceeded`, `rateLimitExceeded`, `quotaExceeded`, HTTP `429`/`503`) inside the poller → skip the tick instead of failing the operation.
 
 **Normalized `VmStatus` mapping**
 
-| `VmStatus` | Alibaba Cloud ECS `Status` | AWS EC2 `State.Name` |
-|---|---|---|
-| `PENDING` | `Pending` | `pending` (action = CREATE or unknown) |
-| `STARTING` | `Starting` | `pending` (action = START) |
-| `RUNNING` | `Running` | `running` |
-| `STOPPING` | `Stopping` | `stopping` |
-| `TERMINATING` | `Stopping` (action = DELETE) | `shutting-down` |
-| `STOPPED` | `Stopped` | `stopped` |
-| `TERMINATED` | instance not found | `terminated` or not found |
-| `UNKNOWN` | anything else | anything else |
+| `VmStatus` | Alibaba Cloud ECS `Status` | AWS EC2 `State.Name` | GCP GCE `status` |
+|---|---|---|---|
+| `PENDING` | `Pending` | `pending` (action = CREATE or unknown) | `PROVISIONING`, `STAGING` (action ≠ START) |
+| `STARTING` | `Starting` | `pending` (action = START) | `PROVISIONING`, `STAGING` (action = START) |
+| `RUNNING` | `Running` | `running` | `RUNNING` |
+| `STOPPING` | `Stopping` | `stopping` | `STOPPING`, `SUSPENDING` |
+| `TERMINATING` | `Stopping` (action = DELETE) | `shutting-down` | `STOPPING` (action = DELETE) |
+| `STOPPED` | `Stopped` | `stopped` | `TERMINATED`, `SUSPENDED` |
+| `TERMINATED` | instance not found | `terminated` or not found | instance not found (`404`) |
+| `UNKNOWN` | anything else | anything else | anything else |
 
 AWS `pending` / `shutting-down` are ambiguous between start/create and terminate; the mapper therefore takes the `OperationAction`. Whether Alibaba Cloud reports a distinct `Starting` status must be confirmed in the real-account smoke test (plan phase 6). Docker mapping: §3.12.
 
@@ -511,7 +520,7 @@ Create/delete run through `OperationService.submit` (§3.18); the poller complet
 | Element | Design |
 |---|---|
 | Home network, declared | `cpa.network.home.provider-code`, `region-id`, `vpc-id`, `private-ip` (the ops host's private IP inside that VPC), optional `subnet-id`; mandatory in `strict` mode |
-| Home network, detected | `InstanceMetadataDetector` (1 s timeout, never throws): Alibaba Cloud `http://100.100.100.200/latest/meta-data/{instance-id,region-id,zone-id,vpc-id,private-ipv4}`; AWS IMDSv2 (`PUT` token, then `/latest/meta-data/{instance-id,placement/region,network/interfaces/macs/<mac>/vpc-id,local-ipv4}`); `docker` / `mock` / bare metal → none (paths to verify at implementation) |
+| Home network, detected | `InstanceMetadataDetector` (1 s timeout, never throws): Alibaba Cloud `http://100.100.100.200/latest/meta-data/{instance-id,region-id,zone-id,vpc-id,private-ipv4}`; AWS IMDSv2 (`PUT` token, then `/latest/meta-data/{instance-id,placement/region,network/interfaces/macs/<mac>/vpc-id,local-ipv4}`); GCP metadata server (`Metadata-Flavor: Google`, `http://metadata.google.internal/computeMetadata/v1/instance/{id,zone,network-interfaces/0/network,network-interfaces/0/ip}`); `docker` / `mock` / bare metal → none |
 | Enforcement mode | `cpa.network.enforce-mode`: `online` → **`strict`**, `test` → `warn`, `local` → `off`. `strict`: target `vpcId` = `home.vpc-id` **or** ∈ `cpa.network.allowed-vpcs` (explicitly peered), **and** `regionId` = `home.region-id`; otherwise `409 VPC_MISMATCH`. `warn`: same evaluation, logged and returned as `warnings[]` but allowed. `off`: skipped (local home is `vpc-local`/`cpa-devnet` by construction) |
 | Startup self-check | `strict` + metadata available: detected `vpc-id`/`region-id` must equal the declared ones, otherwise **refuse to start** (`"当前主机位于 VPC <detected>/<region>, 与 cpa.network.home 配置 <declared> 不一致"`); metadata unavailable → `WARN` that the check is declarative only; `strict` without `home.vpc-id` → refuse to start |
 | Check points | `VmService.create()`, `VmService.estimate()`, `NetworkService.createSubnet()` (must be inside the home VPC), `NetworkService.createVpc()` (**refused in strict mode**); `sync` is exempt (read-only) |
