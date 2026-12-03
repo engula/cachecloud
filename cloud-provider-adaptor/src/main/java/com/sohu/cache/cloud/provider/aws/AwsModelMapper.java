@@ -93,7 +93,12 @@ public final class AwsModelMapper {
         if (isBlank(shortFamily)) {
             return "general";
         }
-        char first = Character.toLowerCase(shortFamily.trim().charAt(0));
+        String family = shortFamily.trim().toLowerCase(Locale.ROOT);
+        // i3/i3en/i4 为本地 NVMe 存储优化型（实例存储），不属于内存优化型
+        if (family.startsWith("i3") || family.startsWith("i4")) {
+            return "local";
+        }
+        char first = family.charAt(0);
         if (first == 'r' || first == 'x' || first == 'i' || first == 'd') {
             return "memory";
         }
@@ -213,7 +218,7 @@ public final class AwsModelMapper {
         String arch = normalizeArch(
                 src.architectureAsString() == null ? null : java.util.Collections.singletonList(src.architectureAsString()),
                 name);
-        return new Image(src.imageId(), name, osType, osVersion, arch);
+        return new Image(src.imageId(), name, osType, osVersion, arch, src.rootDeviceName());
     }
 
     public static Vpc toVpc(software.amazon.awssdk.services.ec2.model.Vpc src) {

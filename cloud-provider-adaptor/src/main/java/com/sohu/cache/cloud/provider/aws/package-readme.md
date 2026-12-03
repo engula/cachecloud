@@ -13,17 +13,20 @@ AWS（Amazon Web Services）EC2 / VPC / STS 云厂商后端实现（设计文档
   - 所有 `Ec2Client`、`StsClient`、底层 `baseSts` 与 `StsAssumeRoleCredentialsProvider` 均注册至 `CredentialClientRegistry`，在密钥轮换、驱逐或应用停机时自动 `close()`；临时未持久化凭证（`id == null`）通过 `openStsClient()` 返回 `StsClientHandle`，关闭时完整释放整条 AssumeRole 依赖链。
 - `AwsModelMapper` — AWS SDK v2 响应到归一化模型的无状态转换器：
   - 状态映射含 `pending` 消歧（`OperationAction.START_VM` → `STARTING`，其他 → `PENDING`）及 `shutting-down` → `TERMINATING`。
-  - 规格映射支持 `vCpuInfo.defaultVCpus`、`memoryInfo.sizeInMiB`、`x86_64`/`arm64`（含 Graviton `g` 家族回退）、短族名与 `memory`/`compute`/`general` 分类。
+  - 规格映射支持 `vCpuInfo.defaultVCpus`、`memoryInfo.sizeInMiB`、`x86_64`/`arm64`（含 Graviton `g` 家族回退）、短族名与 `memory`/`compute`/`general`/`local` 分类（`i3`/`i3en`/`i4` 为本地 NVMe 存储优化型 → `local`）。
   - 限流错误判定覆盖 `RequestLimitExceeded`、`Throttling`、`ThrottlingException`、`TooManyRequestsException`、`RequestThrottled`、`EC2ThrottledException` 以及 HTTP `429`/`503`。
+  - `toImage` 原样透传 AMI 的 `RootDeviceName`（归一化模型 `Image.rootDeviceName`）。
 - `AwsCloudProvider` — `CloudProvider` 实现（`code = "aws"`，Spring Bean 名 `awsCloudProvider`）：
   - **凭证校验**：`StsClient.getCallerIdentity`（临时调用自动释放句柄）。
-  - **元数据**：`describeRegions(allRegions=false)`、`describeAvailabilityZones(state=available)`、`describeInstanceTypeOfferings` + ≤100 批 `describeInstanceTypes(instanceTypesWithStrings)`、`describeImages`（按 `cpa.provider.aws.image-owner-ids`、`state=available`、`virtualization-type=hvm`、`root-device-type=ebs` 过滤）。
+  - **元数据**：`describeRegions(allRegions=false)`、`describeAvailabilityZones(state=available)`、`describeInstanceTypeOfferings` + ≤100 批 `describeInstanceTypes(instanceTypesWithStrings)`、`describeImages`（按 `cpa.provider.aws.image-owner-ids`、`state=available`、`virtualization-type=hvm`、`root-device-type=ebs` 过滤，**按 `NextToken` 翻页**，单页 1000 条）。
   - **网络**：`describeVpcs` / `createVpc`（自动打 `Name` 标签）/ `deleteVpc`、`describeSubnets` / `createSubnet`（自动打 `Name` 标签）/ `deleteSubnet`；`ensureSecurityGroup` 幂等补齐入站规则（TCP 22、TCP 6379-65535、子网内 `-1`）；`ensureSshKeyPair` 比对 MD5/SHA-256 指纹，冲突时派生 `<name>-<fp8>` 导入、绝不覆盖旧密钥。
   - **云主机生命周期**：
     - `runInstances`：严格遵守 AWS API 规则——当 `assignPublicIp=true` 时通过 `NetworkInterfaces(deviceIndex=0, subnetId, groups, associatePublicIpAddress=true)` 指定网卡且不设顶层 `subnetId`/`securityGroupIds`；`assignPublicIp=false` 时设顶层 `subnetId`/`securityGroupIds`。`userData` 由 `CloudInitUserData` 预先 Base64 编码后原样透传；支持 gp3 系统盘/数据盘（`deleteOnTermination=true`）与 `Name` + 自定义 `TagSpecification`。
-    - `listInstances` 支持超过 100 项的 `instanceIds` / `privateIps` 分批查询，支持 `vpc-id`、`subnet-id`、`availability-zone` 与 `cpa:role` 标签过滤。
+    - **根盘设备名（X1 修复）**：根卷按 AMI 自带的 `RootDeviceName` 绑定，**严禁按客户端传入的 `osType` 猜测**。取值顺序：① `RunVmRequest.rootDeviceName`（调用方透传）；② 创建前调用 `describeImages(imageIds=[ami])` 读取 AMI 的 `RootDeviceName`；③ 两者都没有时回退到显式常量 `AwsCloudProvider.DEFAULT_ROOT_DEVICE_NAME = "/dev/sda1"` 并打印告警（若与实际 AMI 不符，EC2 会直接返回 `InvalidBlockDeviceMapping` 快速失败，而不是静默挂错根盘）。
+    - `listInstances` 支持超过 100 项的 `instanceIds` / `privateIps` **按维度独立分批**（EC2 的多个 Filter 之间是 AND 关系，id 与 IP 混在同一请求会漏掉跨分片的实例），合并后按 instanceId 去重；支持 `vpc-id`、`subnet-id`、`availability-zone` 与 `cpa:role` 标签过滤。
     - `getInstance` 对 `InvalidInstanceID.NotFound` 静默返回 `null`。
     - `startInstance` / `stopInstance(force)` / `rebootInstance` / `deleteInstance(terminateInstances)`。
+  - **分页上限告警**：`describeImages` / `describeVpcs` / `describeSubnets` / `describeInstances` 达到 50 页上限时打印 WARN，避免静默截断。
   - 统一异常处理：所有 `AwsServiceException` / `SdkClientException` 转换为 `ProviderException`（携带错误码、请求 ID 与 `throttling` 标记，由全局处理器返回 HTTP 422）。
 
 ## 依赖基线（Java 8 兼容）

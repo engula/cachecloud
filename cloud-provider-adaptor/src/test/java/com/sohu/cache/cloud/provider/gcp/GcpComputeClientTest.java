@@ -67,6 +67,14 @@ public class GcpComputeClientTest {
         server.createContext("/projects/p1/throttled", exchange ->
                 respond(exchange, 429, "{\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\",\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}"));
 
+        // 规范状态码 + reason + 请求 ID（trace context）测试
+        server.createContext("/projects/p1/forbidden", exchange -> {
+            exchange.getResponseHeaders().add("X-Cloud-Trace-Context", "trace-abc");
+            exchange.getResponseHeaders().add("X-GUploader-UploadID", "gcs-upload-id");
+            respond(exchange, 403, "{\"error\":{\"code\":403,\"message\":\"Permission denied\","
+                    + "\"status\":\"PERMISSION_DENIED\",\"errors\":[{\"reason\":\"forbidden\",\"domain\":\"global\"}]}}");
+        });
+
         server.start();
         String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
         GoogleCredentials creds = GoogleCredentials.create(
@@ -104,6 +112,20 @@ public class GcpComputeClientTest {
                     return "gcp".equals(pe.getProviderCode())
                             && "rateLimitExceeded".equals(pe.getProviderErrorCode())
                             && pe.isThrottling();
+                });
+    }
+
+    @Test
+    public void keepsCanonicalStatusAndCarriesReasonAndTraceContextRequestId() {
+        assertThatThrownBy(() -> client.get("/projects/p1/forbidden"))
+                .isInstanceOf(ProviderException.class)
+                .matches(e -> {
+                    ProviderException pe = (ProviderException) e;
+                    // 规范状态码为主，reason 只作为补充信息；请求 ID 取自 trace context
+                    return "PERMISSION_DENIED".equals(pe.getProviderErrorCode())
+                            && pe.getProviderMessage().contains("forbidden")
+                            && pe.getProviderMessage().contains("403")
+                            && "trace-abc".equals(pe.getProviderRequestId());
                 });
     }
 

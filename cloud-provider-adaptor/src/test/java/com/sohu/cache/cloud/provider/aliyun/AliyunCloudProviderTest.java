@@ -541,6 +541,180 @@ public class AliyunCloudProviderTest {
         assertThat(freshKp.isImported()).isTrue();
     }
 
+    @Test
+    public void passesRequestedOsTypeToDescribeImages() throws Exception {
+        when(ecsClient.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(new DescribeImagesResponse().setBody(new DescribeImagesResponseBody()
+                        .setImages(new DescribeImagesResponseBody.DescribeImagesResponseBodyImages()
+                                .setImage(Arrays.asList(
+                                        new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                .setImageId("img-ubuntu").setPlatform("Ubuntu"),
+                                        new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                .setImageId("img-windows").setPlatform("Windows"))))));
+
+        List<Image> windowsImgs = provider.listImages(cred, "cn-hangzhou", "windows");
+        assertThat(windowsImgs).extracting(Image::getImageId).containsExactly("img-windows");
+
+        ArgumentCaptor<DescribeImagesRequest> imgCap = ArgumentCaptor.forClass(DescribeImagesRequest.class);
+        verify(ecsClient).describeImages(imgCap.capture());
+        assertThat(imgCap.getValue().getOSType()).isEqualTo("windows");
+    }
+
+    @Test
+    public void warnsWhenImagePageCapIsReached() throws Exception {
+        // 镜像页数上限可配置，达到上限时告警而不是静默截断
+        AliyunCloudProvider cappedProvider = new AliyunCloudProvider(clientFactory, 2);
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(AliyunCloudProvider.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            when(ecsClient.describeImages(any(DescribeImagesRequest.class)))
+                    .thenReturn(new DescribeImagesResponse().setBody(new DescribeImagesResponseBody()
+                            .setImages(new DescribeImagesResponseBody.DescribeImagesResponseBodyImages()
+                                    .setImage(Collections.nCopies(100,
+                                            new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                    .setImageId("img-full").setPlatform("Ubuntu"))))));
+            List<Image> capped = cappedProvider.listImages(cred, "cn-hangzhou", null);
+            assertThat(capped).hasSize(200);
+            verify(ecsClient, times(2)).describeImages(any(DescribeImagesRequest.class));
+            assertThat(appender.list).anyMatch(e -> e.getLevel().toString().equals("WARN")
+                    && e.getFormattedMessage().contains("DescribeImages"));
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    public void chunksInstanceIdsAndPrivateIpsIndependently() throws Exception {
+        java.util.List<String> manyIds = new java.util.ArrayList<String>(120);
+        java.util.List<String> manyIps = new java.util.ArrayList<String>(120);
+        for (int i = 0; i < 120; i++) {
+            manyIds.add("i-mix-" + i);
+            manyIps.add("192.0.2." + (i + 1));
+        }
+        when(ecsClient.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()
+                        .setInstances(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstances()
+                                .setInstance(Collections.singletonList(
+                                        new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance()
+                                                .setInstanceId("i-mix-0").setStatus("Running"))))));
+
+        VmFilter f = new VmFilter();
+        f.setInstanceIds(manyIds);
+        f.setPrivateIps(manyIps);
+        provider.listInstances(cred, "cn-hangzhou", f);
+
+        ArgumentCaptor<DescribeInstancesRequest> cap = ArgumentCaptor.forClass(DescribeInstancesRequest.class);
+        verify(ecsClient, times(4)).describeInstances(cap.capture());
+        for (DescribeInstancesRequest sent : cap.getAllValues()) {
+            assertThat(sent.getInstanceIds() == null || sent.getPrivateIpAddresses() == null).isTrue();
+            assertThat(jsonArraySize(sent.getInstanceIds())).isLessThanOrEqualTo(100);
+            assertThat(jsonArraySize(sent.getPrivateIpAddresses())).isLessThanOrEqualTo(100);
+        }
+    }
+
+    @Test
+    public void rejectsNullKeyPairName() {
+        assertThatThrownBy(() -> provider.ensureSshKeyPair(cred, "cn-hangzhou", null, "ssh-rsa AAAA"))
+                .isInstanceOf(com.sohu.cache.cloud.common.CpaException.class);
+    }
+
+    @Test
+    public void scansAllSecurityGroupPagesBeforeCreatingDuplicate() throws Exception {
+        DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup other =
+                new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup()
+                        .setSecurityGroupId("sg-other").setSecurityGroupName("other-sg");
+        DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup target =
+                new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup()
+                        .setSecurityGroupId("sg-page2").setSecurityGroupName("cachecloud-redis-sg");
+        when(ecsClient.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+                .thenReturn(new DescribeSecurityGroupsResponse().setBody(new DescribeSecurityGroupsResponseBody()
+                        .setSecurityGroups(new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroups()
+                                .setSecurityGroup(Collections.nCopies(50, other)))))
+                .thenReturn(new DescribeSecurityGroupsResponse().setBody(new DescribeSecurityGroupsResponseBody()
+                        .setSecurityGroups(new DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroups()
+                                .setSecurityGroup(Collections.singletonList(target)))));
+        when(ecsClient.describeSecurityGroupAttribute(any(DescribeSecurityGroupAttributeRequest.class)))
+                .thenReturn(new DescribeSecurityGroupAttributeResponse().setBody(new DescribeSecurityGroupAttributeResponseBody()));
+
+        String sgId = provider.ensureSecurityGroup(cred, "cn-hangzhou", "vpc-1",
+                new SecurityGroupSpec("cachecloud-redis-sg", Collections.<String>emptyList(), Collections.<String>emptyList(), null));
+        assertThat(sgId).isEqualTo("sg-page2");
+        verify(ecsClient, never()).createSecurityGroup(any(CreateSecurityGroupRequest.class));
+    }
+
+    @Test
+    public void scansAllKeyPairPagesBeforeImportingDuplicate() throws Exception {
+        String pubKey = "ssh-rsa " + Base64.getEncoder().encodeToString("multi-page-key".getBytes(StandardCharsets.UTF_8)) + " ops@cc";
+        String expectedMd5 = AliyunCloudProvider.sshPublicKeyMd5Hex(pubKey);
+        DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair other =
+                new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair()
+                        .setKeyPairName("other-kp");
+        DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair target =
+                new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair()
+                        .setKeyPairName("cachecloud-web").setKeyPairFingerPrint(expectedMd5);
+        when(ecsClient.describeKeyPairs(any(DescribeKeyPairsRequest.class)))
+                .thenReturn(new DescribeKeyPairsResponse().setBody(new DescribeKeyPairsResponseBody()
+                        .setKeyPairs(new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairs()
+                                .setKeyPair(Collections.nCopies(50, other)))))
+                .thenReturn(new DescribeKeyPairsResponse().setBody(new DescribeKeyPairsResponseBody()
+                        .setKeyPairs(new DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairs()
+                                .setKeyPair(Collections.singletonList(target)))));
+
+        SshKeyPairRef ref = provider.ensureSshKeyPair(cred, "cn-hangzhou", "cachecloud-web", pubKey);
+        assertThat(ref.getName()).isEqualTo("cachecloud-web");
+        assertThat(ref.isImported()).isFalse();
+        verify(ecsClient, never()).importKeyPair(any(ImportKeyPairRequest.class));
+    }
+
+    @Test
+    public void refusesSecurityGroupLookupWithoutVpcId() throws Exception {
+        SecurityGroupSpec spec = new SecurityGroupSpec("cachecloud-redis-sg",
+                Collections.<String>emptyList(), Collections.<String>emptyList(), null);
+        assertThatThrownBy(() -> provider.ensureSecurityGroup(cred, "cn-hangzhou", null, spec))
+                .isInstanceOf(com.sohu.cache.cloud.common.CpaException.class);
+        verify(ecsClient, never()).describeSecurityGroups(any(DescribeSecurityGroupsRequest.class));
+    }
+
+    @Test
+    public void warnsWhenVpcListPageCapIsReached() throws Exception {
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(AliyunCloudProvider.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            when(vpcClient.describeVpcs(any(DescribeVpcsRequest.class)))
+                    .thenReturn(new DescribeVpcsResponse().setBody(new DescribeVpcsResponseBody()
+                            .setVpcs(new DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcs()
+                                    .setVpc(Collections.nCopies(50,
+                                            new DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcsVpc()
+                                                    .setVpcId("vpc-full").setVpcName("full"))))));
+            provider.listVpcs(cred, "cn-hangzhou", null);
+            assertThat(appender.list).anyMatch(e -> e.getLevel().toString().equals("WARN")
+                    && e.getFormattedMessage().contains("DescribeVpcs"));
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
+    private static int jsonArraySize(String jsonArray) {
+        if (jsonArray == null || jsonArray.isEmpty()) {
+            return 0;
+        }
+        int quotes = 0;
+        for (int i = 0; i < jsonArray.length(); i++) {
+            if (jsonArray.charAt(i) == '"') {
+                quotes++;
+            }
+        }
+        return quotes / 2;
+    }
+
     private static TeaException teaException(String code, String message, String requestId) {
         TeaException ex = new TeaException();
         ex.setCode(code);

@@ -75,6 +75,16 @@ public class AwsModelMapperTest {
     }
 
     @Test
+    public void classifiesStorageOptimizedFamiliesAsLocal() {
+        assertThat(AwsModelMapper.classifyCategory("i3")).isEqualTo("local");
+        assertThat(AwsModelMapper.classifyCategory("i3.large")).isEqualTo("local");
+        assertThat(AwsModelMapper.classifyCategory("i4i.large")).isEqualTo("local");
+        assertThat(AwsModelMapper.classifyCategory("r6i")).isEqualTo("memory");
+        assertThat(AwsModelMapper.classifyCategory("c6i")).isEqualTo("compute");
+        assertThat(AwsModelMapper.classifyCategory("m6i")).isEqualTo("general");
+    }
+
+    @Test
     public void mapsInstanceVpcSubnetImageCallerIdentityAndThrottling() {
         Instance inst = Instance.builder()
                 .instanceId("i-0abc12345")
@@ -108,6 +118,12 @@ public class AwsModelMapperTest {
                 .architecture("x86_64").build());
         assertThat(img.getOsType()).isEqualTo("ubuntu");
         assertThat(img.getArch()).isEqualTo("x86_64");
+
+        // AMI 自带的根设备名必须原样透传（AWS 依赖它绑定根卷）
+        Image imgWithRoot = AwsModelMapper.toImage(software.amazon.awssdk.services.ec2.model.Image.builder()
+                .imageId("ami-ubuntu").name("ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server")
+                .architecture("x86_64").rootDeviceName("/dev/sda1").build());
+        assertThat(imgWithRoot.getRootDeviceName()).isEqualTo("/dev/sda1");
 
         Vpc vpc = AwsModelMapper.toVpc(software.amazon.awssdk.services.ec2.model.Vpc.builder()
                 .vpcId("vpc-001").cidrBlock("10.0.0.0/16").isDefault(false).state("available")

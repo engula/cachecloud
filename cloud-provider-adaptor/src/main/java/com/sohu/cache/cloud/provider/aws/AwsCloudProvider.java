@@ -19,6 +19,8 @@ import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.vm.SshKeyPairService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.SdkBytes;
@@ -108,9 +110,18 @@ public class AwsCloudProvider implements CloudProvider {
 
     public static final String CODE = "aws";
 
+    private static final Logger log = LoggerFactory.getLogger(AwsCloudProvider.class);
+
     private static final int BATCH_SIZE = 100;
     private static final int MAX_SPEC_PAGES = 20;
     private static final int MAX_LIST_PAGES = 50;
+    /** DescribeImages 单页最大条数（EC2 上限 1000） */
+    private static final int IMAGE_PAGE_SIZE = 1000;
+    /**
+     * AMI 未上报 RootDeviceName 时的兜底根设备名：项目使用的 Canonical/Debian/CentOS 系 AMI 根设备均为 /dev/sda1。
+     * 若实际 AMI 使用其它根设备名，EC2 会直接返回 InvalidBlockDeviceMapping（快速失败），而不是静默挂错根盘。
+     */
+    static final String DEFAULT_ROOT_DEVICE_NAME = "/dev/sda1";
 
     private final AwsClientFactory clientFactory;
     private final CpaProperties properties;
@@ -223,38 +234,56 @@ public class AwsCloudProvider implements CloudProvider {
     public List<Image> listImages(CloudCredential credential, String regionId, String osType) {
         return invoke(() -> {
             Ec2Client ec2 = clientFactory.ec2Client(credential, regionId);
-            String rawOwners = properties.getProvider().getAws().getImageOwnerIds();
-            List<String> owners = new ArrayList<String>();
-            if (!isBlank(rawOwners)) {
-                for (String part : rawOwners.split(",")) {
-                    if (!isBlank(part)) {
-                        owners.add(part.trim());
-                    }
-                }
-            }
-            if (owners.isEmpty()) {
-                owners = Arrays.asList("amazon", "099720109477");
-            }
-            DescribeImagesRequest req = DescribeImagesRequest.builder()
-                    .owners(owners)
-                    .filters(
-                            Filter.builder().name("state").values("available").build(),
-                            Filter.builder().name("virtualization-type").values("hvm").build(),
-                            Filter.builder().name("root-device-type").values("ebs").build())
-                    .build();
-            DescribeImagesResponse resp = ec2.describeImages(req);
+            List<String> owners = resolveImageOwners();
             List<Image> result = new ArrayList<Image>();
             String filterOs = isBlank(osType) ? null : osType.trim().toLowerCase(Locale.ROOT);
-            if (resp != null && resp.images() != null) {
-                for (software.amazon.awssdk.services.ec2.model.Image row : resp.images()) {
-                    Image mapped = AwsModelMapper.toImage(row);
-                    if (mapped != null && (filterOs == null || filterOs.equalsIgnoreCase(mapped.getOsType()))) {
-                        result.add(mapped);
+            String nextToken = null;
+            for (int page = 0; page < MAX_LIST_PAGES; page++) {
+                DescribeImagesRequest.Builder builder = DescribeImagesRequest.builder()
+                        .owners(owners)
+                        .maxResults(IMAGE_PAGE_SIZE)
+                        .filters(
+                                Filter.builder().name("state").values("available").build(),
+                                Filter.builder().name("virtualization-type").values("hvm").build(),
+                                Filter.builder().name("root-device-type").values("ebs").build());
+                if (!isBlank(nextToken)) {
+                    builder.nextToken(nextToken);
+                }
+                DescribeImagesResponse resp = ec2.describeImages(builder.build());
+                if (resp != null && resp.images() != null) {
+                    for (software.amazon.awssdk.services.ec2.model.Image row : resp.images()) {
+                        Image mapped = AwsModelMapper.toImage(row);
+                        if (mapped != null && (filterOs == null || filterOs.equalsIgnoreCase(mapped.getOsType()))) {
+                            result.add(mapped);
+                        }
                     }
                 }
+                nextToken = resp == null ? null : resp.nextToken();
+                if (isBlank(nextToken)) {
+                    break;
+                }
+            }
+            if (!isBlank(nextToken)) {
+                log.warn("AWS DescribeImages 分页达到上限({} 页)，镜像目录可能被截断", MAX_LIST_PAGES);
             }
             return result;
         });
+    }
+
+    private List<String> resolveImageOwners() {
+        String rawOwners = properties.getProvider().getAws().getImageOwnerIds();
+        List<String> owners = new ArrayList<String>();
+        if (!isBlank(rawOwners)) {
+            for (String part : rawOwners.split(",")) {
+                if (!isBlank(part)) {
+                    owners.add(part.trim());
+                }
+            }
+        }
+        if (owners.isEmpty()) {
+            owners = Arrays.asList("amazon", "099720109477");
+        }
+        return owners;
     }
 
     // ---- 网络 ----
@@ -263,19 +292,32 @@ public class AwsCloudProvider implements CloudProvider {
     public List<Vpc> listVpcs(CloudCredential credential, String regionId, Collection<String> vpcIds) {
         return invoke(() -> {
             Ec2Client ec2 = clientFactory.ec2Client(credential, regionId);
-            DescribeVpcsRequest.Builder builder = DescribeVpcsRequest.builder();
-            if (vpcIds != null && !vpcIds.isEmpty()) {
-                builder.vpcIds(new ArrayList<String>(vpcIds));
-            }
-            DescribeVpcsResponse resp = ec2.describeVpcs(builder.build());
             List<Vpc> result = new ArrayList<Vpc>();
-            if (resp != null && resp.vpcs() != null) {
-                for (software.amazon.awssdk.services.ec2.model.Vpc v : resp.vpcs()) {
-                    Vpc mapped = AwsModelMapper.toVpc(v);
-                    if (mapped != null) {
-                        result.add(mapped);
+            String nextToken = null;
+            for (int page = 0; page < MAX_LIST_PAGES; page++) {
+                DescribeVpcsRequest.Builder builder = DescribeVpcsRequest.builder();
+                if (vpcIds != null && !vpcIds.isEmpty()) {
+                    builder.vpcIds(new ArrayList<String>(vpcIds));
+                }
+                if (!isBlank(nextToken)) {
+                    builder.nextToken(nextToken);
+                }
+                DescribeVpcsResponse resp = ec2.describeVpcs(builder.build());
+                if (resp != null && resp.vpcs() != null) {
+                    for (software.amazon.awssdk.services.ec2.model.Vpc v : resp.vpcs()) {
+                        Vpc mapped = AwsModelMapper.toVpc(v);
+                        if (mapped != null) {
+                            result.add(mapped);
+                        }
                     }
                 }
+                nextToken = resp == null ? null : resp.nextToken();
+                if (isBlank(nextToken)) {
+                    break;
+                }
+            }
+            if (!isBlank(nextToken)) {
+                log.warn("AWS DescribeVpcs 分页达到上限({} 页)，VPC 列表可能被截断", MAX_LIST_PAGES);
             }
             return result;
         });
@@ -317,19 +359,32 @@ public class AwsCloudProvider implements CloudProvider {
             if (!isBlank(zoneId)) {
                 filters.add(Filter.builder().name("availability-zone").values(zoneId.trim()).build());
             }
-            DescribeSubnetsRequest.Builder builder = DescribeSubnetsRequest.builder();
-            if (!filters.isEmpty()) {
-                builder.filters(filters);
-            }
-            DescribeSubnetsResponse resp = ec2.describeSubnets(builder.build());
             List<Subnet> result = new ArrayList<Subnet>();
-            if (resp != null && resp.subnets() != null) {
-                for (software.amazon.awssdk.services.ec2.model.Subnet s : resp.subnets()) {
-                    Subnet mapped = AwsModelMapper.toSubnet(s);
-                    if (mapped != null) {
-                        result.add(mapped);
+            String nextToken = null;
+            for (int page = 0; page < MAX_LIST_PAGES; page++) {
+                DescribeSubnetsRequest.Builder builder = DescribeSubnetsRequest.builder();
+                if (!filters.isEmpty()) {
+                    builder.filters(filters);
+                }
+                if (!isBlank(nextToken)) {
+                    builder.nextToken(nextToken);
+                }
+                DescribeSubnetsResponse resp = ec2.describeSubnets(builder.build());
+                if (resp != null && resp.subnets() != null) {
+                    for (software.amazon.awssdk.services.ec2.model.Subnet s : resp.subnets()) {
+                        Subnet mapped = AwsModelMapper.toSubnet(s);
+                        if (mapped != null) {
+                            result.add(mapped);
+                        }
                     }
                 }
+                nextToken = resp == null ? null : resp.nextToken();
+                if (isBlank(nextToken)) {
+                    break;
+                }
+            }
+            if (!isBlank(nextToken)) {
+                log.warn("AWS DescribeSubnets 分页达到上限({} 页)，子网列表可能被截断", MAX_LIST_PAGES);
             }
             return result;
         });
@@ -470,12 +525,23 @@ public class AwsCloudProvider implements CloudProvider {
                     ? Collections.<String>emptyList()
                     : new ArrayList<String>(filter.getPrivateIps());
 
+            // instance-id 与 private-ip-address 是两个独立维度：EC2 的多个 Filter 之间是 AND 关系，
+            // 组合成笛卡尔积会漏掉「id 在第 1 批、ip 在第 2 批」的实例，因此按维度分别查询后合并（并集语义）
             Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
-            List<List<String>> idChunks = chunkList(instanceIds, BATCH_SIZE);
-            List<List<String>> ipChunks = chunkList(privateIps, BATCH_SIZE);
-            for (List<String> idChunk : idChunks) {
-                for (List<String> ipChunk : ipChunks) {
-                    queryInstancesBatch(ec2, filter, idChunk, ipChunk, merged);
+            boolean hasIds = !instanceIds.isEmpty();
+            boolean hasIps = !privateIps.isEmpty();
+            if (!hasIds && !hasIps) {
+                queryInstancesBatch(ec2, filter, null, null, merged);
+            } else {
+                if (hasIds) {
+                    for (List<String> idChunk : chunkList(instanceIds, BATCH_SIZE)) {
+                        queryInstancesBatch(ec2, filter, idChunk, null, merged);
+                    }
+                }
+                if (hasIps) {
+                    for (List<String> ipChunk : chunkList(privateIps, BATCH_SIZE)) {
+                        queryInstancesBatch(ec2, filter, null, ipChunk, merged);
+                    }
                 }
             }
             return new ArrayList<VmInstance>(merged.values());
@@ -504,7 +570,7 @@ public class AwsCloudProvider implements CloudProvider {
     public List<String> runInstances(CloudCredential credential, RunVmRequest request, String clientToken) {
         return invoke(() -> {
             Ec2Client ec2 = clientFactory.ec2Client(credential, request.getRegionId());
-            RunInstancesRequest sdkReq = buildRunInstancesRequest(request, clientToken);
+            RunInstancesRequest sdkReq = buildRunInstancesRequest(request, clientToken, resolveRootDeviceName(ec2, request));
             RunInstancesResponse resp = ec2.runInstances(sdkReq);
             if (resp == null || resp.instances() == null || resp.instances().isEmpty()) {
                 return Collections.emptyList();
@@ -558,6 +624,10 @@ public class AwsCloudProvider implements CloudProvider {
     // ---- 内部构造与工具方法 ----
 
     RunInstancesRequest buildRunInstancesRequest(RunVmRequest request, String clientToken) {
+        return buildRunInstancesRequest(request, clientToken, request.getRootDeviceName());
+    }
+
+    RunInstancesRequest buildRunInstancesRequest(RunVmRequest request, String clientToken, String rootDeviceName) {
         int count = Math.max(1, request.getCount());
         RunInstancesRequest.Builder builder = RunInstancesRequest.builder()
                 .imageId(request.getImageId())
@@ -602,10 +672,9 @@ public class AwsCloudProvider implements CloudProvider {
 
         List<BlockDeviceMapping> bdms = new ArrayList<BlockDeviceMapping>();
         if (request.getSystemDiskGb() != null && request.getSystemDiskGb() > 0) {
-            String osLower = request.getOsType() == null ? "" : request.getOsType().trim().toLowerCase(Locale.ROOT);
-            String rootDev = ("ubuntu".equals(osLower) || "debian".equals(osLower)
-                    || "centos".equals(osLower) || "rocky".equals(osLower))
-                    ? "/dev/sda1" : "/dev/xvda";
+            // 根设备名必须与 AMI 的 RootDeviceName 完全一致，否则 EC2 返回 InvalidBlockDeviceMapping；
+            // 严禁按客户端传入的 osType 猜测（osType 可选且未校验）
+            String rootDev = isBlank(rootDeviceName) ? DEFAULT_ROOT_DEVICE_NAME : rootDeviceName.trim();
             bdms.add(BlockDeviceMapping.builder()
                     .deviceName(rootDev)
                     .ebs(EbsBlockDevice.builder()
@@ -647,6 +716,48 @@ public class AwsCloudProvider implements CloudProvider {
                 .tags(tags)
                 .build());
         return builder.build();
+    }
+
+    /**
+     * 解析根盘设备名：优先使用调用方透传的 RootDeviceName，其次读取 AMI 自带的 RootDeviceName，
+     * 两者都拿不到时回退到显式常量 {@link #DEFAULT_ROOT_DEVICE_NAME} 并告警。
+     */
+    private String resolveRootDeviceName(Ec2Client ec2, RunVmRequest request) {
+        if (request.getSystemDiskGb() == null || request.getSystemDiskGb() <= 0) {
+            return request.getRootDeviceName();
+        }
+        if (!isBlank(request.getRootDeviceName())) {
+            return request.getRootDeviceName().trim();
+        }
+        String amiRootDeviceName = describeAmiRootDeviceName(ec2, request.getImageId());
+        if (!isBlank(amiRootDeviceName)) {
+            return amiRootDeviceName.trim();
+        }
+        log.warn("AWS 镜像 {} 未上报 RootDeviceName，根盘设备名回退为 {}（与实际不符时 EC2 会返回 InvalidBlockDeviceMapping）",
+                request.getImageId(), DEFAULT_ROOT_DEVICE_NAME);
+        return DEFAULT_ROOT_DEVICE_NAME;
+    }
+
+    private String describeAmiRootDeviceName(Ec2Client ec2, String imageId) {
+        if (isBlank(imageId)) {
+            return null;
+        }
+        try {
+            DescribeImagesResponse resp = ec2.describeImages(
+                    DescribeImagesRequest.builder().imageIds(imageId.trim()).build());
+            if (resp != null && resp.images() != null) {
+                for (software.amazon.awssdk.services.ec2.model.Image img : resp.images()) {
+                    if (img != null && !isBlank(img.rootDeviceName())) {
+                        return img.rootDeviceName();
+                    }
+                }
+            }
+        } catch (AwsServiceException ex) {
+            String errCode = (ex.awsErrorDetails() != null && !isBlank(ex.awsErrorDetails().errorCode()))
+                    ? ex.awsErrorDetails().errorCode() : "AwsServiceError";
+            log.warn("AWS 查询镜像 {} 的 RootDeviceName 失败({})，根盘设备名将使用兜底值", imageId, errCode);
+        }
+        return null;
     }
 
     private void queryInstancesBatch(Ec2Client ec2,
@@ -707,6 +818,9 @@ public class AwsCloudProvider implements CloudProvider {
             if (isBlank(nextToken)) {
                 break;
             }
+        }
+        if (!isBlank(nextToken)) {
+            log.warn("AWS DescribeInstances 分页达到上限({} 页)，实例列表可能被截断", MAX_LIST_PAGES);
         }
     }
 

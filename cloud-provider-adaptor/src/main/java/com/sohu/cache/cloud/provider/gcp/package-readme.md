@@ -13,16 +13,23 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
 - `GcpComputeClient` — Compute Engine v1 轻量 REST 客户端：
   - 使用 JDK `HttpURLConnection` + Jackson + `GoogleCredentials.getRequestMetadata()` Bearer 鉴权，零 gRPC/Netty/Protobuf/`log4j-api` 依赖。
   - 支持 `nextPageToken` 分页、`aggregated/*` 聚合、`X-HTTP-Method-Override: PATCH` 兼容 JDK8/11、`404` 静默返回 `null`（`getOrNull`），以及将 `429`/`503`/`rateLimitExceeded`/`quotaExceeded` 映射为 `ProviderException(..., throttling=true)`。
+  - 错误码以 Google **规范状态码**（`PERMISSION_DENIED`/`NOT_FOUND`/`ALREADY_EXISTS`/`RESOURCE_EXHAUSTED` …）为主，`errors[0].reason` 只作为补充信息附在消息里（`(reason=xxx)`），HTTP 状态码同样写入消息；`ProviderException` 无 HTTP 状态字段，故只能落在消息中。
+  - 请求 ID 只取 `X-Cloud-Trace-Context`（Compute Engine 返回的 trace 头）；`X-GUploader-UploadID` 属于 Cloud Storage 上传头，Compute Engine 从不返回，已移除。
+  - 提供 `GcpComputeClient.matchesErrorCode(code, candidates...)`：忽略大小写与下划线差异地比对错误码，兼容 reason 与规范状态码两种写法。
 - `GcpModelMapper` — GCE REST JSON 到归一化模型的无状态转换器：
   - **关键状态语义**：GCE 中 `TERMINATED` / `SUSPENDED` 表示**已关机**（映射到 `VmStatus.STOPPED`）；真正销毁的实例返回 `404` 并从 `aggregated/instances` 消失，由 `OperationPoller` 识别为 `TERMINATED`。
   - 支持 `PROVISIONING`/`STAGING` 消歧（`START_VM` → `STARTING`）、`t2a`/`c4a` ARM64 架构识别、弃用镜像过滤、RFC1035 资源名与 GCP Label（`[a-z0-9_-]`）清洗，以及规范实例 ID `<zone>/<instanceName>`。
+  - GCP Label 的**键与值**都必须以小写字母开头：键不合法时加 `k-` 前缀，值不合法时加 `v-` 前缀（否则 `instances.insert` 会返回 HTTP 400 导致整台虚机创建失败）。
+  - 机型分类：`m1-standard-*` 为通用型（`general`），`m1-ultramem-*`/`m2-*`/`m3-*`/`n2-highmem-*` 为内存型（`memory`）。
+  - `buildFirewallRuleName(sgTag, vpcHash, purpose)` 生成防火墙规则名：区分后缀（`ssh`/`redis`/`intra`）固定在末尾且总长 ≤ 63，超长的安全组名用其哈希区分，保证三条规则名互不碰撞（否则 SSH 规则会被 Redis 规则覆盖）。
 - `GcpCloudProvider` — `CloudProvider` 实现（`code = "gcp"`，Bean 名 `gcpCloudProvider`）：
   - **凭证校验**：刷新 OAuth2 令牌并调用 `GET /projects/{project}` 返回 `CallerIdentity{accountId=projectId, userId=saEmail, arn="gcp:project:<project>:sa:<email>"}`。
   - **元数据**：`regions`、`zones`、`machineTypes`（按 zone 或 region 聚合去重）、`images`（按 `cpa.provider.gcp.image-projects` 查询并跳过 deprecated）。
   - **网络与防火墙**：`global/networks`（自建时 `autoCreateSubnetworks=false`）、`regions/{region}/subnetworks`（GCP 子网为区域级）；`ensureSecurityGroup` 通过按网络标签（`targetTags=[sgTag]`）绑定的幂等 VPC 防火墙规则实现 SSH（`tcp:22`）、Redis（`tcp:6379-65535`）与子网内全通（`all`），并处理 `409 alreadyExists` 竞态。
   - **云主机生命周期**：
     - `runInstances` 为每台实例生成基于 `clientToken` 的确定性 UUID `requestId`；将 Base64 编码的 `userData` 解码为原始 UTF-8 `#cloud-config` 写入 GCE `metadata.user-data`（`keypair` 模式同时写入 `ssh-keys`）；仅在 `assignPublicIp=true` 时挂载 `ONE_TO_ONE_NAT`；配置 `pd-balanced` 系统盘/数据盘（`autoDelete=true`）、网络标签与规范化 labels。
-    - `listInstances` 通过 `aggregated/instances` 按 region/zone/vpc/subnet/ID/IP/`cpa-role` 过滤；`start`/`stop`/`reset`/`delete`（`404` 幂等成功）。
+    - `listInstances` 通过 `aggregated/instances` 拉取，并把**可下推的条件放进服务端 `filter=`**（实例 `name` 与 `labels.cpa-role`），避免轮询每 10 秒就全量下载整个项目；region/zone/vpc/subnet/IP 等条件仍保留客户端过滤。服务端过滤被 API 拒绝（`INVALID_ARGUMENT`/`HTTP_400`）时自动回退为全量拉取 + 客户端过滤。
+    - `start`/`stop`/`reset`/`delete`（`404` 幂等成功）。
 
 ## 依赖基线（Java 8 兼容）
 - `com.google.auth:google-auth-library-oauth2-http:1.24.1`（字节码 major 52）

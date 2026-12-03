@@ -175,10 +175,8 @@ public class GcpComputeClient {
             }
 
             int status = conn.getResponseCode();
-            String requestId = conn.getHeaderField("X-GUploader-UploadID");
-            if (isBlank(requestId)) {
-                requestId = conn.getHeaderField("X-Cloud-Trace-Context");
-            }
+            // Compute Engine 只返回 trace context 头（Cloud Storage 的 X-GUploader-UploadID 在此永远不会出现）
+            String requestId = conn.getHeaderField("X-Cloud-Trace-Context");
             InputStream stream = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
             String rawBody = readAll(stream);
 
@@ -217,8 +215,9 @@ public class GcpComputeClient {
     }
 
     private ProviderException parseGcpError(int httpStatus, String rawBody, String requestId) {
-        String errCode = "HTTP_" + httpStatus;
+        String errCode = null;
         String errMsg = "GCP Compute API 返回 HTTP " + httpStatus;
+        String reason = null;
         if (!isBlank(rawBody)) {
             try {
                 JsonNode root = objectMapper.readTree(rawBody);
@@ -226,17 +225,18 @@ public class GcpComputeClient {
                 if (err.isObject()) {
                     String msg = textOrNull(err.get("message"));
                     if (!isBlank(msg)) {
-                        errMsg = msg;
+                        errMsg = "GCP Compute API 返回 HTTP " + httpStatus + ": " + msg;
                     }
+                    // 规范状态码（PERMISSION_DENIED / NOT_FOUND / ALREADY_EXISTS ...）作为主错误码
                     String statusStr = textOrNull(err.get("status"));
                     if (!isBlank(statusStr)) {
                         errCode = statusStr;
                     }
                     JsonNode errors = err.get("errors");
                     if (errors != null && errors.isArray() && errors.size() > 0) {
-                        String reason = textOrNull(errors.get(0).get("reason"));
-                        if (!isBlank(reason)) {
-                            errCode = reason;
+                        String errReason = textOrNull(errors.get(0).get("reason"));
+                        if (!isBlank(errReason)) {
+                            reason = errReason;
                         }
                     }
                 }
@@ -244,8 +244,35 @@ public class GcpComputeClient {
                 // 非 JSON 错误体保留默认 HTTP 状态说明
             }
         }
+        if (isBlank(errCode)) {
+            // 没有规范状态码时退回厂商 reason，再退回 HTTP 状态码
+            errCode = !isBlank(reason) ? reason : ("HTTP_" + httpStatus);
+        }
+        if (!isBlank(reason) && !errMsg.contains(reason)) {
+            errMsg = errMsg + " (reason=" + reason + ")";
+        }
         boolean throttling = isThrottlingError(errCode, httpStatus);
         return new ProviderException(CODE, errCode, errMsg, requestId, throttling);
+    }
+
+    /**
+     * 判断云厂商错误码是否命中给定候选（忽略大小写与下划线差异，兼容 reason 与规范状态码两种写法）
+     */
+    public static boolean matchesErrorCode(String providerErrorCode, String... candidates) {
+        if (providerErrorCode == null || candidates == null) {
+            return false;
+        }
+        String norm = normalizeErrorCode(providerErrorCode);
+        for (String candidate : candidates) {
+            if (candidate != null && norm.equals(normalizeErrorCode(candidate))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeErrorCode(String code) {
+        return code == null ? "" : code.trim().toLowerCase(Locale.ROOT).replace("_", "");
     }
 
     public static boolean isThrottlingError(String errorCode, int httpStatus) {

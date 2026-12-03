@@ -218,9 +218,11 @@ public final class AliyunModelMapper {
         if (src == null) {
             return null;
         }
+        // 无名 VPC 回退到 vpcId（与 AWS / GCP 映射器保持一致），避免 name 为空写入 cloud_vpc.name
+        String name = !isBlank(src.getVpcName()) ? src.getVpcName() : src.getVpcId();
         return new Vpc(
                 src.getVpcId(),
-                src.getVpcName(),
+                name,
                 src.getCidrBlock(),
                 Boolean.TRUE.equals(src.getIsDefault()),
                 src.getStatus());

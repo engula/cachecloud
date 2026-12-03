@@ -10,7 +10,9 @@ import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.provider.model.Zone;
+import com.sohu.cache.cloud.security.HmacSigner;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -215,8 +217,9 @@ public final class GcpModelMapper {
 
     public static String inferCategory(String machineType, String family) {
         String s = (machineType == null ? "" : machineType.toLowerCase(Locale.ROOT));
+        // m1 同时存在通用型（m1-standard-*）与内存型（m1-ultramem-*），因此不能按 m1- 前缀整体判为 memory
         if (s.contains("highmem") || s.contains("ultramem") || s.contains("megamem")
-                || s.startsWith("m1-") || s.startsWith("m2-") || s.startsWith("m3-") || s.startsWith("x4-")) {
+                || s.startsWith("m2-") || s.startsWith("m3-") || s.startsWith("x4-")) {
             return "memory";
         }
         if (s.contains("highcpu") || s.startsWith("c2-") || s.startsWith("c2d-")
@@ -288,7 +291,25 @@ public final class GcpModelMapper {
             return "";
         }
         String cleaned = value.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]+", "-");
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+        // GCP label 值同样必须以小写字母开头（[a-z][a-z0-9_-]{0,62}），数字开头的值会被 API 拒绝
+        if (!Character.isLetter(cleaned.charAt(0))) {
+            cleaned = "v-" + cleaned;
+        }
         return cleaned.length() > 63 ? cleaned.substring(0, 63) : cleaned;
+    }
+
+    /**
+     * 生成 GCP 防火墙规则名：区分后缀（ssh/redis/intra）放在末尾且永不截断，
+     * 安全组名超长时用其哈希区分，避免截断后三条规则互相覆盖。
+     */
+    public static String buildFirewallRuleName(String sgTag, String vpcHash, String purpose) {
+        String tag = isBlank(sgTag) ? "cachecloud-redis-sg" : sgTag.trim().toLowerCase(Locale.ROOT);
+        String tagHash = HmacSigner.sha256Hex(tag.getBytes(StandardCharsets.UTF_8)).substring(0, 8);
+        String head = tag.length() > 34 ? tag.substring(0, 34) : tag;
+        return sanitizeRfc1035Name(head + "-" + vpcHash + "-" + tagHash + "-" + purpose, "cpa-fw");
     }
 
     public static String lastSegment(String selfLinkOrName) {
