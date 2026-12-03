@@ -27,11 +27,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -63,6 +68,8 @@ public class CredentialService {
     private static final int EXTERNAL_ID_LENGTH = 16;
     private static final int MIN_ROLE_DURATION_SECONDS = 900;
     private static final int MAX_ROLE_DURATION_SECONDS = 43200;
+    /** 分页页号上限，超出后按最大页号处理，避免偏移量溢出 */
+    private static final int MAX_PAGE = 1000000;
 
     private final CloudCredentialDao credentialDao;
     private final CloudProviderRegistry providerRegistry;
@@ -120,6 +127,10 @@ public class CredentialService {
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
+    /**
+     * 凭证写入与审计行写入必须是同一个工作单元：审计写失败时凭证写一并回滚
+     */
+    @Transactional
     public CreateCredentialResponse create(CreateCredentialRequest req,
                                            boolean verify,
                                            String clientKey,
@@ -187,6 +198,10 @@ public class CredentialService {
         return new CreateCredentialResponse(entity.getId(), resolved.generatedExternalId);
     }
 
+    /**
+     * 凭证更新与审计行写入必须是同一个工作单元：审计写失败时凭证写一并回滚
+     */
+    @Transactional
     public void update(Long id,
                        UpdateCredentialRequest req,
                        boolean verify,
@@ -288,12 +303,15 @@ public class CredentialService {
         update.setLastVerifyTime(verifyTime);
         update.setLastVerifyOk(verifyOk);
         update.setLastVerifyMessage(verifyMessage);
+        // 审计摘要必须反映更新后的凭证名（改名场景），provider 与认证类型沿用原记录
+        update.setProviderCode(existing.getProviderCode());
+        update.setAuthType(authType.name());
 
         credentialDao.updateById(update);
         clientRegistry.evict(id);
 
         auditLogService.log(clientKey, "UPDATE", RESOURCE_CREDENTIAL,
-                String.valueOf(id), buildMaskedAuditDetail(existing, resolved.plainDto), clientIp);
+                String.valueOf(id), buildMaskedAuditDetail(update, resolved.plainDto), clientIp);
     }
 
     public VerifyResultVO verify(Long id, String clientKey, String clientIp) {
@@ -301,20 +319,39 @@ public class CredentialService {
         com.sohu.cache.cloud.provider.model.CloudCredential dto = loadDto(id);
         CloudProvider provider = providerRegistry.get(entity.getProviderCode());
         Date now = Date.from(clock.instant());
+        CallerIdentity identity;
         try {
-            CallerIdentity identity = provider.verifyCredential(dto);
-            String arn = identity == null ? null : identity.getArn();
-            credentialDao.updateVerifyResult(id, arn, now, 1, "校验成功");
-            auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
-                    "ok=true identity=" + CredentialMasker.maskArn(arn), clientIp);
-            return new VerifyResultVO(true, identity, "校验成功");
+            identity = provider.verifyCredential(dto);
         } catch (ProviderException ex) {
             String msg = truncateMessage(ex.getProviderMessage() != null ? ex.getProviderMessage() : ex.getMessage());
-            credentialDao.updateVerifyResult(id, entity.getIdentityArn(), now, 0, msg);
-            auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
-                    "ok=false code=" + ex.getProviderErrorCode(), clientIp);
+            recordVerifyFailure(id, entity, now, msg, ex.getProviderErrorCode(), clientKey, clientIp);
+            throw ex;
+        } catch (CpaException ex) {
+            String msg = truncateMessage(ex.getMessage());
+            String code = ex.getCode() == null ? ErrorCode.INTERNAL_ERROR.name() : ex.getCode().name();
+            recordVerifyFailure(id, entity, now, msg, code, clientKey, clientIp);
             throw ex;
         }
+        String arn = identity == null ? null : identity.getArn();
+        credentialDao.updateVerifyResult(id, arn, now, 1, "校验成功");
+        auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
+                "ok=true identity=" + CredentialMasker.maskArn(arn), clientIp);
+        return new VerifyResultVO(true, identity, "校验成功");
+    }
+
+    /**
+     * 校验失败时必须落库失败结论并写 VERIFY 审计行，避免行上残留上一次的“校验成功”
+     */
+    private void recordVerifyFailure(Long id,
+                                     CloudCredential entity,
+                                     Date now,
+                                     String message,
+                                     String errorCode,
+                                     String clientKey,
+                                     String clientIp) {
+        credentialDao.updateVerifyResult(id, entity.getIdentityArn(), now, 0, message);
+        auditLogService.log(clientKey, "VERIFY", RESOURCE_CREDENTIAL, String.valueOf(id),
+                "ok=false code=" + errorCode, clientIp);
     }
 
     public void reset(Long id, String clientKey, String clientIp) {
@@ -338,9 +375,11 @@ public class CredentialService {
                                          int size,
                                          String clientKey,
                                          String clientIp) {
-        int safePage = Math.max(1, page);
+        int safePage = Math.min(MAX_PAGE, Math.max(1, page));
         int safeSize = Math.min(200, Math.max(1, size));
-        int offset = (safePage - 1) * safeSize;
+        // 偏移量用 long 计算，避免 (page-1)*size 溢出成负数导致 LIMIT 语法错误
+        long offsetValue = (long) (safePage - 1) * safeSize;
+        int offset = (int) Math.min(offsetValue, Integer.MAX_VALUE);
 
         long total = credentialDao.countPage(providerCode, authType);
         List<CloudCredential> rows = total == 0
@@ -365,6 +404,10 @@ public class CredentialService {
         return vo;
     }
 
+    /**
+     * 凭证删除与审计行写入必须是同一个工作单元：审计写失败时删除一并回滚
+     */
+    @Transactional
     public void delete(Long id, String clientKey, String clientIp) {
         CloudCredential entity = requireEntity(id);
         long refs = credentialDao.countActiveReferences(id);
@@ -532,13 +575,14 @@ public class CredentialService {
             dto.setAccessKeyId(resolvedAk);
             dto.setAccessKeySecret(sk);
         } else if (authType == CredentialAuthType.STS_TOKEN) {
+            String gcpProjectId = null;
             if (isGcp) {
                 if (isBlank(stsToken) || tokenExpiration == null) {
                     throw new CpaException(ErrorCode.INVALID_PARAM,
                             "GCP STS_TOKEN (OAuth2) 凭证必须填写 securityToken 和 tokenExpiration");
                 }
-                String projectId = extractProjectId(extraMap);
-                if (isBlank(projectId)) {
+                gcpProjectId = extractProjectId(extraMap);
+                if (isBlank(gcpProjectId)) {
                     throw new CpaException(ErrorCode.INVALID_PARAM,
                             "GCP STS_TOKEN 凭证必须在 extraJson 中提供 projectId");
                 }
@@ -553,7 +597,7 @@ public class CredentialService {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "STS_TOKEN 凭证不允许携带 roleArn");
             }
             baseSource = "STORED";
-            discriminator = !isBlank(ak) ? ak : ("oauth2:" + extractProjectId(extraMap));
+            discriminator = !isBlank(ak) ? ak : gcpOauth2Discriminator(gcpProjectId, extraMap, stsToken);
             dto.setAccessKeyId(ak);
             dto.setAccessKeySecret(sk);
             dto.setSecurityToken(stsToken);
@@ -723,6 +767,64 @@ public class CredentialService {
             v = extraMap.get("project_id");
         }
         return v == null ? null : trimToNull(String.valueOf(v));
+    }
+
+    /**
+     * GCP OAuth2 凭证的指纹判别式必须落在“主体”维度：同一 project 下的两个 service account 是两个身份。
+     * 主体取值优先级：extraJson 的 sub/subject -> JWT 令牌的 sub 声明 -> 令牌摘要（同一令牌视为同一身份）
+     */
+    private String gcpOauth2Discriminator(String projectId, Map<String, Object> extraMap, String stsToken) {
+        String subject = extractOauth2Subject(extraMap);
+        if (isBlank(subject)) {
+            subject = extractJwtSubject(stsToken);
+        }
+        if (!isBlank(subject)) {
+            return "oauth2:" + projectId + ":" + subject;
+        }
+        return "oauth2:" + projectId + ":tok:" + sha256Hex(stsToken);
+    }
+
+    private static String extractOauth2Subject(Map<String, Object> extraMap) {
+        if (extraMap == null || extraMap.isEmpty()) {
+            return null;
+        }
+        Object value = extraMap.get("sub");
+        if (value == null) {
+            value = extraMap.get("subject");
+        }
+        return value == null ? null : trimToNull(String.valueOf(value));
+    }
+
+    private String extractJwtSubject(String token) {
+        if (isBlank(token)) {
+            return null;
+        }
+        String[] parts = token.split("\\.");
+        if (parts.length != 3) {
+            return null;
+        }
+        try {
+            byte[] payload = Base64.getUrlDecoder().decode(parts[1]);
+            JsonNode node = objectMapper.readTree(new String(payload, StandardCharsets.UTF_8));
+            return trimToNull(node.path("sub").asText(null));
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static String sha256Hex(String raw) {
+        try {
+            byte[] bytes = MessageDigest.getInstance("SHA-256")
+                    .digest(raw.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (GeneralSecurityException ex) {
+            throw new CpaException(ErrorCode.INTERNAL_ERROR, "计算 OAuth2 主体摘要失败", ex);
+        }
     }
 
     private void validateSessionPolicyJson(String sessionPolicy) {

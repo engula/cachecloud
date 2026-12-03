@@ -12,6 +12,9 @@ import org.springframework.stereotype.Service;
 @Service
 public class AuditLogService {
 
+    /** cloud_audit_log.request_id 列宽，超长会被 MySQL 拒绝（1406） */
+    private static final int REQUEST_ID_MAX_LEN = 64;
+
     private final CloudAuditLogDao auditLogDao;
 
     public AuditLogService(CloudAuditLogDao auditLogDao) {
@@ -31,7 +34,7 @@ public class AuditLogService {
         row.setResourceId(resourceId);
         row.setDetail(truncate(maskedDetail, 512));
         row.setClientIp(clientIp);
-        row.setRequestId(MDC.get(RequestIdFilter.MDC_REQUEST_ID));
+        row.setRequestId(truncate(MDC.get(RequestIdFilter.MDC_REQUEST_ID), REQUEST_ID_MAX_LEN));
         auditLogDao.insert(row);
     }
 

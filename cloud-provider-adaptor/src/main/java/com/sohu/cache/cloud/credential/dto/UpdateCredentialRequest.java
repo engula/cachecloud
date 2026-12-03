@@ -20,13 +20,27 @@ public class UpdateCredentialRequest {
     private String accessKeySecret;
     private String securityToken;
     private Date tokenExpiration;
+
+    @Size(max = 512, message = "roleArn 长度不能超过512")
     private String roleArn;
+
     private String roleSessionName;
+
+    @Size(max = 256, message = "externalId 长度不能超过256")
     private String externalId;
+
     private Integer roleSessionDurationSeconds;
+
+    @Size(max = 2048, message = "sessionPolicy 长度不能超过2048")
     private String sessionPolicy;
+
     private String baseSource;
+
+    @Size(max = 128, message = "accountAlias 长度不能超过128")
     private String accountAlias;
+
+    @Size(max = 2048, message = "extraJson 长度不能超过2048")
     private String extraJson;
+
     private Integer status;
 }

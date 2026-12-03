@@ -46,4 +46,22 @@ public class AuditLogServiceTest {
         assertThat(row.getClientIp()).isEqualTo("127.0.0.1");
         assertThat(row.getRequestId()).isEqualTo("req-audit-1");
     }
+
+    @Test
+    public void truncatesLongRequestIdToColumnWidth() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            sb.append('r');
+        }
+        MDC.put(RequestIdFilter.MDC_REQUEST_ID, sb.toString());
+        AuditLogService service = new AuditLogService(auditLogDao);
+
+        service.log("cachecloud-web", "VIEW", "CREDENTIAL", null, "list", "127.0.0.1");
+
+        ArgumentCaptor<CloudAuditLog> captor = ArgumentCaptor.forClass(CloudAuditLog.class);
+        verify(auditLogDao).insert(captor.capture());
+        String requestId = captor.getValue().getRequestId();
+        assertThat(requestId).hasSize(64);
+        assertThat(requestId).isEqualTo(sb.substring(0, 64).toString());
+    }
 }

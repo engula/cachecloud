@@ -128,4 +128,33 @@ public class CredentialControllerTest {
                 .andExpect(jsonPath("$.data.providerCode").value("aws"))
                 .andExpect(jsonPath("$.data.externalId").value("ext1234"));
     }
+
+    @Test
+    public void rejectsOverlongRoleArnOnCreate() throws Exception {
+        mockMvc.perform(post("/v1/credentials?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"mock-rt\",\"providerCode\":\"mock\",\"authType\":\"AK_SK\",\"roleArn\":\""
+                                + longText(513) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    @Test
+    public void rejectsOverlongAccountAliasOnUpdate() throws Exception {
+        mockMvc.perform(put("/v1/credentials/1?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"accountAlias\":\"" + longText(129) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    private static String longText(int length) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < length; i++) {
+            sb.append('a');
+        }
+        return sb.toString();
+    }
 }
