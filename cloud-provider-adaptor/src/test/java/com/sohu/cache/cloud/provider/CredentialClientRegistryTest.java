@@ -3,8 +3,11 @@ package com.sohu.cache.cloud.provider;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -107,5 +110,81 @@ public class CredentialClientRegistryTest {
         registry.get(3L, "hash-v2", "us-east-1", AutoCloseable.class, () -> () -> {});
         assertThat(usClosed.get()).isTrue();
         assertThat(euClosed.get()).isTrue();
+    }
+
+    @Test
+    public void closesClientCreatedForEvictedSlotInsteadOfLeakingIt() {
+        CredentialClientRegistry registry = new CredentialClientRegistry();
+        AtomicInteger attempts = new AtomicInteger(0);
+        AtomicBoolean orphanClosed = new AtomicBoolean(false);
+        AtomicBoolean liveClosed = new AtomicBoolean(false);
+
+        AutoCloseable client = registry.get(1L, "k1", AutoCloseable.class, () -> {
+            if (attempts.incrementAndGet() == 1) {
+                // 模拟 get() 加载客户端期间发生驱逐：槽位已被移出注册表
+                registry.evict(1L);
+                return () -> orphanClosed.set(true);
+            }
+            return () -> liveClosed.set(true);
+        });
+
+        // 被驱逐槽位里新建的客户端必须被关闭，不能泄漏给 evictAll/@PreDestroy
+        assertThat(orphanClosed.get()).isTrue();
+        assertThat(liveClosed.get()).isFalse();
+        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(client).isNotNull();
+    }
+
+    @Test
+    public void doesNotReturnClientClosedByConcurrentEviction() throws Exception {
+        final CredentialClientRegistry registry = new CredentialClientRegistry();
+        final CountDownLatch loaderEntered = new CountDownLatch(1);
+        final CountDownLatch releaseLoader = new CountDownLatch(1);
+        final AtomicInteger attempts = new AtomicInteger(0);
+        final AtomicBoolean orphanClosed = new AtomicBoolean(false);
+        final AtomicReference<AutoCloseable> returned = new AtomicReference<AutoCloseable>();
+
+        Thread creator = new Thread(() -> returned.set(registry.get(9L, "k1", AutoCloseable.class, () -> {
+            if (attempts.incrementAndGet() == 1) {
+                loaderEntered.countDown();
+                awaitQuietly(releaseLoader);
+                return () -> orphanClosed.set(true);
+            }
+            return () -> { };
+        })));
+        creator.setDaemon(true);
+        creator.start();
+        assertThat(loaderEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        Thread evictor = new Thread(() -> registry.evict(9L));
+        evictor.setDaemon(true);
+        evictor.start();
+        // 驱逐线程在等槽位锁时，槽位一定已经从注册表移除
+        awaitBlocked(evictor, 5000L);
+
+        releaseLoader.countDown();
+        creator.join(5000L);
+        evictor.join(5000L);
+
+        // 交还给调用方的客户端不能是刚被驱逐关闭的那个
+        assertThat(orphanClosed.get()).isTrue();
+        assertThat(returned.get()).isNotNull();
+        assertThat(attempts.get()).isEqualTo(2);
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void awaitBlocked(Thread thread, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (thread.getState() != Thread.State.BLOCKED && System.currentTimeMillis() < deadline) {
+            Thread.yield();
+        }
+        assertThat(thread.getState()).isEqualTo(Thread.State.BLOCKED);
     }
 }

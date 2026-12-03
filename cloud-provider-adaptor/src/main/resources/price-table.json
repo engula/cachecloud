@@ -1,45 +1,49 @@
 {
-  "docker": {
-    "local": {
-      "dev-1vcpu-2gb": 0.01,
-      "dev-2vcpu-4gb": 0.02,
-      "dev-4vcpu-8gb": 0.04,
-      "dev-8vcpu-16gb": 0.08,
-      "dev-2vcpu-4gb-arm": 0.02
-    }
-  },
-  "mock": {
-    "mock-region-1": {
-      "mock-1vcpu-2gb": 0.02,
-      "mock-2vcpu-4gb": 0.05,
-      "mock-4vcpu-8gb": 0.10,
-      "mock-2vcpu-4gb-arm": 0.04
-    }
-  },
-  "aliyun": {
-    "cn-hangzhou": {
-      "ecs.g7.large": 0.12,
-      "ecs.g7.xlarge": 0.24,
-      "ecs.r7.large": 0.16,
-      "ecs.r7.xlarge": 0.32
-    }
-  },
-  "aws": {
-    "us-east-1": {
-      "m6i.large": 0.096,
-      "m6i.xlarge": 0.192,
-      "r6i.large": 0.126,
-      "r6i.xlarge": 0.252
-    }
-  },
-  "gcp": {
-    "us-central1": {
-      "e2-standard-2": 0.067,
-      "e2-standard-4": 0.134,
-      "n2-standard-2": 0.097,
-      "n2-standard-4": 0.194,
-      "n2-highmem-2": 0.131,
-      "n2-highmem-4": 0.262
+  "currency": "USD",
+  "note": "全部条目均为美元(USD)/小时；月度预估 = 小时价 × 730；各厂商段落已统一到本币种",
+  "providers": {
+    "docker": {
+      "local": {
+        "dev-1vcpu-2gb": 0.01,
+        "dev-2vcpu-4gb": 0.02,
+        "dev-4vcpu-8gb": 0.04,
+        "dev-8vcpu-16gb": 0.08,
+        "dev-2vcpu-4gb-arm": 0.02
+      }
+    },
+    "mock": {
+      "mock-region-1": {
+        "mock-1vcpu-2gb": 0.02,
+        "mock-2vcpu-4gb": 0.05,
+        "mock-4vcpu-8gb": 0.10,
+        "mock-2vcpu-4gb-arm": 0.04
+      }
+    },
+    "aliyun": {
+      "cn-hangzhou": {
+        "ecs.g7.large": 0.12,
+        "ecs.g7.xlarge": 0.24,
+        "ecs.r7.large": 0.16,
+        "ecs.r7.xlarge": 0.32
+      }
+    },
+    "aws": {
+      "us-east-1": {
+        "m6i.large": 0.096,
+        "m6i.xlarge": 0.192,
+        "r6i.large": 0.126,
+        "r6i.xlarge": 0.252
+      }
+    },
+    "gcp": {
+      "us-central1": {
+        "e2-standard-2": 0.067,
+        "e2-standard-4": 0.134,
+        "n2-standard-2": 0.097,
+        "n2-standard-4": 0.194,
+        "n2-highmem-2": 0.131,
+        "n2-highmem-4": 0.262
+      }
     }
   }
 }

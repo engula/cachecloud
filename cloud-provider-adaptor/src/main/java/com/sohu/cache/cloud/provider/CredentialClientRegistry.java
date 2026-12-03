@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 import javax.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -26,6 +27,9 @@ import java.util.function.Supplier;
 public class CredentialClientRegistry {
 
     private static final Logger log = LoggerFactory.getLogger(CredentialClientRegistry.class);
+
+    /** 槽位在加载过程中被反复驱逐时的最大重试次数 */
+    private static final int MAX_LOAD_ATTEMPTS = 5;
 
     private final Map<Long, CredentialSlot> slots = new ConcurrentHashMap<Long, CredentialSlot>();
     private final List<Consumer<Long>> evictionListeners = new CopyOnWriteArrayList<Consumer<Long>>();
@@ -67,24 +71,51 @@ public class CredentialClientRegistry {
         String safeScope = scopeKey == null ? "" : scopeKey;
         ScopedType scopedType = new ScopedType(safeScope, type);
 
-        CredentialSlot slot = slots.computeIfAbsent(credentialId, id -> new CredentialSlot(secretKeyHash));
-        List<AutoCloseable> toClose = new ArrayList<AutoCloseable>();
-        T instance;
-        synchronized (slot) {
-            if (!secretKeyHash.equals(slot.secretKeyHash)) {
-                collectCloseables(slot, toClose);
-                slot.instances.clear();
-                slot.secretKeyHash = secretKeyHash;
+        for (int attempt = 0; attempt < MAX_LOAD_ATTEMPTS; attempt++) {
+            CredentialSlot slot = slots.computeIfAbsent(credentialId, id -> new CredentialSlot(secretKeyHash));
+            List<AutoCloseable> toClose = new ArrayList<AutoCloseable>();
+            Object createdInstance = null;
+            T instance = null;
+            boolean stale = false;
+            synchronized (slot) {
+                if (slots.get(credentialId) != slot) {
+                    // 槽位已被驱逐：既不能复用也不能写入
+                    stale = true;
+                } else {
+                    if (!secretKeyHash.equals(slot.secretKeyHash)) {
+                        collectCloseables(slot, toClose);
+                        slot.instances.clear();
+                        slot.secretKeyHash = secretKeyHash;
+                    }
+                    Object existing = slot.instances.get(scopedType);
+                    if (existing == null) {
+                        existing = loader.get();
+                        createdInstance = existing;
+                        if (slots.get(credentialId) == slot) {
+                            slot.instances.put(scopedType, existing);
+                        } else {
+                            // 加载期间发生驱逐：绝不能把新客户端写进孤儿槽位
+                            stale = true;
+                        }
+                    }
+                    if (!stale) {
+                        instance = (T) existing;
+                    }
+                }
             }
-            Object existing = slot.instances.get(scopedType);
-            if (existing == null) {
-                existing = loader.get();
-                slot.instances.put(scopedType, existing);
+            closeQuietly(toClose);
+            if (stale) {
+                // 槽位已失效：关闭无处安放的客户端并重试，避免泄漏与 use-after-close
+                closeIfCloseable(createdInstance);
+                continue;
             }
-            instance = (T) existing;
+            if (slots.get(credentialId) != slot) {
+                // 交付前复核：槽位在返回前被驱逐，客户端可能已被关闭
+                continue;
+            }
+            return instance;
         }
-        closeQuietly(toClose);
-        return instance;
+        throw new IllegalStateException("凭证客户端加载失败：槽位在加载过程中被反复驱逐, credentialId=" + credentialId);
     }
 
     public void evict(Long credentialId) {
@@ -132,6 +163,12 @@ public class CredentialClientRegistry {
             } catch (Exception ex) {
                 log.warn("关闭已驱逐的 SDK 客户端资源失败: {}", ex.getMessage());
             }
+        }
+    }
+
+    private void closeIfCloseable(Object instance) {
+        if (instance instanceof AutoCloseable) {
+            closeQuietly(Collections.singletonList((AutoCloseable) instance));
         }
     }
 
