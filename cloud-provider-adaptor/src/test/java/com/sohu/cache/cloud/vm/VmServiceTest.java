@@ -29,6 +29,7 @@ import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
 import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
+import com.sohu.cache.cloud.vm.dto.LaunchSettingVO;
 import com.sohu.cache.cloud.vm.dto.SyncVmRequest;
 import com.sohu.cache.cloud.vm.dto.SyncVmResponse;
 import com.sohu.cache.cloud.vm.dto.VmVO;
@@ -78,6 +79,7 @@ public class VmServiceTest {
     private SshKeyPairService sshKeyPairService;
     private VmBootstrapService bootstrapService;
     private CpaProperties properties;
+    private VmRules vmRules;
     private VmService vmService;
 
     private AtomicLong vmIdSeq;
@@ -95,7 +97,8 @@ public class VmServiceTest {
 
         properties = new CpaProperties();
         properties.getVm().getDefaultInstanceType().put("docker", "dev-2vcpu-4gb");
-        VmRules vmRules = new VmRules(properties);
+        properties.getBootstrap().setSshPassword("unit-test-ssh-pass-123");
+        vmRules = new VmRules(properties);
 
         Clock fixedClock = Clock.fixed(Instant.parse("2026-12-01T12:00:00Z"), ZoneOffset.UTC);
         operationService = new OperationService(operationDao, fixedClock);
@@ -164,7 +167,9 @@ public class VmServiceTest {
         String requestJson = opCaptor.getValue().getRequestJson();
         assertNotNull(requestJson);
         assertFalse(requestJson.contains("userData"));
-        assertFalse(requestJson.contains("password"));
+        assertFalse(requestJson.contains("unit-test-ssh-pass-123"));
+        assertFalse(requestJson.contains("sshPassword"));
+        assertFalse(requestJson.contains("sshPublicKey"));
     }
 
     @Test
@@ -643,6 +648,245 @@ public class VmServiceTest {
         assertEquals("us-central1-a", runCap.getAllValues().get(0).getTags().get("cpa:zone"));
         assertEquals("us-central1-b", runCap.getAllValues().get(1).getTags().get("cpa:zone"));
         assertNotNull(runCap.getAllValues().get(0).getUserData());
+    }
+
+    @Test
+    public void createPartialFailureUpdatesSurvivingInstanceStatusToProviderState() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-only-1"));
+        VmInstance live = new VmInstance();
+        live.setInstanceId("cid-only-1");
+        live.setStatus(VmStatus.RUNNING);
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-only-1"))).thenReturn(live);
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("expected ProviderException");
+        } catch (ProviderException ex) {
+            assertEquals("InstanceCountMismatch", ex.getProviderErrorCode());
+        }
+
+        verify(vmDao).updateStatusByIds(Collections.singletonList(101L), "RUNNING", null);
+    }
+
+    @Test
+    public void createPartialFailureMarksSurvivingInstanceUnknownWhenProviderStateUnavailable() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-only-1"));
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("expected ProviderException");
+        } catch (ProviderException ex) {
+            assertEquals("InstanceCountMismatch", ex.getProviderErrorCode());
+        }
+
+        verify(vmDao).updateStatusByIds(Collections.singletonList(101L), "UNKNOWN", null);
+    }
+
+    @Test
+    public void createWithZoneOnlyRequestUsesDefaultSubnetOfThatZone() {
+        LaunchSettingService ls = mock(LaunchSettingService.class);
+        LaunchSettingVO eff = new LaunchSettingVO();
+        eff.setZoneId("devnet-1");
+        eff.setSubnetId("subnet-devnet-1");
+        when(ls.resolveEffective(1L, "docker", "local", null)).thenReturn(eff);
+        VmService svc = serviceWithLaunchSettings(ls);
+
+        CreateVmRequest req = validCreateRequest();
+        req.setZoneId("devnet-1");
+        req.setSubnetId(null);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-zone-only"));
+
+        svc.create(req, "cachecloud-web");
+
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        assertEquals("subnet-devnet-1", runCap.getValue().getSubnetId());
+        assertEquals("devnet-1", runCap.getValue().getZoneId());
+    }
+
+    @Test
+    public void createWithZoneOnlyRequestFailsWhenNoDefaultSubnetMatchesZone() {
+        LaunchSettingService ls = mock(LaunchSettingService.class);
+        LaunchSettingVO eff = new LaunchSettingVO();
+        eff.setZoneId("devnet-1");
+        eff.setSubnetId("subnet-devnet-2"); // 属于 devnet-2，与请求可用区不匹配
+        when(ls.resolveEffective(1L, "docker", "local", null)).thenReturn(eff);
+        VmService svc = serviceWithLaunchSettings(ls);
+
+        CreateVmRequest req = validCreateRequest();
+        req.setZoneId("devnet-1");
+        req.setSubnetId(null);
+
+        try {
+            svc.create(req, "cachecloud-web");
+            fail("expected 400 INVALID_PARAM");
+        } catch (CpaException ex) {
+            assertEquals(ErrorCode.INVALID_PARAM, ex.getCode());
+            assertTrue(ex.getMessage().contains("devnet-1"));
+        }
+        verify(provider, never()).runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString());
+    }
+
+    @Test
+    public void estimateWarnsWhenConfiguredDefaultInstanceTypeIsUnavailableInTargetZone() {
+        LaunchSettingService ls = mock(LaunchSettingService.class);
+        LaunchSettingVO eff = new LaunchSettingVO();
+        eff.setInstanceType("dev-8vcpu-16gb"); // 目标可用区目录中不存在
+        when(ls.resolveEffective(1L, "docker", "local", null)).thenReturn(eff);
+        VmService svc = serviceWithLaunchSettings(ls);
+
+        CreateVmRequest req = validCreateRequest();
+        req.setInstanceType(null);
+
+        EstimateVmResponse est = svc.estimate(req);
+
+        assertEquals("dev-2vcpu-4gb", est.getSpec().getInstanceType());
+        assertTrue("estimate 应给出默认机型不可用的告警: " + est.getWarnings(),
+                est.getWarnings().stream().anyMatch(w -> w.contains("dev-8vcpu-16gb") && w.contains("devnet-1")));
+    }
+
+    @Test
+    public void createRecordsDefaultInstanceTypeFallbackWarningInOperationRequest() {
+        LaunchSettingService ls = mock(LaunchSettingService.class);
+        LaunchSettingVO eff = new LaunchSettingVO();
+        eff.setInstanceType("dev-8vcpu-16gb");
+        when(ls.resolveEffective(1L, "docker", "local", null)).thenReturn(eff);
+        VmService svc = serviceWithLaunchSettings(ls);
+
+        CreateVmRequest req = validCreateRequest();
+        req.setInstanceType(null);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-warn"));
+
+        svc.create(req, "cachecloud-web");
+
+        ArgumentCaptor<CloudOperation> opCaptor = ArgumentCaptor.forClass(CloudOperation.class);
+        verify(operationDao).insert(opCaptor.capture());
+        assertTrue("创建操作需记录默认机型降级告警: " + opCaptor.getValue().getRequestJson(),
+                opCaptor.getValue().getRequestJson().contains("dev-8vcpu-16gb"));
+    }
+
+    @Test
+    public void syncRetiresAdoptedInstanceThatVanishedFromProvider() {
+        CloudVm adopted = existingVm(60L, "cid-vanished", "RUNNING", "NOT_REGISTERED", 0);
+        when(vmDao.selectByCredentialAndRegion(1L, "local")).thenReturn(Collections.singletonList(adopted));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.<VmInstance>emptyList());
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+
+        SyncVmResponse res = vmService.sync(req);
+
+        verify(vmDao).updateStatusByIds(Collections.singletonList(60L), "TERMINATED", null);
+        assertEquals(1, res.getTerminated());
+    }
+
+    @Test
+    public void syncBindsProviderInstanceToOrphanRowWithoutInstanceId() {
+        CloudVm orphan = existingVm(70L, null, "PENDING", "NOT_REGISTERED", 1);
+        orphan.setZoneId("devnet-1");
+        orphan.setSubnetId("subnet-devnet-1");
+        orphan.setPlacementRole("ANY");
+        orphan.setInstanceType("dev-2vcpu-4gb");
+        when(vmDao.selectByCredentialAndRegion(1L, "local")).thenReturn(Collections.singletonList(orphan));
+
+        VmInstance inst = new VmInstance();
+        inst.setInstanceId("cid-orphan");
+        inst.setZoneId("devnet-1");
+        inst.setSubnetId("subnet-devnet-1");
+        inst.setStatus(VmStatus.RUNNING);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(inst));
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+
+        SyncVmResponse res = vmService.sync(req);
+
+        assertEquals(0, res.getAdopted());
+        verify(vmDao, never()).insert(any(CloudVm.class));
+        ArgumentCaptor<CloudVm> cap = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao).updateSelective(cap.capture());
+        assertEquals("cid-orphan", cap.getValue().getInstanceId());
+    }
+
+    @Test
+    public void syncSkipsDbUpdateWhenProviderReportsNoUpdatableField() {
+        CloudVm existing = existingVm(80L, "cid-80", "RUNNING", "NOT_REGISTERED", 1);
+        when(vmDao.selectByCredentialAndRegion(1L, "local")).thenReturn(Collections.singletonList(existing));
+
+        VmInstance inst = new VmInstance();
+        inst.setInstanceId("cid-80"); // 其余字段全部为 null
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(inst));
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+
+        vmService.sync(req);
+
+        verify(vmDao, never()).updateSelective(any(CloudVm.class));
+    }
+
+    @Test
+    public void syncKeepsProviderReportedInstanceNameOverPredictedName() {
+        CloudVm existing = existingVm(90L, "cid-90", "PENDING", "NOT_REGISTERED", 1);
+        existing.setInstanceName("redis-node-1");
+        when(vmDao.selectByCredentialAndRegion(1L, "local")).thenReturn(Collections.singletonList(existing));
+
+        VmInstance inst = new VmInstance();
+        inst.setInstanceId("cid-90");
+        inst.setName("redis-node-1-real");
+        inst.setStatus(VmStatus.RUNNING);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(inst));
+
+        SyncVmRequest req = new SyncVmRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+
+        vmService.sync(req);
+
+        ArgumentCaptor<CloudVm> cap = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao).updateSelective(cap.capture());
+        assertEquals("redis-node-1-real", cap.getValue().getInstanceName());
+    }
+
+    @Test
+    public void createRecordsSecurityGroupFailureOnOperationRow() {
+        CreateVmRequest req = validCreateRequest();
+        when(provider.ensureSecurityGroup(any(CloudCredential.class), eq("local"), eq("vpc-local"), any(SecurityGroupSpec.class)))
+                .thenThrow(new ProviderException("docker", "SecurityGroupDenied", "安全组创建失败"));
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("expected ProviderException");
+        } catch (ProviderException ex) {
+            assertEquals("SecurityGroupDenied", ex.getProviderErrorCode());
+        }
+
+        verify(operationDao).insert(any(CloudOperation.class));
+        verify(operationDao).updateStatus(eq(501L), eq(OperationService.STATUS_FAILED),
+                eq("SecurityGroupDenied"), anyString(), isNull(), any());
+    }
+
+    private VmService serviceWithLaunchSettings(LaunchSettingService ls) {
+        return new VmService(
+                vmDao, credentialService, providerRegistry, metadataService,
+                null, null, ls,
+                new ZonePlanner(), new LaunchRequestValidator(), new InstanceSpecSelector(), null, null,
+                operationService, bootstrapService, vmRules, properties);
     }
 
     private CloudVm existingVm(Long id, String instanceId, String status, String hostPoolStatus, int managed) {

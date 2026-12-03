@@ -43,15 +43,21 @@ public class InstanceSpecSelector {
             return SelectionResult.ok(spec);
         }
 
-        // 2. 依次尝试默认链（roleScope -> DEFAULT -> YAML）
+        // 2. 依次尝试默认链（roleScope -> DEFAULT -> YAML），记录被跳过的默认机型以便向调用方告警
         String[] candidates = new String[]{roleDefault, generalDefault, yamlDefault};
+        String skippedType = null;
+        String skippedReason = null;
         for (String candidate : candidates) {
             if (isBlank(candidate)) {
                 continue;
             }
             InstanceSpec spec = findByType(catalog, candidate.trim());
             if (spec != null && spec.isEligible()) {
-                return SelectionResult.ok(spec);
+                return SelectionResult.ok(spec, fallbackWarning(skippedType, skippedReason, spec));
+            }
+            if (skippedType == null) {
+                skippedType = candidate.trim();
+                skippedReason = spec == null ? "该可用区无此机型" : shortIneligibleReason(spec);
             }
         }
 
@@ -68,10 +74,35 @@ public class InstanceSpecSelector {
             }
         }
         if (cheapest != null) {
-            return SelectionResult.ok(cheapest);
+            return SelectionResult.ok(cheapest, fallbackWarning(skippedType, skippedReason, cheapest));
         }
         int minVcpu = rules == null ? 2 : rules.getMinVcpu();
         return SelectionResult.fail("该可用区没有满足条件的实例规格 (vCPU≥" + minVcpu + ")");
+    }
+
+    private static String fallbackWarning(String skippedType, String skippedReason, InstanceSpec chosen) {
+        if (isBlank(skippedType)) {
+            return null;
+        }
+        return "默认实例规格 " + skippedType + " 不可用（" + skippedReason + "），已回退为 "
+                + (chosen == null ? "其他规格" : chosen.getInstanceType());
+    }
+
+    private static String shortIneligibleReason(InstanceSpec spec) {
+        String reason = spec.getIneligibleReason();
+        if ("BELOW_FLOOR".equals(reason)) {
+            return "低于最低配置要求";
+        }
+        if ("ARCH_NOT_ALLOWED".equals(reason)) {
+            return "架构未启用";
+        }
+        if ("FAMILY_NOT_ALLOWED".equals(reason)) {
+            return "规格族不在白名单内";
+        }
+        if ("NOT_AVAILABLE_IN_ZONE".equals(reason)) {
+            return "该可用区无库存或不可售";
+        }
+        return "不符合启动规则 (" + reason + ")";
     }
 
     public static String describeIneligible(InstanceSpec spec, VmRules rules) {
@@ -109,19 +140,25 @@ public class InstanceSpecSelector {
         private final boolean ok;
         private final InstanceSpec spec;
         private final String message;
+        private final String warning;
 
-        private SelectionResult(boolean ok, InstanceSpec spec, String message) {
+        private SelectionResult(boolean ok, InstanceSpec spec, String message, String warning) {
             this.ok = ok;
             this.spec = spec;
             this.message = message;
+            this.warning = warning;
         }
 
         public static SelectionResult ok(InstanceSpec spec) {
-            return new SelectionResult(true, spec, null);
+            return new SelectionResult(true, spec, null, null);
+        }
+
+        public static SelectionResult ok(InstanceSpec spec, String warning) {
+            return new SelectionResult(true, spec, null, warning);
         }
 
         public static SelectionResult fail(String message) {
-            return new SelectionResult(false, null, message);
+            return new SelectionResult(false, null, message, null);
         }
 
         public boolean isOk() {
@@ -134,6 +171,13 @@ public class InstanceSpecSelector {
 
         public String getMessage() {
             return message;
+        }
+
+        /**
+         * 默认机型不可用而发生降级时的告警文案（无降级时为 null）
+         */
+        public String getWarning() {
+            return warning;
         }
     }
 }

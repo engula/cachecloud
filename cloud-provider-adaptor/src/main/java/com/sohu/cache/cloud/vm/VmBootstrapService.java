@@ -16,6 +16,7 @@ import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,6 +96,20 @@ public class VmBootstrapService {
                                        String resolvedVpcId,
                                        String resolvedZoneId,
                                        String resolvedSubnetId) {
+        return buildSafeRequestJson(req, spec, resolvedRegionId, resolvedVpcId, resolvedZoneId, resolvedSubnetId,
+                Collections.<String>emptyList());
+    }
+
+    /**
+     * 仅按白名单字段构建 cloud_operation.request_json，绝不写入 userData、SSH 密码或密钥
+     */
+    public String buildSafeRequestJson(CreateVmRequest req,
+                                       InstanceSpec spec,
+                                       String resolvedRegionId,
+                                       String resolvedVpcId,
+                                       String resolvedZoneId,
+                                       String resolvedSubnetId,
+                                       List<String> warnings) {
         Map<String, Object> safe = new LinkedHashMap<String, Object>();
         safe.put("credentialId", req.getCredentialId());
         safe.put("regionId", resolvedRegionId);
@@ -111,11 +126,23 @@ public class VmBootstrapService {
         safe.put("placementRole", req.getPlacementRole() == null ? "ANY" : req.getPlacementRole());
         safe.put("affinityGroup", req.getAffinityGroup());
         safe.put("assignPublicIp", Boolean.TRUE.equals(req.getAssignPublicIp()));
+        safe.put("sshMode", effectiveSshMode());
+        if (warnings != null && !warnings.isEmpty()) {
+            safe.put("warnings", new ArrayList<String>(warnings));
+        }
         try {
             return objectMapper.writeValueAsString(safe);
         } catch (JsonProcessingException ex) {
             return "{}";
         }
+    }
+
+    /**
+     * 实际生效的 SSH 模式：始终以运维配置 cpa.bootstrap.ssh-mode 为准，请求不可覆盖
+     */
+    public String effectiveSshMode() {
+        String mode = properties.getBootstrap().getSshMode();
+        return isBlank(mode) ? "password" : mode.trim();
     }
 
     public String buildVmExtraJson(SshKeyPairRef keyPair, String securityGroupId) {
@@ -135,5 +162,9 @@ public class VmBootstrapService {
         } catch (JsonProcessingException ex) {
             return null;
         }
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
     }
 }
