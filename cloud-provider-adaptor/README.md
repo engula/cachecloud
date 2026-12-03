@@ -5,6 +5,7 @@
 内置后端实现：
 - `aliyun` — 阿里云 ECS / VPC / STS（Java 8 OpenAPI SDK v2，详见 `provider/aliyun/package-readme.md`）
 - `aws` — AWS EC2 / VPC / STS（AWS SDK for Java 2.29.52，`UrlConnectionHttpClient`，详见 `provider/aws/package-readme.md`）
+- `gcp` — GCP Compute Engine v1（`google-auth-library-oauth2-http:1.24.1` + 轻量 REST，详见 `provider/gcp/package-readme.md`）
 - `docker` — 本地开发容器仿真（仅 `local*` profile）
 - `mock` — 无外网内存模拟云（仅 `local`/`test` 且 `cpa.mock.enabled=true`，`online` 禁用）
 

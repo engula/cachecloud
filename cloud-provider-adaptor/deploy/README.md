@@ -97,7 +97,7 @@ sudo systemctl enable --now cachecloud-web.service
    `curl -fsS http://127.0.0.1:8889/actuator/health`
 3. **未签名拦截验证**（应返回 HTTP 401）：
    `curl -i http://127.0.0.1:8081/v1/providers`
-4. **已注册云厂商验证**：通过 `cachecloud-web` 管理台（`/manage/cloudVm/providers`）确认仅返回生产云厂商（`aliyun`、`aws`），不含 `docker` 或 `mock`。
+4. **已注册云厂商验证**：通过 `cachecloud-web` 管理台（`/manage/cloudVm/providers`）确认仅返回生产云厂商（`aliyun`、`aws`、`gcp`），不含 `docker` 或 `mock`。
 5. **日志脱敏抽检**：检查 `/var/log/cachecloud-adaptor/cloud-provider-adaptor.log` 无任何密钥明文。
 
 ## 5. 密钥轮换（HMAC / 云凭证）
