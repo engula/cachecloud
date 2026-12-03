@@ -46,6 +46,7 @@ CPA_CREDENTIAL_ENCRYPT_KEY=<REPLACE_32B_BASE64_KEY>
 CPA_CLIENT_CACHECLOUD_WEB_SECRET=<REPLACE_HMAC_SECRET>
 
 # SSH 引导配置（生产推荐使用 keypair 模式）
+# ssh-mode=password 时必须提供 CPA_BOOTSTRAP_SSH_PASSWORD，否则启动自检（StartupValidator）直接拒绝启动
 CPA_BOOTSTRAP_SSH_MODE=keypair
 CPA_BOOTSTRAP_SSH_USER=cachecloud-open
 CPA_BOOTSTRAP_SSH_PUBLIC_KEY=ssh-rsa <REPLACE_PUBLIC_KEY> cachecloud-web
@@ -59,7 +60,9 @@ CPA_NETWORK_HOME_PRIVATE_IP=10.0.0.10
 # 若允许已打通的对等/中转 VPC，可按逗号配置（映射到 cpa.network.allowed-vpcs）：
 # CPA_NETWORK_ALLOWED_VPCS=vpc-peer-1,vpc-peer-2
 
-# 日志目录
+# 日志目录（可选覆盖）
+# systemd 单元已默认设置 CPA_LOG_DIR=/var/log/cachecloud-adaptor（与 ReadWritePaths 白名单一致），
+# 只有需要换目录时才在此覆盖；ProtectSystem=strict 下该目录必须可写
 CPA_LOG_DIR=/var/log/cachecloud-adaptor
 ```
 

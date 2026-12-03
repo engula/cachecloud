@@ -1,13 +1,20 @@
 server:
   address: 0.0.0.0
 
+management:
+  server:
+    # 管理端口只监听回环：actuator 无鉴权，不能随主端口一起暴露到所有网卡
+    address: 127.0.0.1
+
 cpa:
   docker:
     enabled: true
   operation:
     poll-interval-ms: 2000
   bootstrap:
-    ssh-password: ${CPA_BOOTSTRAP_SSH_PASSWORD:cachecloud-open}
+    # 不再内置默认口令：必须由 CPA_BOOTSTRAP_SSH_PASSWORD 显式提供，
+    # 否则启动自检（StartupValidator）在 ssh-mode=password 且密码为空时直接拒绝启动
+    ssh-password: ${CPA_BOOTSTRAP_SSH_PASSWORD:}
   network:
     enforce-mode: "off"
 
