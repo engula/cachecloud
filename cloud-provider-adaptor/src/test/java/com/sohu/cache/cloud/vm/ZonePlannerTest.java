@@ -46,6 +46,27 @@ public class ZonePlannerTest {
     }
 
     @Test
+    public void cyclesThroughAllConfiguredReplicaZonesAcrossShards() {
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-1");
+        zp.setReplicaZoneIds(Arrays.asList("devnet-2", "devnet-3"));
+        zp.setReplicaSubnetIds(Arrays.asList("subnet-devnet-2", "subnet-devnet-3"));
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("ANTI_AFFINITY");
+
+        List<ZonePlanner.VmPlacementSlot> slots = planner.planSlots(4, zp, null, null, null, null, null);
+
+        assertThat(slots).hasSize(4);
+        assertThat(slots.get(1).getPlacementRole()).isEqualTo("REPLICA");
+        assertThat(slots.get(1).getZoneId()).isEqualTo("devnet-2");
+        assertThat(slots.get(1).getSubnetId()).isEqualTo("subnet-devnet-2");
+        assertThat(slots.get(3).getPlacementRole()).isEqualTo("REPLICA");
+        assertThat(slots.get(3).getZoneId()).isEqualTo("devnet-3");
+        assertThat(slots.get(3).getSubnetId()).isEqualTo("subnet-devnet-3");
+    }
+
+    @Test
     public void roundRobinsZoneSubnetsWithDefaultZoneFirst() {
         CreateVmRequest.ZoneSubnet zs1 = new CreateVmRequest.ZoneSubnet();
         zs1.setZoneId("zone-a");

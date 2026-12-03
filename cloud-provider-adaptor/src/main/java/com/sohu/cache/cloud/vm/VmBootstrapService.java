@@ -2,6 +2,8 @@ package com.sohu.cache.cloud.vm;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
@@ -64,7 +66,13 @@ public class VmBootstrapService {
         }
         String homeIp = properties.getNetwork().getHome().getPrivateIp();
         if (homeIp != null && !homeIp.trim().isEmpty()) {
-            String homeCidr = homeIp.trim().contains("/") ? homeIp.trim() : homeIp.trim() + "/32";
+            String hostIp = homeIp.trim();
+            if (hostIp.contains("/")) {
+                // 带掩码前缀会被云厂商归一化成网段，导致 SSH/Redis 放通范围被悄悄放大
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "cpa.network.home.private-ip 必须是单个主机 IP（不允许带掩码前缀）: " + hostIp);
+            }
+            String homeCidr = hostIp + "/32";
             if (!sshCidrs.contains(homeCidr)) {
                 sshCidrs.add(homeCidr);
             }

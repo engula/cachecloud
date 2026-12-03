@@ -1,5 +1,7 @@
 package com.sohu.cache.cloud.vm;
 
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
@@ -14,11 +16,14 @@ import org.mockito.ArgumentCaptor;
 import java.util.Arrays;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -101,6 +106,20 @@ public class VmBootstrapServiceTest {
             }
         }
         assertTrue(count == 1);
+    }
+
+    @Test
+    public void rejectsHomePrivateIpConfiguredWithMaskPrefix() {
+        properties.getNetwork().getHome().setPrivateIp("10.228.0.10/24");
+        CloudCredential cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+
+        assertThatThrownBy(() -> service.ensureSecurityGroup(cred, "local", "vpc-local", "10.228.0.0/24"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM)
+                .hasMessageContaining("private-ip");
+        verify(provider, never()).ensureSecurityGroup(any(CloudCredential.class), anyString(), anyString(), any(SecurityGroupSpec.class));
     }
 
     @Test

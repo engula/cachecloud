@@ -33,6 +33,8 @@ public class ZonePlanner {
             int groupSize = 1 + replicasPerPrimary;
             List<String> replicaZones = zonePlan.getReplicaZoneIds();
             List<String> replicaSubnets = zonePlan.getReplicaSubnetIds();
+            // 副本序号跨分片递增，保证所有已配置的副本可用区/子网都会被用到
+            int replicaCounter = 0;
             for (int i = 0; i < safeCount; i++) {
                 int shardIdx = i / groupSize;
                 int offset = i % groupSize;
@@ -44,7 +46,7 @@ public class ZonePlanner {
                             trimToNull(zonePlan.getPrimaryZoneId()),
                             trimToNull(zonePlan.getPrimarySubnetId())));
                 } else {
-                    int repIdx = offset - 1;
+                    int repIdx = replicaCounter++;
                     String rz = trimToNull(replicaZones.get(repIdx % replicaZones.size()));
                     String rs = (replicaSubnets != null && !replicaSubnets.isEmpty())
                             ? trimToNull(replicaSubnets.get(repIdx % replicaSubnets.size()))
