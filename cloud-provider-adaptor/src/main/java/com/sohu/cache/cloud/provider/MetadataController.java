@@ -13,7 +13,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -76,6 +76,10 @@ public class MetadataController {
     @PostMapping("/prices/reload")
     public ApiResponse<Map<String, Object>> reloadPrices() {
         int entries = priceTable == null ? 0 : priceTable.reload();
-        return ApiResponse.ok(Collections.<String, Object>singletonMap("entries", entries));
+        Map<String, Object> data = new LinkedHashMap<String, Object>();
+        data.put("entries", entries);
+        // 价格表币种显式声明，避免运维把不同币种的价位当成同一种成本
+        data.put("currency", priceTable == null ? PriceTable.DEFAULT_CURRENCY : priceTable.currency());
+        return ApiResponse.ok(data);
     }
 }

@@ -12,7 +12,7 @@
 - `PriceTable` — 从 `classpath:price-table.json` 或外部路径加载/热重载规格按小时与包月单价；文件结构 `{"currency":"USD","providers":{"<厂商>":{"<区域>":{"<机型>":小时价}}}}`，币种显式声明（`currency()`），非法条目（null/负数/非数值/层级错乱）跳过并记日志。
 - `InstanceCatalogService` — 将 `MetadataService` 返回的规格与 `PriceTable` 单价、`VmRules` `eligible` 规则融合并排序。
 - `MetadataService` — 带 Guava TTL 缓存的区域/可用区/规格/镜像查询，并监听凭证驱逐事件自动失效缓存。
-- `MetadataController` — `/v1/providers`、`/v1/credentials/{id}/regions/**` 与 `/v1/prices/reload` REST 接口。
+- `MetadataController` — `/v1/providers`、`/v1/credentials/{id}/regions/**` 与 `/v1/prices/reload`（返回 `{entries, currency}`）REST 接口。
 
 ## 子包
 - `aliyun/` — 阿里云 ECS/VPC/STS 实现（`AliyunClientFactory`、`AliyunModelMapper`、`AliyunCloudProvider`）
