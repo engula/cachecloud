@@ -24,6 +24,7 @@ public class RequestIdFilter extends OncePerRequestFilter {
     public static final String MDC_REQUEST_ID = "requestId";
     public static final String MDC_CPA_CLIENT = "cpaClient";
     public static final String ATTR_CPA_CLIENT = "cpa.client";
+    public static final String ATTR_REQUEST_ID = "cpa.requestId";
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -34,6 +35,7 @@ public class RequestIdFilter extends OncePerRequestFilter {
             requestId = UUID.randomUUID().toString();
         }
         MDC.put(MDC_REQUEST_ID, requestId);
+        request.setAttribute(ATTR_REQUEST_ID, requestId);
         Object client = request.getAttribute(ATTR_CPA_CLIENT);
         if (client != null) {
             MDC.put(MDC_CPA_CLIENT, String.valueOf(client));
