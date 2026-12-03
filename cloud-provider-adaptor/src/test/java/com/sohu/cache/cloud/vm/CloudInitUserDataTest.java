@@ -24,7 +24,7 @@ public class CloudInitUserDataTest {
         bs.setSshMode("password");
         bs.setSshPassword("unit-test-pw-123");
 
-        String b64 = CloudInitUserData.renderBase64(bs, null);
+        String b64 = CloudInitUserData.renderBase64(bs);
         String yaml = new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
 
         assertThat(yaml).startsWith("#cloud-config\n");
@@ -49,7 +49,7 @@ public class CloudInitUserDataTest {
         bs.setSshMode("keypair");
         bs.setSshPublicKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey ops'key@host");
 
-        String yaml = CloudInitUserData.renderYaml(bs, null);
+        String yaml = CloudInitUserData.renderYaml(bs);
 
         assertThat(yaml).contains("ssh_authorized_keys:");
         assertThat(yaml).contains("'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTestKey ops''key@host'");
@@ -59,23 +59,55 @@ public class CloudInitUserDataTest {
     }
 
     @Test
+    public void rendersEachPublicKeyLineAsSeparateAuthorizedKeysEntry() {
+        CpaProperties.Bootstrap bs = new CpaProperties.Bootstrap();
+        bs.setSshUser("cachecloud-open");
+        bs.setSshUid(400);
+        bs.setSshMode("keypair");
+        bs.setSshPublicKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQKeyOne ops@host1\r\n"
+                + "# 运维备注行\r\n"
+                + "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQKeyTwo ops@host2\r\n");
+
+        String yaml = CloudInitUserData.renderYaml(bs);
+
+        assertThat(yaml).contains("ssh_authorized_keys:");
+        assertThat(yaml).contains("- 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQKeyOne ops@host1'");
+        assertThat(yaml).contains("- 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQKeyTwo ops@host2'");
+        assertThat(yaml).doesNotContain("KeyOne ops@host1ssh-rsa");
+        assertThat(yaml).doesNotContain("运维备注行");
+    }
+
+    @Test
+    public void rejectsPublicKeyWithoutAnyValidKeyLine() {
+        CpaProperties.Bootstrap bs = new CpaProperties.Bootstrap();
+        bs.setSshMode("keypair");
+        bs.setSshPublicKey("# 只有注释\r\n\r\n");
+
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(bs))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+    }
+
+    @Test
     public void rejectsInvalidModeMissingSecretsNewlinePasswordOrUnsafeUser() {
         CpaProperties.Bootstrap bs = new CpaProperties.Bootstrap();
         bs.setSshMode("keypair");
         bs.setSshPublicKey("");
 
-        assertThatThrownBy(() -> CloudInitUserData.renderYaml(bs, null))
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(bs))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
 
-        assertThatThrownBy(() -> CloudInitUserData.renderYaml(bs, "unknown"))
+        CpaProperties.Bootstrap badMode = new CpaProperties.Bootstrap();
+        badMode.setSshMode("unknown");
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badMode))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
 
         CpaProperties.Bootstrap badPw = new CpaProperties.Bootstrap();
         badPw.setSshMode("password");
         badPw.setSshPassword("line1\nline2");
-        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badPw, null))
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badPw))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
 
@@ -83,7 +115,7 @@ public class CloudInitUserDataTest {
         badUser.setSshMode("password");
         badUser.setSshPassword("ok-pw-123");
         badUser.setSshUser("bad;user");
-        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badUser, null))
+        assertThatThrownBy(() -> CloudInitUserData.renderYaml(badUser))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
     }

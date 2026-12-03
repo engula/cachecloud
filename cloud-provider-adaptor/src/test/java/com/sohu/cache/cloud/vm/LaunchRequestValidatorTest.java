@@ -164,6 +164,105 @@ public class LaunchRequestValidatorTest {
         assertThat(okProblems).isEmpty();
     }
 
+    @Test
+    public void rejectsZonePlanWhoseReplicaZoneCountDoesNotMatchReplicasPerPrimary() {
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-1");
+        zp.setReplicaZoneIds(Arrays.asList("devnet-2", "devnet-3"));
+        zp.setReplicaSubnetIds(Arrays.asList("subnet-devnet-2", "subnet-devnet-3"));
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("ANTI_AFFINITY");
+        SaveLaunchSettingRequest req = launchDefaultsRequest(zp);
+        req.setRoleScope("DATA");
+
+        List<String> problems = validator.validateLaunchDefaults(req, catalog(), images(), subnets(), validZones(), rules);
+
+        assertThat(problems).anyMatch(p -> p.contains("replicasPerPrimary"));
+    }
+
+    @Test
+    public void rejectsAntiAffinityZonePlanWithReplicaZoneEqualToPrimaryZone() {
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-1");
+        zp.setReplicaZoneIds(Collections.singletonList("devnet-1"));
+        zp.setReplicaSubnetIds(Collections.singletonList("subnet-devnet-1"));
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("ANTI_AFFINITY");
+        SaveLaunchSettingRequest req = launchDefaultsRequest(zp);
+        req.setRoleScope("DATA");
+
+        List<String> problems = validator.validateLaunchDefaults(req, catalog(), images(), subnets(), validZones(), rules);
+
+        assertThat(problems).anyMatch(p -> p.contains("ANTI_AFFINITY") && p.contains("devnet-1"));
+    }
+
+    @Test
+    public void rejectsAntiAffinityZonePlanWithoutReplicaZones() {
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-devnet-1");
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("ANTI_AFFINITY");
+        SaveLaunchSettingRequest req = launchDefaultsRequest(zp);
+        req.setRoleScope("DATA");
+
+        List<String> problems = validator.validateLaunchDefaults(req, catalog(), images(), subnets(), validZones(), rules);
+
+        assertThat(problems).anyMatch(p -> p.contains("ANTI_AFFINITY") && p.contains("replicaZoneIds"));
+    }
+
+    @Test
+    public void acceptsPrimaryRoleScopeInLaunchDefaults() {
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("PRIMARY");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+
+        List<String> problems = validator.validateLaunchDefaults(req, catalog(), images(), subnets(), validZones(), rules);
+
+        assertThat(problems).noneMatch(p -> p.contains("roleScope"));
+    }
+
+    private static SaveLaunchSettingRequest launchDefaultsRequest(CreateVmRequest.ZonePlan zp) {
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setZonePlan(zp);
+        return req;
+    }
+
+    private static Map<String, List<InstanceSpec>> catalog() {
+        InstanceSpec ok = new InstanceSpec();
+        ok.setInstanceType("dev-2vcpu-4gb");
+        ok.setCpu(2);
+        ok.setMemoryMb(4096);
+        ok.setArch("x86_64");
+        ok.setEligible(true);
+        return Collections.singletonMap("", Collections.singletonList(ok));
+    }
+
+    private static List<Image> images() {
+        return Collections.singletonList(new Image("cpa-dev-vm:ubuntu-22.04", "Ubuntu", "ubuntu", "22.04", "x86_64"));
+    }
+
+    private static Map<String, Subnet> subnets() {
+        Map<String, Subnet> subnets = new HashMap<String, Subnet>();
+        subnets.put("subnet-devnet-1", new Subnet("subnet-devnet-1", "vpc-local", "devnet-1", "s1", "10.0.1.0/24", 100));
+        subnets.put("subnet-devnet-2", new Subnet("subnet-devnet-2", "vpc-local", "devnet-2", "s2", "10.0.2.0/24", 100));
+        subnets.put("subnet-devnet-3", new Subnet("subnet-devnet-3", "vpc-local", "devnet-3", "s3", "10.0.3.0/24", 100));
+        return subnets;
+    }
+
+    private static Set<String> validZones() {
+        return new HashSet<String>(Arrays.asList("devnet-1", "devnet-2", "devnet-3"));
+    }
+
     private static InstanceSpec ineligibleSpec(String type, int cpu, String reason) {
         InstanceSpec s = new InstanceSpec();
         s.setInstanceType(type);

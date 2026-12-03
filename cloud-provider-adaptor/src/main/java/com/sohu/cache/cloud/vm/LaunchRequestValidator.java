@@ -28,6 +28,8 @@ public class LaunchRequestValidator {
             Arrays.asList("PRIMARY", "REPLICA", "SENTINEL", "ANY"));
     private static final Set<String> VALID_AFFINITY_MODES = new HashSet<String>(
             Arrays.asList("STRICT_ROLE_ZONE", "ANTI_AFFINITY", "ANY"));
+    private static final Set<String> VALID_LAUNCH_SCOPES = new HashSet<String>(
+            Arrays.asList("DEFAULT", "DATA", "SENTINEL", "PRIMARY", "REPLICA"));
     private static final Pattern NAME_PREFIX_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
 
     public List<String> validate(CreateVmRequest req,
@@ -150,14 +152,27 @@ public class LaunchRequestValidator {
                                                Map<String, Subnet> subnetsById,
                                                Set<String> validZones,
                                                VmRules rules) {
+        return validateLaunchDefaults(req, catalogByZone, images, subnetsById, validZones, rules, null);
+    }
+
+    /**
+     * 校验 PUT /v1/launch-settings 保存项；targetVpcId 非空时同时校验默认子网属于该 VPC
+     */
+    public List<String> validateLaunchDefaults(SaveLaunchSettingRequest req,
+                                               Map<String, List<InstanceSpec>> catalogByZone,
+                                               List<Image> images,
+                                               Map<String, Subnet> subnetsById,
+                                               Set<String> validZones,
+                                               VmRules rules,
+                                               String targetVpcId) {
         List<String> problems = new ArrayList<String>();
         if (req == null) {
             problems.add("启动配置请求不能为空");
             return problems;
         }
         String scope = isBlank(req.getRoleScope()) ? "DEFAULT" : req.getRoleScope().trim().toUpperCase();
-        if (!"DEFAULT".equals(scope) && !"DATA".equals(scope) && !"SENTINEL".equals(scope)) {
-            problems.add("roleScope 仅支持 DEFAULT / DATA / SENTINEL");
+        if (!VALID_LAUNCH_SCOPES.contains(scope)) {
+            problems.add("roleScope 仅支持 DEFAULT / DATA / SENTINEL / PRIMARY / REPLICA");
         }
         validateDiskBounds(req.getSystemDiskGb(), req.getDataDiskGb(), rules, problems);
 
@@ -169,15 +184,22 @@ public class LaunchRequestValidator {
             Subnet sub = resolveSubnet(subnetsById, req.getSubnetId().trim());
             if (sub == null) {
                 problems.add("默认子网 " + req.getSubnetId() + " 不存在");
-            } else if (!isBlank(req.getZoneId()) && !isBlank(sub.getZoneId())
-                    && !req.getZoneId().trim().equals(sub.getZoneId())) {
-                problems.add("默认子网 " + sub.getSubnetId() + " 所在可用区(" + sub.getZoneId()
-                        + ")与默认可用区(" + req.getZoneId() + ")不一致");
+            } else {
+                if (!isBlank(targetVpcId) && !isBlank(sub.getVpcId())
+                        && !targetVpcId.trim().equals(sub.getVpcId().trim())) {
+                    problems.add("默认子网 " + sub.getSubnetId() + " 属于 VPC " + sub.getVpcId()
+                            + "，与目标 VPC " + targetVpcId + " 不一致");
+                }
+                if (!isBlank(req.getZoneId()) && !isBlank(sub.getZoneId())
+                        && !req.getZoneId().trim().equals(sub.getZoneId())) {
+                    problems.add("默认子网 " + sub.getSubnetId() + " 所在可用区(" + sub.getZoneId()
+                            + ")与默认可用区(" + req.getZoneId() + ")不一致");
+                }
             }
         }
 
         if (req.getZonePlan() != null) {
-            validateZonePlan(req.getZonePlan(), validZones, subnetsById, null, problems);
+            validateZonePlan(req.getZonePlan(), validZones, subnetsById, targetVpcId, problems);
         }
 
         InstanceSpec matchedSpec = null;
@@ -243,28 +265,48 @@ public class LaunchRequestValidator {
                                   Map<String, Subnet> subnetsById,
                                   String vpcId,
                                   List<String> problems) {
-        if (!isBlank(zp.getAffinityMode()) && !VALID_AFFINITY_MODES.contains(zp.getAffinityMode().trim().toUpperCase())) {
+        // affinityMode 缺省为 ANTI_AFFINITY：副本必须落在与主节点不同的可用区
+        String affinityMode = isBlank(zp.getAffinityMode())
+                ? "ANTI_AFFINITY" : zp.getAffinityMode().trim().toUpperCase();
+        if (!VALID_AFFINITY_MODES.contains(affinityMode)) {
             problems.add("不支持的 affinityMode: " + zp.getAffinityMode());
         }
-        boolean strict = "STRICT_ROLE_ZONE".equalsIgnoreCase(zp.getAffinityMode());
+        boolean anyMode = "ANY".equals(affinityMode);
+        int replicasPerPrimary = zp.getReplicasPerPrimary() == null
+                ? 1 : Math.max(0, zp.getReplicasPerPrimary());
+        int replicaZoneCount = zp.getReplicaZoneIds() == null ? 0 : zp.getReplicaZoneIds().size();
+        int replicaSubnetCount = zp.getReplicaSubnetIds() == null ? 0 : zp.getReplicaSubnetIds().size();
+
         if (isBlank(zp.getPrimaryZoneId())) {
             problems.add("zonePlan.primaryZoneId 不能为空");
         }
-        if (zp.getReplicaZoneIds() != null && zp.getReplicaSubnetIds() != null
-                && !zp.getReplicaSubnetIds().isEmpty()
-                && zp.getReplicaZoneIds().size() != zp.getReplicaSubnetIds().size()) {
+
+        // 副本可用区数量必须与 replicasPerPrimary 一致，避免多配的副本可用区被静默丢弃
+        if (replicasPerPrimary == 0) {
+            if (replicaZoneCount > 0) {
+                problems.add("zonePlan.replicasPerPrimary 为 0 时不得配置 replicaZoneIds");
+            }
+        } else if (replicaZoneCount == 0) {
+            problems.add(affinityMode + " 模式下必须配置 zonePlan.replicaZoneIds，且数量需与 replicasPerPrimary("
+                    + replicasPerPrimary + ") 一致");
+        } else if (replicaZoneCount != replicasPerPrimary) {
+            problems.add("zonePlan.replicaZoneIds 数量(" + replicaZoneCount + ") 必须与 replicasPerPrimary("
+                    + replicasPerPrimary + ") 一致");
+        }
+        if (replicaSubnetCount > 0 && replicaSubnetCount != replicaZoneCount) {
             problems.add("zonePlan.replicaZoneIds 与 replicaSubnetIds 数量必须一致");
         }
-        if (strict) {
-            if (zp.getReplicaZoneIds() == null || zp.getReplicaZoneIds().isEmpty()) {
-                problems.add("STRICT_ROLE_ZONE 模式下必须配置 zonePlan.replicaZoneIds");
-            } else if (!isBlank(zp.getPrimaryZoneId())) {
-                String pZone = zp.getPrimaryZoneId().trim();
-                for (String rz : zp.getReplicaZoneIds()) {
-                    if (pZone.equals(trimToNull(rz))) {
-                        problems.add("STRICT_ROLE_ZONE 模式下 replicaZoneIds 不能包含主节点可用区 " + pZone);
-                        break;
-                    }
+        if (replicasPerPrimary > 0 && replicaSubnetCount == 0) {
+            problems.add("zonePlan.replicaSubnetIds 不能为空（每个副本都需显式指定子网）");
+        }
+
+        // 反亲和：副本可用区不得与主节点可用区相同
+        if (!anyMode && replicaZoneCount > 0 && !isBlank(zp.getPrimaryZoneId())) {
+            String pZone = zp.getPrimaryZoneId().trim();
+            for (String rz : zp.getReplicaZoneIds()) {
+                if (pZone.equals(trimToNull(rz))) {
+                    problems.add(affinityMode + " 模式下 replicaZoneIds 不能包含主节点可用区 " + pZone);
+                    break;
                 }
             }
         }

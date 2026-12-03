@@ -146,17 +146,12 @@ public class VmService {
 
     public OperationVO create(CreateVmRequest req, String createdBy) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, true);
-        SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
+        warnSshModeOverrideIgnored(req);
         ResolvedSlot firstSlot = launch.slots.get(0);
         Subnet firstSubnet = firstSlot.subnet;
-        String sgId = isBlank(req.getSecurityGroupId())
-                ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
-                launch.vpcId, firstSubnet.getCidrBlock())
-                : req.getSecurityGroupId().trim();
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
-                req, launch.spec, launch.regionId, launch.vpcId, firstSlot.zoneId, firstSubnet.getSubnetId());
-        String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
-        String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode(), req.getSshMode());
+                req, launch.spec, launch.regionId, launch.vpcId, firstSlot.zoneId, firstSubnet.getSubnetId(),
+                launch.warnings);
 
         int totalDiskGb = launch.systemDiskGb + launch.dataDiskGb;
         String namePrefix = isBlank(req.getNamePrefix()) ? "cpa-vm-" : req.getNamePrefix().trim();
@@ -171,6 +166,15 @@ public class VmService {
                 safeRequestJson,
                 createdBy,
                 op -> {
+                    // 0. 密钥对与安全组准备放在操作引擎内执行，失败会被记录到该操作上
+                    SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
+                    String sgId = isBlank(req.getSecurityGroupId())
+                            ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
+                            launch.vpcId, firstSubnet.getCidrBlock())
+                            : req.getSecurityGroupId().trim();
+                    String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
+                    String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode());
+
                     // 1. 按规划槽位预插全部 PENDING cloud_vm 行并按 (zoneId, subnetId, placementRole) 分组
                     List<Long> allVmIds = new ArrayList<Long>(launch.slots.size());
                     Map<String, LaunchGroup> groups = new LinkedHashMap<String, LaunchGroup>();
@@ -254,7 +258,7 @@ public class VmService {
                         try {
                             instanceIds = launch.provider.runInstances(launch.credential, runReq, clientToken);
                         } catch (RuntimeException ex) {
-                            cleanupUnbackedAndHandlePartial(allVmIds, createdVmIds, createdInstanceIds, ex);
+                            cleanupUnbackedAndHandlePartial(launch, allVmIds, createdVmIds, createdInstanceIds, ex);
                             throw ex;
                         }
 
@@ -272,7 +276,7 @@ public class VmService {
                             ProviderException mismatch = new ProviderException(launch.credential.getProviderCode(),
                                     "InstanceCountMismatch",
                                     "云厂商返回实例数量不匹配: 期望 " + group.vmIds.size() + "，实际 " + returned);
-                            cleanupUnbackedAndHandlePartial(allVmIds, createdVmIds, createdInstanceIds, mismatch);
+                            cleanupUnbackedAndHandlePartial(launch, allVmIds, createdVmIds, createdInstanceIds, mismatch);
                             throw mismatch;
                         }
 
@@ -293,7 +297,23 @@ public class VmService {
         );
     }
 
-    private void cleanupUnbackedAndHandlePartial(List<Long> allVmIds,
+    /**
+     * SSH 模式由运维配置 cpa.bootstrap.ssh-mode 决定，请求中的 sshMode 会被忽略并记录
+     */
+    private void warnSshModeOverrideIgnored(CreateVmRequest req) {
+        if (req == null || isBlank(req.getSshMode())) {
+            return;
+        }
+        String requested = req.getSshMode().trim();
+        String configured = bootstrapService.effectiveSshMode();
+        if (!requested.equalsIgnoreCase(configured)) {
+            log.warn("请求中的 sshMode={} 已被忽略，实际生效模式为运维配置的 cpa.bootstrap.ssh-mode={}",
+                    requested, configured);
+        }
+    }
+
+    private void cleanupUnbackedAndHandlePartial(ResolvedLaunch launch,
+                                                 List<Long> allVmIds,
                                                  List<Long> createdVmIds,
                                                  List<String> createdInstanceIds,
                                                  RuntimeException ex) {
@@ -309,6 +329,8 @@ public class VmService {
         }
         if (!createdVmIds.isEmpty()) {
             vmDao.clearTargetStatusByIds(createdVmIds);
+            // 幸存实例必须落到真实状态（或 UNKNOWN），否则会永远停留在 PENDING
+            markSurvivingInstanceStatus(launch, createdVmIds, createdInstanceIds);
         }
         if (ex instanceof ProviderException && !createdVmIds.isEmpty()) {
             String partialJson = buildCreateResultJson(createdVmIds, createdInstanceIds);
@@ -316,6 +338,38 @@ public class VmService {
         }
         if (ex instanceof ProviderException && createdVmIds.isEmpty() && "InstanceCountMismatch".equals(((ProviderException) ex).getProviderErrorCode())) {
             throw OperationService.partialFailure((ProviderException) ex, null);
+        }
+    }
+
+    /**
+     * 部分创建失败时按云上真实状态回填幸存实例（查不到时置 UNKNOWN），避免其永远停留在 PENDING
+     */
+    private void markSurvivingInstanceStatus(ResolvedLaunch launch,
+                                             List<Long> createdVmIds,
+                                             List<String> createdInstanceIds) {
+        Map<String, List<Long>> idsByStatus = new LinkedHashMap<String, List<Long>>();
+        for (int i = 0; i < createdVmIds.size(); i++) {
+            String status = VmStatus.UNKNOWN.name();
+            if (i < createdInstanceIds.size()) {
+                String instanceId = createdInstanceIds.get(i);
+                try {
+                    VmInstance inst = launch.provider.getInstance(launch.credential, launch.regionId, instanceId);
+                    if (inst != null && inst.getStatus() != null) {
+                        status = inst.getStatus().name();
+                    }
+                } catch (RuntimeException ex) {
+                    log.warn("部分创建失败后查询实例真实状态失败，按 UNKNOWN 记录: instanceId={}", instanceId);
+                }
+            }
+            List<Long> ids = idsByStatus.get(status);
+            if (ids == null) {
+                ids = new ArrayList<Long>();
+                idsByStatus.put(status, ids);
+            }
+            ids.add(createdVmIds.get(i));
+        }
+        for (Map.Entry<String, List<Long>> entry : idsByStatus.entrySet()) {
+            vmDao.updateStatusByIds(entry.getValue(), entry.getKey(), null);
         }
     }
 
@@ -390,6 +444,7 @@ public class VmService {
 
         List<CloudVm> existingRows = vmDao.selectByCredentialAndRegion(cred.getId(), req.getRegionId().trim());
         Map<String, CloudVm> existingByInstanceId = new HashMap<String, CloudVm>();
+        List<CloudVm> orphanRows = new ArrayList<CloudVm>();
         if (existingRows != null) {
             for (CloudVm row : existingRows) {
                 if (!isBlank(req.getVpcId()) && !req.getVpcId().trim().equals(row.getVpcId())) {
@@ -397,6 +452,9 @@ public class VmService {
                 }
                 if (!isBlank(row.getInstanceId())) {
                     existingByInstanceId.put(row.getInstanceId(), row);
+                } else {
+                    // 创建过程崩溃残留的空 instance_id 行，待与云上真实实例对账
+                    orphanRows.add(row);
                 }
             }
         }
@@ -421,6 +479,13 @@ public class VmService {
                 applyProviderInstance(existing, inst);
                 synced++;
             } else {
+                CloudVm orphan = matchOrphanRow(orphanRows, inst);
+                if (orphan != null) {
+                    // 与崩溃残留的空 instance_id 行对账，避免同一台物理虚机出现两行记录
+                    applyProviderInstance(orphan, inst, inst.getInstanceId());
+                    synced++;
+                    continue;
+                }
                 CloudVm adoptedRow = new CloudVm();
                 adoptedRow.setCredentialId(cred.getId());
                 adoptedRow.setProviderCode(cred.getProviderCode());
@@ -457,6 +522,10 @@ public class VmService {
                 continue;
             }
             if (VmStatus.TERMINATING.name().equals(missing.getStatus())) {
+                vmDao.updateStatusByIds(Collections.singletonList(missing.getId()), VmStatus.TERMINATED.name(), null);
+                terminated++;
+            } else if (isAdopted(missing)) {
+                // 纳管行在云端已消失：推进到终态，避免陈旧行无限累积
                 vmDao.updateStatusByIds(Collections.singletonList(missing.getId()), VmStatus.TERMINATED.name(), null);
                 terminated++;
             } else {
@@ -628,6 +697,19 @@ public class VmService {
         // 2. 加载 VPC 下子网（优先 DB，缺失时回落云厂商实时列表）
         Map<String, Subnet> subnetsById = loadSubnetsForVpc(cred, provider, regionId, vpcId);
 
+        // 2.1 请求只指定可用区时，回落到该可用区对应的默认子网（否则槽位会缺少 subnetId）
+        if (effectiveReq.getZonePlan() == null
+                && (effectiveReq.getZoneSubnets() == null || effectiveReq.getZoneSubnets().isEmpty())
+                && !isBlank(effectiveReq.getZoneId())
+                && isBlank(effectiveReq.getSubnetId())) {
+            String defaultSubnet = resolveDefaultSubnetForZone(effSetting, effectiveReq.getZoneId(), subnetsById);
+            if (defaultSubnet == null) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "可用区 " + effectiveReq.getZoneId() + " 没有匹配的默认子网，请在请求中显式指定 subnetId");
+            }
+            effectiveReq.setSubnetId(defaultSubnet);
+        }
+
         // 3. 规划每个实例槽位的 (zoneId, subnetId, placementRole)
         String defaultZone = effSetting == null ? null : effSetting.getZoneId();
         List<ZonePlanner.VmPlacementSlot> plannedSlots = zonePlanner.planSlots(
@@ -702,7 +784,11 @@ public class VmService {
                 vmRules.defaultInstanceType(cred.getProviderCode()),
                 vmRules);
         if (!sel.isOk()) {
-            throw new CpaException(ErrorCode.INVALID_PARAM, sel.getMessage());
+            throw new CpaException(ErrorCode.INVALID_PARAM, withZone(primaryCatalogZone, sel.getMessage()));
+        }
+        if (sel.getWarning() != null) {
+            // 默认机型在目标可用区不可用而发生降级时必须显式告警，避免运维无感知地换机器
+            warnings.add(withZone(primaryCatalogZone, sel.getWarning()));
         }
         InstanceSpec spec = sel.getSpec();
 
@@ -756,6 +842,32 @@ public class VmService {
         return launch.spec.getMonthlyEstimate() != null
                 ? Math.round(launch.spec.getMonthlyEstimate() * launch.slots.size() * 100.0) / 100.0
                 : null;
+    }
+
+    private static String withZone(String zoneId, String message) {
+        if (isBlank(zoneId)) {
+            return message;
+        }
+        return "可用区 " + zoneId.trim() + ": " + message;
+    }
+
+    /**
+     * 请求只指定可用区时，返回该可用区对应的默认子网；无匹配返回 null
+     */
+    private static String resolveDefaultSubnetForZone(LaunchSettingVO setting,
+                                                      String zoneId,
+                                                      Map<String, Subnet> subnetsById) {
+        if (setting == null || isBlank(setting.getSubnetId())) {
+            return null;
+        }
+        String subnetId = setting.getSubnetId().trim();
+        Subnet sub = LaunchRequestValidator.resolveSubnet(subnetsById, subnetId);
+        String subnetZone = sub != null ? sub.getZoneId() : setting.getZoneId();
+        if (isBlank(subnetZone)) {
+            // 区域级子网（如 GCP）不绑定可用区，可用于任意可用区
+            return subnetId;
+        }
+        return zoneId.trim().equals(subnetZone.trim()) ? subnetId : null;
     }
 
     private Map<String, Subnet> loadSubnetsForVpc(CloudCredential cred, CloudProvider provider, String regionId, String vpcId) {
@@ -835,8 +947,16 @@ public class VmService {
     }
 
     private void applyProviderInstance(CloudVm vm, VmInstance inst) {
+        applyProviderInstance(vm, inst, null);
+    }
+
+    private void applyProviderInstance(CloudVm vm, VmInstance inst, String instanceIdToSet) {
         CloudVm patch = new CloudVm();
         patch.setId(vm.getId());
+        if (instanceIdToSet != null) {
+            patch.setInstanceId(instanceIdToSet);
+            vm.setInstanceId(instanceIdToSet);
+        }
         if (inst.getStatus() != null) {
             patch.setStatus(inst.getStatus().name());
             vm.setStatus(inst.getStatus().name());
@@ -881,7 +1001,75 @@ public class VmService {
             patch.setOsType(inst.getOsType());
             vm.setOsType(inst.getOsType());
         }
+        // 补丁全为空时不能下发 UPDATE（否则 SQL 退化为非法语句）
+        if (!hasUpdatableField(patch)) {
+            return;
+        }
         vmDao.updateSelective(patch);
+    }
+
+    private static boolean hasUpdatableField(CloudVm patch) {
+        return patch.getInstanceId() != null
+                || patch.getInstanceName() != null
+                || patch.getStatus() != null
+                || patch.getPrivateIp() != null
+                || patch.getPublicIp() != null
+                || patch.getCpu() != null
+                || patch.getMemoryGb() != null
+                || patch.getDiskGb() != null
+                || patch.getZoneId() != null
+                || patch.getSubnetId() != null
+                || patch.getVpcId() != null
+                || patch.getOsType() != null;
+    }
+
+    private static boolean isAdopted(CloudVm vm) {
+        return vm.getManaged() != null && vm.getManaged() == 0;
+    }
+
+    /**
+     * 为云上真实实例匹配创建过程崩溃残留的空 instance_id 行；候选不唯一时不猜测
+     */
+    private static CloudVm matchOrphanRow(List<CloudVm> orphanRows, VmInstance inst) {
+        if (orphanRows == null || orphanRows.isEmpty() || inst == null) {
+            return null;
+        }
+        CloudVm matched = null;
+        for (CloudVm row : orphanRows) {
+            if (!matchesOrphan(row, inst)) {
+                continue;
+            }
+            if (matched != null) {
+                return null;
+            }
+            matched = row;
+        }
+        return matched;
+    }
+
+    private static boolean matchesOrphan(CloudVm row, VmInstance inst) {
+        if (row == null || !isBlank(row.getInstanceId())) {
+            return false;
+        }
+        if (!VmStatus.PENDING.name().equals(row.getStatus())) {
+            return false;
+        }
+        if (isAdopted(row)) {
+            return false;
+        }
+        if (!isBlank(row.getZoneId()) && !isBlank(inst.getZoneId())
+                && !row.getZoneId().equals(inst.getZoneId())) {
+            return false;
+        }
+        if (!isBlank(row.getSubnetId()) && !isBlank(inst.getSubnetId())
+                && !row.getSubnetId().equals(inst.getSubnetId())) {
+            return false;
+        }
+        if (!isBlank(row.getInstanceType()) && !isBlank(inst.getInstanceType())
+                && !row.getInstanceType().equals(inst.getInstanceType())) {
+            return false;
+        }
+        return true;
     }
 
     private CloudVm requireVm(Long id) {

@@ -30,6 +30,8 @@
     <update id="updateSelective">
         UPDATE cloud_vm
         <set>
+            <!-- 恒定赋值保证补丁字段全为 null 时语句依然合法（空补丁退化为无副作用的 no-op） -->
+            update_time = update_time,
             <if test="instanceId != null">instance_id = #{instanceId},</if>
             <if test="instanceName != null">instance_name = #{instanceName},</if>
             <if test="instanceType != null">instance_type = #{instanceType},</if>

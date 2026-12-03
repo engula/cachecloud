@@ -3,6 +3,7 @@ package com.sohu.cache.cloud.vm;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
+import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.config.VmRules;
 import com.sohu.cache.cloud.credential.AuditLogService;
 import com.sohu.cache.cloud.credential.CredentialService;
@@ -21,10 +22,13 @@ import com.sohu.cache.cloud.vm.dto.LaunchSettingVO;
 import com.sohu.cache.cloud.vm.dto.LaunchSettingsBundleVO;
 import com.sohu.cache.cloud.vm.dto.SaveLaunchSettingRequest;
 import com.sohu.cache.cloud.vm.entity.CloudLaunchSetting;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -40,6 +44,8 @@ import java.util.Set;
 public class LaunchSettingService {
 
     private static final String RESOURCE_LAUNCH_SETTING = "LAUNCH_SETTING";
+    private static final Set<String> VALID_LAUNCH_SCOPES = new HashSet<String>(
+            Arrays.asList("DEFAULT", "DATA", "SENTINEL", "PRIMARY", "REPLICA"));
 
     private final CloudLaunchSettingDao launchSettingDao;
     private final CredentialService credentialService;
@@ -49,6 +55,7 @@ public class LaunchSettingService {
     private final LaunchRequestValidator validator;
     private final VmRules vmRules;
     private final AuditLogService auditLogService;
+    private final CpaProperties properties;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public LaunchSettingService(CloudLaunchSettingDao launchSettingDao,
@@ -58,7 +65,8 @@ public class LaunchSettingService {
                                 InstanceCatalogService catalogService,
                                 LaunchRequestValidator validator,
                                 VmRules vmRules,
-                                AuditLogService auditLogService) {
+                                AuditLogService auditLogService,
+                                CpaProperties properties) {
         this.launchSettingDao = launchSettingDao;
         this.credentialService = credentialService;
         this.providerRegistry = providerRegistry;
@@ -67,6 +75,7 @@ public class LaunchSettingService {
         this.validator = validator;
         this.vmRules = vmRules;
         this.auditLogService = auditLogService;
+        this.properties = properties == null ? new CpaProperties() : properties;
     }
 
     public LaunchSettingsBundleVO get(Long credentialId, String regionId, String roleScope) {
@@ -117,10 +126,28 @@ public class LaunchSettingService {
             throw new CpaException(ErrorCode.INVALID_PARAM, "credentialId 与 regionId 不能为空");
         }
         String region = req.getRegionId().trim();
-        String scope = isBlank(req.getRoleScope()) ? "DEFAULT" : req.getRoleScope().trim().toUpperCase();
+        String rawScope = isBlank(req.getRoleScope()) ? "DEFAULT" : req.getRoleScope().trim().toUpperCase();
+        if (!VALID_LAUNCH_SCOPES.contains(rawScope)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "roleScope 仅支持 DEFAULT / DATA / SENTINEL / PRIMARY / REPLICA");
+        }
+        // PRIMARY / REPLICA 为 DATA 的别名，落库统一归一到 DATA
+        String scope = normalizeRoleScope(rawScope);
 
         CloudCredential cred = credentialService.loadDto(req.getCredentialId());
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
+
+        // 补丁语义：请求体中未出现的字段保持原值，显式 null 才清空
+        CloudLaunchSetting existing = launchSettingDao.selectOne(cred.getId(), region, scope);
+        CloudLaunchSetting entity = existing != null ? existing : new CloudLaunchSetting();
+        entity.setCredentialId(cred.getId());
+        entity.setProviderCode(cred.getProviderCode());
+        entity.setRegionId(region);
+        entity.setRoleScope(scope);
+        applyPatch(entity, req);
+        entity.setUpdatedBy(clientKey);
+
+        // 目标 VPC：请求显式指定优先，否则回落到运维配置的主 VPC
+        String targetVpcId = resolveTargetVpcId(req);
 
         // 实时拉取可用区、规格目录、镜像与子网列表做保存期强校验
         Set<String> validZones = new LinkedHashSet<String>();
@@ -133,7 +160,7 @@ public class LaunchSettingService {
             }
         }
         Map<String, List<InstanceSpec>> catalogByZone = new LinkedHashMap<String, List<InstanceSpec>>();
-        String targetZone = isBlank(req.getZoneId()) ? "" : req.getZoneId().trim();
+        String targetZone = isBlank(entity.getZoneId()) ? "" : entity.getZoneId().trim();
         catalogByZone.put(targetZone, catalogService.list(cred.getId(), region, isBlank(targetZone) ? null : targetZone));
 
         List<Image> images = metadataService.listImages(cred.getId(), region, null);
@@ -147,29 +174,20 @@ public class LaunchSettingService {
             }
         }
 
-        List<String> problems = validator.validateLaunchDefaults(req, catalogByZone, images, subnetsById, validZones, vmRules);
+        List<String> problems = validator.validateLaunchDefaults(
+                toEffectiveRequest(entity, rawScope), catalogByZone, images, subnetsById, validZones, vmRules, targetVpcId);
         if (!problems.isEmpty()) {
             throw new CpaException(ErrorCode.INVALID_PARAM, String.join("; ", problems),
                     Collections.<String, Object>singletonMap("problems", problems));
         }
 
-        CloudLaunchSetting existing = launchSettingDao.selectOne(cred.getId(), region, scope);
-        CloudLaunchSetting entity = existing != null ? existing : new CloudLaunchSetting();
-        entity.setCredentialId(cred.getId());
-        entity.setProviderCode(cred.getProviderCode());
-        entity.setRegionId(region);
-        entity.setRoleScope(scope);
-        entity.setInstanceType(trimToNull(req.getInstanceType()));
-        entity.setImageId(trimToNull(req.getImageId()));
-        entity.setZoneId(trimToNull(req.getZoneId()));
-        entity.setSubnetId(trimToNull(req.getSubnetId()));
-        entity.setZonePlanJson(toJson(req.getZonePlan()));
-        entity.setSystemDiskGb(req.getSystemDiskGb());
-        entity.setDataDiskGb(req.getDataDiskGb());
-        entity.setUpdatedBy(clientKey);
-
         if (existing == null) {
-            launchSettingDao.insert(entity);
+            try {
+                launchSettingDao.insert(entity);
+            } catch (DuplicateKeyException ex) {
+                throw new CpaException(ErrorCode.CONFLICT,
+                        "启动配置已存在（credentialId/regionId/roleScope 唯一），请稍后重试");
+            }
         } else {
             launchSettingDao.updateById(entity);
         }
@@ -181,6 +199,62 @@ public class LaunchSettingService {
                 cred.getId() + ":" + region + ":" + scope, auditDetail, clientIp);
 
         return toVo(entity);
+    }
+
+    /**
+     * 按补丁语义合并请求字段：未出现的字段保持原值，显式 null 清空
+     */
+    private void applyPatch(CloudLaunchSetting entity, SaveLaunchSettingRequest req) {
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_INSTANCE_TYPE)) {
+            entity.setInstanceType(trimToNull(req.getInstanceType()));
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_IMAGE_ID)) {
+            entity.setImageId(trimToNull(req.getImageId()));
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_ZONE_ID)) {
+            entity.setZoneId(trimToNull(req.getZoneId()));
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_SUBNET_ID)) {
+            entity.setSubnetId(trimToNull(req.getSubnetId()));
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_ZONE_PLAN)) {
+            entity.setZonePlanJson(toJson(req.getZonePlan()));
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_SYSTEM_DISK_GB)) {
+            entity.setSystemDiskGb(req.getSystemDiskGb());
+        }
+        if (req.isPresent(SaveLaunchSettingRequest.FIELD_DATA_DISK_GB)) {
+            entity.setDataDiskGb(req.getDataDiskGb());
+        }
+    }
+
+    /**
+     * 用合并后的有效值构造校验请求（roleScope 用调用方原始值做合法性校验）
+     */
+    private SaveLaunchSettingRequest toEffectiveRequest(CloudLaunchSetting entity, String rawScope) {
+        SaveLaunchSettingRequest merged = new SaveLaunchSettingRequest();
+        merged.setCredentialId(entity.getCredentialId());
+        merged.setRegionId(entity.getRegionId());
+        merged.setRoleScope(rawScope);
+        merged.setInstanceType(entity.getInstanceType());
+        merged.setImageId(entity.getImageId());
+        merged.setZoneId(entity.getZoneId());
+        merged.setSubnetId(entity.getSubnetId());
+        merged.setZonePlan(parseZonePlan(entity.getZonePlanJson()));
+        merged.setSystemDiskGb(entity.getSystemDiskGb());
+        merged.setDataDiskGb(entity.getDataDiskGb());
+        return merged;
+    }
+
+    private String resolveTargetVpcId(SaveLaunchSettingRequest req) {
+        if (!isBlank(req.getVpcId())) {
+            return req.getVpcId().trim();
+        }
+        CpaProperties.Home home = properties.getNetwork().getHome();
+        if (home == null || isBlank(home.getVpcId())) {
+            return null;
+        }
+        return home.getVpcId().trim();
     }
 
     public static String mapPlacementRoleToScope(String placementRole) {

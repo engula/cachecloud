@@ -23,11 +23,14 @@ import com.sohu.cache.cloud.vm.entity.CloudLaunchSetting;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -60,13 +63,17 @@ public class LaunchSettingServiceTest {
     private AuditLogService auditLogService;
 
     private LaunchSettingService service;
+    private CpaProperties properties;
 
     @Before
     public void setUp() {
-        CpaProperties.Vm vmProps = new CpaProperties.Vm();
-        vmProps.getDefaultInstanceType().put("docker", "dev-2vcpu-4gb");
+        properties = new CpaProperties();
+        properties.getVm().getDefaultInstanceType().put("docker", "dev-2vcpu-4gb");
+        properties.getNetwork().getHome().setVpcId("vpc-local");
+        properties.getNetwork().getHome().setRegionId("local");
         service = new LaunchSettingService(launchSettingDao, credentialService, providerRegistry,
-                metadataService, catalogService, new LaunchRequestValidator(), new VmRules(vmProps), auditLogService);
+                metadataService, catalogService, new LaunchRequestValidator(), new VmRules(properties.getVm()),
+                auditLogService, properties);
     }
 
     @Test
@@ -158,5 +165,154 @@ public class LaunchSettingServiceTest {
         LaunchSettingsBundleVO sentinelBundle = service.get(1L, "local", "SENTINEL");
         assertThat(sentinelBundle.getEffective().getInstanceType()).isEqualTo("dev-2vcpu-4gb"); // 回落 YAML
         assertThat(sentinelBundle.getEffective().getImageId()).isEqualTo("cpa-dev-vm:ubuntu-22.04"); // 回落 DEFAULT
+    }
+
+    @Test
+    public void keepsUnmentionedFieldsWhenPatchingLaunchSetting() {
+        stubLiveCatalog();
+
+        CloudLaunchSetting existing = new CloudLaunchSetting();
+        existing.setId(9L);
+        existing.setCredentialId(1L);
+        existing.setProviderCode("docker");
+        existing.setRegionId("local");
+        existing.setRoleScope("DATA");
+        existing.setInstanceType("dev-2vcpu-4gb");
+        existing.setImageId("cpa-dev-vm:ubuntu-22.04");
+        existing.setZoneId("devnet-1");
+        existing.setSubnetId("subnet-devnet-1");
+        existing.setSystemDiskGb(40);
+        when(launchSettingDao.selectOne(1L, "local", "DATA")).thenReturn(existing);
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("DATA");
+        req.setInstanceType("dev-4vcpu-8gb");
+
+        service.save(req, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<CloudLaunchSetting> captor = ArgumentCaptor.forClass(CloudLaunchSetting.class);
+        verify(launchSettingDao).updateById(captor.capture());
+        CloudLaunchSetting saved = captor.getValue();
+        assertThat(saved.getInstanceType()).isEqualTo("dev-4vcpu-8gb");
+        assertThat(saved.getImageId()).isEqualTo("cpa-dev-vm:ubuntu-22.04");
+        assertThat(saved.getZoneId()).isEqualTo("devnet-1");
+        assertThat(saved.getSubnetId()).isEqualTo("subnet-devnet-1");
+        assertThat(saved.getSystemDiskGb()).isEqualTo(40);
+    }
+
+    @Test
+    public void clearsFieldWhenPatchSetsItToNullExplicitly() {
+        stubLiveCatalog();
+
+        CloudLaunchSetting existing = new CloudLaunchSetting();
+        existing.setId(9L);
+        existing.setCredentialId(1L);
+        existing.setProviderCode("docker");
+        existing.setRegionId("local");
+        existing.setRoleScope("DATA");
+        existing.setInstanceType("dev-2vcpu-4gb");
+        existing.setImageId("cpa-dev-vm:ubuntu-22.04");
+        existing.setZoneId("devnet-1");
+        existing.setSubnetId("subnet-devnet-1");
+        when(launchSettingDao.selectOne(1L, "local", "DATA")).thenReturn(existing);
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("DATA");
+        req.setImageId(null);
+
+        service.save(req, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<CloudLaunchSetting> captor = ArgumentCaptor.forClass(CloudLaunchSetting.class);
+        verify(launchSettingDao).updateById(captor.capture());
+        assertThat(captor.getValue().getImageId()).isNull();
+        assertThat(captor.getValue().getZoneId()).isEqualTo("devnet-1");
+        assertThat(captor.getValue().getSubnetId()).isEqualTo("subnet-devnet-1");
+    }
+
+    @Test
+    public void rejectsDefaultSubnetBelongingToAnotherVpc() {
+        stubLiveCatalog();
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("DATA");
+        req.setZoneId("devnet-1");
+        req.setSubnetId("subnet-other-vpc");
+
+        assertThatThrownBy(() -> service.save(req, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM)
+                .hasMessageContaining("vpc-other");
+        verify(launchSettingDao, never()).insert(any());
+        verify(launchSettingDao, never()).updateById(any());
+    }
+
+    @Test
+    public void translatesDuplicateKeyInsertFailureToConflict() {
+        stubLiveCatalog();
+        when(launchSettingDao.insert(any(CloudLaunchSetting.class)))
+                .thenThrow(new DuplicateKeyException("Duplicate entry '1-local-DATA'"));
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("DATA");
+        req.setInstanceType("dev-4vcpu-8gb");
+
+        assertThatThrownBy(() -> service.save(req, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+    }
+
+    @Test
+    public void mapsPrimaryRoleScopeToDataScopeOnSave() {
+        stubLiveCatalog();
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("PRIMARY");
+        req.setInstanceType("dev-4vcpu-8gb");
+
+        service.save(req, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<CloudLaunchSetting> captor = ArgumentCaptor.forClass(CloudLaunchSetting.class);
+        verify(launchSettingDao).insert(captor.capture());
+        assertThat(captor.getValue().getRoleScope()).isEqualTo("DATA");
+    }
+
+    private void stubLiveCatalog() {
+        CloudCredential cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+        when(credentialService.loadDto(1L)).thenReturn(cred);
+        when(providerRegistry.get("docker")).thenReturn(provider);
+        when(metadataService.listZones(1L, "local")).thenReturn(Collections.singletonList(new Zone("devnet-1", "devnet-1", "local")));
+        when(metadataService.listImages(1L, "local", null)).thenReturn(Collections.singletonList(
+                new Image("cpa-dev-vm:ubuntu-22.04", "Ubuntu 22.04", "ubuntu", "22.04", "x86_64")));
+        when(provider.listSubnets(cred, "local", null, null)).thenReturn(Arrays.asList(
+                new Subnet("subnet-devnet-1", "vpc-local", "devnet-1", "s1", "172.28.0.0/24", 100),
+                new Subnet("subnet-other-vpc", "vpc-other", "devnet-1", "s2", "172.29.0.0/24", 100)));
+
+        InstanceSpec okSpec = new InstanceSpec();
+        okSpec.setInstanceType("dev-4vcpu-8gb");
+        okSpec.setCpu(4);
+        okSpec.setMemoryMb(8192);
+        okSpec.setArch("x86_64");
+        okSpec.setEligible(true);
+        InstanceSpec prevSpec = new InstanceSpec();
+        prevSpec.setInstanceType("dev-2vcpu-4gb");
+        prevSpec.setCpu(2);
+        prevSpec.setMemoryMb(4096);
+        prevSpec.setArch("x86_64");
+        prevSpec.setEligible(true);
+        List<InstanceSpec> catalog = Arrays.asList(okSpec, prevSpec);
+        when(catalogService.list(1L, "local", "devnet-1")).thenReturn(catalog);
+        when(catalogService.list(1L, "local", null)).thenReturn(catalog);
     }
 }
