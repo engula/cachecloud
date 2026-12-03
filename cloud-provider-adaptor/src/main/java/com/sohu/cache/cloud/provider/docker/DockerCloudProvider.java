@@ -252,6 +252,10 @@ public class DockerCloudProvider implements CloudProvider {
                         "镜像不存在, 请先构建: docker build -t " + image + " cloud-provider-adaptor/docker/dev-vm");
             }
 
+            // 引导凭据缺失时立刻失败，不要先占用静态 IP 再报错
+            Map<String, String> bootstrapEnv = DockerBootstrap.buildEnv(properties.getBootstrap());
+            Map<String, String> bootstrapSecretEnv = DockerBootstrap.buildSecretEnv(properties.getBootstrap());
+
             DockerNetworkInfo network = ensureNetwork();
             String subnetCidr = (network != null && network.getSubnet() != null) ? network.getSubnet() : docker.getSubnetCidr();
 
@@ -298,8 +302,8 @@ public class DockerCloudProvider implements CloudProvider {
                         labels.put(DockerModelMapper.LABEL_DISK_GB, String.valueOf(request.getSystemDiskGb()));
                     }
                     runSpec.setLabels(labels);
-                    runSpec.setEnv(DockerBootstrap.buildEnv(properties.getBootstrap()));
-                    runSpec.setSecretEnv(DockerBootstrap.buildSecretEnv(properties.getBootstrap()));
+                    runSpec.setEnv(bootstrapEnv);
+                    runSpec.setSecretEnv(bootstrapSecretEnv);
 
                     String containerId;
                     try {
