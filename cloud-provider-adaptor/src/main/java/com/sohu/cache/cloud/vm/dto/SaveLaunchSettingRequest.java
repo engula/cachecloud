@@ -1,6 +1,7 @@
 package com.sohu.cache.cloud.vm.dto;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
@@ -17,6 +18,7 @@ import java.util.Set;
  */
 @Data
 @EqualsAndHashCode(exclude = "presentFields")
+@JsonIgnoreProperties({"presentFields"})
 public class SaveLaunchSettingRequest {
 
     public static final String FIELD_INSTANCE_TYPE = "instanceType";
