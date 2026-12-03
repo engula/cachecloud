@@ -27,19 +27,25 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -507,6 +513,183 @@ public class CredentialServiceTest {
         UpdateCredentialRequest rename = new UpdateCredentialRequest();
         rename.setAccountAlias("runtime-aws");
         service.update(41L, rename, false, "cachecloud-web", "127.0.0.1");
+    }
+
+    @Test
+    public void recordsVerifyFailureAndAuditRowWhenProviderThrowsCpaException() {
+        CloudCredential entity = new CloudCredential();
+        entity.setId(60L);
+        entity.setName("gcp-oauth");
+        entity.setProviderCode("gcp");
+        entity.setAuthType("AK_SK");
+        entity.setStatus(1);
+        entity.setIdentityArn("arn:gcp:old");
+
+        when(credentialDao.selectById(60L)).thenReturn(entity);
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.verifyCredential(any())).thenThrow(
+                new CpaException(ErrorCode.INVALID_PARAM, "GCP 凭证缺少 projectId"));
+
+        assertThatThrownBy(() -> service.verify(60L, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        verify(credentialDao).updateVerifyResult(eq(60L), eq("arn:gcp:old"), any(Date.class), eq(0),
+                eq("GCP 凭证缺少 projectId"));
+
+        ArgumentCaptor<String> detailCap = ArgumentCaptor.forClass(String.class);
+        verify(auditLogService).log(eq("cachecloud-web"), eq("VERIFY"), eq("CREDENTIAL"), eq("60"),
+                detailCap.capture(), eq("127.0.0.1"));
+        assertThat(detailCap.getValue()).contains("ok=false");
+    }
+
+    @Test
+    public void recordsVerifyFailureAndAuditRowWhenProviderThrowsProviderException() {
+        CloudCredential entity = new CloudCredential();
+        entity.setId(61L);
+        entity.setName("mock-verify-fail");
+        entity.setProviderCode("mock");
+        entity.setAuthType("AK_SK");
+        entity.setStatus(1);
+
+        when(credentialDao.selectById(61L)).thenReturn(entity);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.verifyCredential(any())).thenThrow(
+                new ProviderException("mock", "AuthFailure", "密钥无效"));
+
+        assertThatThrownBy(() -> service.verify(61L, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(ProviderException.class);
+
+        verify(credentialDao).updateVerifyResult(eq(61L), any(), any(Date.class), eq(0), eq("密钥无效"));
+        verify(auditLogService).log(eq("cachecloud-web"), eq("VERIFY"), eq("CREDENTIAL"), eq("61"),
+                contains("ok=false"), eq("127.0.0.1"));
+    }
+
+    @Test
+    public void clampsHugePageToNonNegativeOffset() {
+        when(credentialDao.countPage(null, null)).thenReturn(1L);
+        when(credentialDao.selectPage(isNull(), isNull(), anyInt(), anyInt()))
+                .thenReturn(Collections.<CloudCredential>emptyList());
+
+        service.page(null, null, Integer.MAX_VALUE, 200, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<Integer> offsetCap = ArgumentCaptor.forClass(Integer.class);
+        verify(credentialDao).selectPage(isNull(), isNull(), offsetCap.capture(), eq(200));
+        assertThat(offsetCap.getValue()).isNotNegative();
+    }
+
+    @Test
+    public void auditsPostUpdateCredentialNameOnRename() {
+        CloudCredential existing = new CloudCredential();
+        existing.setId(70L);
+        existing.setName("old-name");
+        existing.setProviderCode("mock");
+        existing.setAuthType("AK_SK");
+        existing.setBaseSource("STORED");
+        existing.setAccessKeyId(cipher.encrypt("UNITTESTACCESSKEY0001"));
+        existing.setAccessKeySecret(cipher.encrypt("unit-test-secret-value"));
+        existing.setStatus(1);
+
+        when(credentialDao.selectById(70L)).thenReturn(existing);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.code()).thenReturn("mock");
+
+        UpdateCredentialRequest upd = new UpdateCredentialRequest();
+        upd.setName("new-name");
+        service.update(70L, upd, false, "cachecloud-web", "127.0.0.1");
+
+        ArgumentCaptor<String> detailCap = ArgumentCaptor.forClass(String.class);
+        verify(auditLogService).log(eq("cachecloud-web"), eq("UPDATE"), eq("CREDENTIAL"), eq("70"),
+                detailCap.capture(), eq("127.0.0.1"));
+        assertThat(detailCap.getValue()).contains("name=new-name").doesNotContain("name=old-name");
+    }
+
+    @Test
+    public void allowsDistinctGcpOauth2SubjectsInSameProjectButRejectsSameSubject() {
+        stubFingerprintStore();
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.code()).thenReturn("gcp");
+
+        service.create(gcpOauthRequest("gcp-oauth-a",
+                "{\"projectId\":\"p1\",\"sub\":\"sa-a@p1.iam.gserviceaccount.com\"}", "token-a"),
+                false, "cachecloud-web", "127.0.0.1");
+        service.create(gcpOauthRequest("gcp-oauth-b",
+                "{\"projectId\":\"p1\",\"sub\":\"sa-b@p1.iam.gserviceaccount.com\"}", "token-b"),
+                false, "cachecloud-web", "127.0.0.1");
+
+        assertThatThrownBy(() -> service.create(gcpOauthRequest("gcp-oauth-c",
+                "{\"projectId\":\"p1\",\"sub\":\"sa-a@p1.iam.gserviceaccount.com\"}", "token-c"),
+                false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+    }
+
+    @Test
+    public void rejectsSameGcpOauth2TokenWithoutSubjectInSameProject() {
+        stubFingerprintStore();
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.code()).thenReturn("gcp");
+
+        service.create(gcpOauthRequest("gcp-oauth-no-sub-a", "{\"projectId\":\"p1\"}", "token-x"),
+                false, "cachecloud-web", "127.0.0.1");
+        service.create(gcpOauthRequest("gcp-oauth-no-sub-b", "{\"projectId\":\"p1\"}", "token-y"),
+                false, "cachecloud-web", "127.0.0.1");
+
+        assertThatThrownBy(() -> service.create(gcpOauthRequest("gcp-oauth-no-sub-c",
+                "{\"projectId\":\"p1\"}", "token-x"), false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+    }
+
+    @Test
+    public void derivesGcpOauth2SubjectFromJwtTokenWhenExtraJsonHasNoSubject() {
+        stubFingerprintStore();
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.code()).thenReturn("gcp");
+
+        service.create(gcpOauthRequest("gcp-oauth-jwt-a", "{\"projectId\":\"p1\"}",
+                jwtWithSubject("sa-a@p1.iam.gserviceaccount.com")), false, "cachecloud-web", "127.0.0.1");
+        service.create(gcpOauthRequest("gcp-oauth-jwt-b", "{\"projectId\":\"p1\"}",
+                jwtWithSubject("sa-b@p1.iam.gserviceaccount.com")), false, "cachecloud-web", "127.0.0.1");
+
+        assertThatThrownBy(() -> service.create(gcpOauthRequest("gcp-oauth-jwt-c", "{\"projectId\":\"p1\"}",
+                jwtWithSubject("sa-a@p1.iam.gserviceaccount.com")), false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.CONFLICT);
+    }
+
+    private void stubFingerprintStore() {
+        Map<String, CloudCredential> store = new HashMap<String, CloudCredential>();
+        when(credentialDao.selectByFingerprint(anyString(), anyString()))
+                .thenAnswer(inv -> store.get(inv.getArgument(1)));
+        when(credentialDao.insert(any(CloudCredential.class))).thenAnswer(inv -> {
+            CloudCredential entity = inv.getArgument(0);
+            entity.setId(100L + store.size());
+            store.put(entity.getSecretFingerprint(), entity);
+            return 1;
+        });
+    }
+
+    private static CreateCredentialRequest gcpOauthRequest(String name, String extraJson, String token) {
+        CreateCredentialRequest req = new CreateCredentialRequest();
+        req.setName(name);
+        req.setProviderCode("gcp");
+        req.setAuthType(CredentialAuthType.STS_TOKEN);
+        req.setSecurityToken(token);
+        req.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419200L + 3600L)));
+        req.setExtraJson(extraJson);
+        return req;
+    }
+
+    private static String jwtWithSubject(String subject) {
+        String header = base64Url("{\"alg\":\"none\"}");
+        String payload = base64Url("{\"sub\":\"" + subject + "\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\"}");
+        return header + "." + payload + ".c2ln";
+    }
+
+    private static String base64Url(String raw) {
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(raw.getBytes(StandardCharsets.UTF_8));
     }
 
     @Test
