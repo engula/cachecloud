@@ -64,6 +64,26 @@ public class AssumeRoleTemplateServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void generatesGcpImpersonationTemplateForGcpProvider() {
+        CloudCredential entity = new CloudCredential();
+        entity.setProviderCode("gcp");
+        entity.setAuthType("ASSUME_ROLE");
+        entity.setRoleArn("cachecloud-adaptor@my-gcp-prod.iam.gserviceaccount.com");
+
+        AssumeRoleTemplateVO vo = service.generate(entity);
+
+        assertThat(vo.getProviderCode()).isEqualTo("gcp");
+        assertThat(vo.getTrustPolicy().get("targetServiceAccount"))
+                .isEqualTo("cachecloud-adaptor@my-gcp-prod.iam.gserviceaccount.com");
+        List<String> perms = (List<String>) vo.getPermissionPolicy().get("includedPermissions");
+        assertThat(perms).contains("compute.projects.get", "compute.instances.create", "compute.firewalls.create");
+        assertThat(vo.getCommands()).anyMatch(cmd -> cmd.contains("roles/iam.serviceAccountTokenCreator")
+                && cmd.contains("cachecloud-adaptor@my-gcp-prod.iam.gserviceaccount.com"));
+        assertThat(vo.getCommands()).anyMatch(cmd -> cmd.contains("--project=my-gcp-prod"));
+    }
+
+    @Test
     public void rejectsNonAssumeRoleCredentials() {
         CloudCredential entity = new CloudCredential();
         entity.setProviderCode("aws");

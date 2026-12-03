@@ -45,6 +45,10 @@ cpa:
       default-region: us-east-1
       sts-region: us-east-1
       image-owner-ids: amazon,099720109477
+    gcp:
+      default-region: us-central1
+      image-projects: ubuntu-os-cloud,debian-cloud
+      compute-base-url: https://compute.googleapis.com/compute/v1
   operation:
     poll-interval-ms: 10000
     timeout-minutes: 30
@@ -84,10 +88,12 @@ cpa:
     allowed-families:
       aliyun: []
       aws: []
+      gcp: []
       docker: []
     default-instance-type:
       aliyun: ecs.g7.large
       aws: m6i.large
+      gcp: e2-standard-2
       docker: dev-2vcpu-4gb
     min-disk-gb: 10
     max-disk-gb: 2048

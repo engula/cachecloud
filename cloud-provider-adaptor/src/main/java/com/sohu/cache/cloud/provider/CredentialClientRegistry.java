@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -36,6 +37,10 @@ public class CredentialClientRegistry {
     }
 
     public static String cacheKeyOf(CloudCredential credential) {
+        String extraStr = "";
+        if (credential.getExtra() != null && !credential.getExtra().isEmpty()) {
+            extraStr = new TreeMap<String, Object>(credential.getExtra()).toString();
+        }
         String raw = safe(credential.getAuthType())
                 + "|" + safe(credential.getAccessKeyId())
                 + "|" + safe(credential.getAccessKeySecret())
@@ -45,7 +50,8 @@ public class CredentialClientRegistry {
                 + "|" + safe(credential.getExternalId())
                 + "|" + safe(credential.getRoleSessionDurationSeconds())
                 + "|" + safe(credential.getSessionPolicyJson())
-                + "|" + credential.isBaseFromRuntime();
+                + "|" + credential.isBaseFromRuntime()
+                + "|" + extraStr;
         return HmacSigner.sha256Hex(raw.getBytes(StandardCharsets.UTF_8));
     }
 

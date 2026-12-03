@@ -51,6 +51,7 @@ public class CpaProperties {
         private int metadataCacheMinutes = 10;
         private int defaultTimeoutMs = 20000;
         private Aws aws = new Aws();
+        private Gcp gcp = new Gcp();
     }
 
     @Data
@@ -58,6 +59,13 @@ public class CpaProperties {
         private String defaultRegion = "us-east-1";
         private String stsRegion = "us-east-1";
         private String imageOwnerIds = "amazon,099720109477";
+    }
+
+    @Data
+    public static class Gcp {
+        private String defaultRegion = "us-central1";
+        private String imageProjects = "ubuntu-os-cloud,debian-cloud";
+        private String computeBaseUrl = "https://compute.googleapis.com/compute/v1";
     }
 
     @Data

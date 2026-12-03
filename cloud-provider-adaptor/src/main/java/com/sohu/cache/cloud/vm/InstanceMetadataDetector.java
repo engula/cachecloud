@@ -30,6 +30,7 @@ public class InstanceMetadataDetector {
     public static final String ALIYUN_BASE = "http://100.100.100.200/latest/meta-data";
     public static final String AWS_TOKEN_URL = "http://169.254.169.254/latest/api/token";
     public static final String AWS_BASE = "http://169.254.169.254/latest/meta-data";
+    public static final String GCP_BASE = "http://metadata.google.internal/computeMetadata/v1";
 
     private final CpaProperties properties;
     private final MetadataHttpClient httpClient;
@@ -55,11 +56,18 @@ public class InstanceMetadataDetector {
         if ("aws".equalsIgnoreCase(declaredProviderCode)) {
             return detectAws(timeoutMs);
         }
+        if ("gcp".equalsIgnoreCase(declaredProviderCode)) {
+            return detectGcp(timeoutMs);
+        }
         Optional<DetectedMetadata> aliyun = detectAliyun(timeoutMs);
         if (aliyun.isPresent()) {
             return aliyun;
         }
-        return detectAws(timeoutMs);
+        Optional<DetectedMetadata> aws = detectAws(timeoutMs);
+        if (aws.isPresent()) {
+            return aws;
+        }
+        return detectGcp(timeoutMs);
     }
 
     Optional<DetectedMetadata> detectAliyun(int timeoutMs) {
@@ -108,6 +116,49 @@ public class InstanceMetadataDetector {
             log.debug("AWS IMDSv2 元数据探测不可用: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    Optional<DetectedMetadata> detectGcp(int timeoutMs) {
+        try {
+            Map<String, String> headers = Collections.singletonMap("Metadata-Flavor", "Google");
+            String zonePath = fetchText("GET", GCP_BASE + "/instance/zone", headers, timeoutMs);
+            String networkPath = fetchText("GET", GCP_BASE + "/instance/network-interfaces/0/network", headers, timeoutMs);
+            if (isBlank(zonePath) || isBlank(networkPath)) {
+                return Optional.empty();
+            }
+            String zoneId = lastPathSegment(zonePath);
+            String regionId = regionFromGcpZone(zoneId);
+            String vpcId = lastPathSegment(networkPath);
+            if (isBlank(regionId) || isBlank(vpcId)) {
+                return Optional.empty();
+            }
+            String instanceId = fetchText("GET", GCP_BASE + "/instance/id", headers, timeoutMs);
+            String privateIp = fetchText("GET", GCP_BASE + "/instance/network-interfaces/0/ip", headers, timeoutMs);
+            return Optional.of(new DetectedMetadata("gcp", instanceId, regionId, zoneId, vpcId, privateIp));
+        } catch (Exception ex) {
+            log.debug("GCP 元数据探测不可用: {}", ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private static String lastPathSegment(String path) {
+        if (isBlank(path)) {
+            return null;
+        }
+        String s = path.trim();
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        int slash = s.lastIndexOf('/');
+        return slash >= 0 ? s.substring(slash + 1) : s;
+    }
+
+    private static String regionFromGcpZone(String zoneId) {
+        if (isBlank(zoneId)) {
+            return null;
+        }
+        int lastDash = zoneId.lastIndexOf('-');
+        return lastDash > 0 ? zoneId.substring(0, lastDash) : zoneId;
     }
 
     private String fetchText(String method, String url, Map<String, String> headers, int timeoutMs) {

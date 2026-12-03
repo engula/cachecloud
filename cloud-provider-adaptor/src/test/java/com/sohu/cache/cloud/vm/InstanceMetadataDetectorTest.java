@@ -62,6 +62,31 @@ public class InstanceMetadataDetectorTest {
     }
 
     @Test
+    public void detectsGcpMetadataFromRecordedFixture() {
+        Map<String, String> fixture = new HashMap<String, String>();
+        fixture.put("GET " + InstanceMetadataDetector.GCP_BASE + "/instance/zone",
+                "projects/123456789/zones/us-central1-a");
+        fixture.put("GET " + InstanceMetadataDetector.GCP_BASE + "/instance/network-interfaces/0/network",
+                "projects/123456789/networks/prod-vpc");
+        fixture.put("GET " + InstanceMetadataDetector.GCP_BASE + "/instance/id", "9876543210");
+        fixture.put("GET " + InstanceMetadataDetector.GCP_BASE + "/instance/network-interfaces/0/ip", "10.128.0.5");
+
+        InstanceMetadataDetector detector = new InstanceMetadataDetector(new CpaProperties(),
+                (method, url, headers, timeoutMs) -> {
+                    assertThat(headers).containsEntry("Metadata-Flavor", "Google");
+                    return fixture.get(method + " " + url);
+                });
+
+        Optional<InstanceMetadataDetector.DetectedMetadata> opt = detector.detect("gcp");
+        assertThat(opt).isPresent();
+        assertThat(opt.get().getProviderCode()).isEqualTo("gcp");
+        assertThat(opt.get().getRegionId()).isEqualTo("us-central1");
+        assertThat(opt.get().getZoneId()).isEqualTo("us-central1-a");
+        assertThat(opt.get().getVpcId()).isEqualTo("prod-vpc");
+        assertThat(opt.get().getPrivateIp()).isEqualTo("10.128.0.5");
+    }
+
+    @Test
     public void skipsLocalProvidersAndSwallowsErrors() {
         InstanceMetadataDetector detector = new InstanceMetadataDetector(new CpaProperties(),
                 (method, url, headers, timeoutMs) -> {

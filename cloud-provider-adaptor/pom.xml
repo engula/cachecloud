@@ -26,6 +26,8 @@
         <aliyun.sts.version>1.2.0</aliyun.sts.version>
         <aliyun.credentials.version>1.0.8</aliyun.credentials.version>
         <aws.sdk.version>2.29.52</aws.sdk.version>
+        <google.auth.version>1.24.1</google.auth.version>
+        <google.http-client.version>1.44.2</google.http-client.version>
     </properties>
 
     <dependencyManagement>
@@ -198,6 +200,40 @@
         <dependency>
             <groupId>software.amazon.awssdk</groupId>
             <artifactId>url-connection-client</artifactId>
+        </dependency>
+
+        <!-- GCP OAuth2 Auth Library (Java 8 compatible; aligned versions overriding Spring Cloud Hoxton BOM) -->
+        <dependency>
+            <groupId>com.google.auth</groupId>
+            <artifactId>google-auth-library-oauth2-http</artifactId>
+            <version>${google.auth.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.google.guava</groupId>
+                    <artifactId>guava</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.google.auth</groupId>
+            <artifactId>google-auth-library-credentials</artifactId>
+            <version>${google.auth.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.google.http-client</groupId>
+            <artifactId>google-http-client</artifactId>
+            <version>${google.http-client.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.google.guava</groupId>
+                    <artifactId>guava</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.google.http-client</groupId>
+            <artifactId>google-http-client-gson</artifactId>
+            <version>${google.http-client.version}</version>
         </dependency>
 
         <dependency>

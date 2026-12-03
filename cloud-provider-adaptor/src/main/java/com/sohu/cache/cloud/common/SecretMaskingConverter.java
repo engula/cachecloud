@@ -16,11 +16,11 @@ public class SecretMaskingConverter extends MessageConverter {
 
     private static final String SECRET_KEY_NAMES =
             "accessKeySecret|secretKey|securityToken|sessionToken|sshPassword|sshPrivateKey"
-                    + "|encryptKey|userData|x-cpa-signature|authorization|signature"
+                    + "|private_key|encryptKey|userData|x-cpa-signature|authorization|signature"
                     + "|CPA_CREDENTIAL_ENCRYPT_KEY|CPA_CLIENT_CACHECLOUD_WEB_SECRET"
                     + "|CPA_BOOTSTRAP_SSH_PASSWORD|CPA_DB_PASSWORD";
 
-    /** JSON 字符串形式："accessKeySecret": "..." */
+    /** JSON 字符串形式："accessKeySecret": "..." 或 GCP SA JSON "private_key": "..." */
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
             "(?i)(\"(?:" + SECRET_KEY_NAMES + ")\"\\s*:\\s*\")([^\"]*)(\")");
 
@@ -35,6 +35,10 @@ public class SecretMaskingConverter extends MessageConverter {
     /** AWS / Aliyun AccessKeyId 特征串 */
     private static final Pattern CLOUD_AK_PATTERN = Pattern.compile(
             "\\b((?:AKIA|ASIA)[0-9A-Z]{16}|(?:LTAI|STS\\.)[0-9A-Za-z]{12,32})\\b");
+
+    /** GCP OAuth2 Access Token 特征串 (ya29.*) */
+    private static final Pattern GCP_OAUTH_TOKEN_PATTERN = Pattern.compile(
+            "\\bya29\\.[0-9A-Za-z._-]{20,}\\b");
 
     /** PEM 私钥块 */
     private static final Pattern PEM_PRIVATE_KEY_PATTERN = Pattern.compile(
@@ -55,6 +59,7 @@ public class SecretMaskingConverter extends MessageConverter {
         result = QUOTED_KV_SECRET_PATTERN.matcher(result).replaceAll("$1$2" + REDACTED + "$4");
         result = KV_SECRET_PATTERN.matcher(result).replaceAll("$1" + REDACTED);
         result = CLOUD_AK_PATTERN.matcher(result).replaceAll("***REDACTED_AK***");
+        result = GCP_OAUTH_TOKEN_PATTERN.matcher(result).replaceAll("***REDACTED_OAUTH_TOKEN***");
         return result;
     }
 }

@@ -31,6 +31,9 @@ public class AssumeRoleTemplateService {
         if ("aliyun".equalsIgnoreCase(provider) || (roleArn != null && roleArn.startsWith("acs:ram::"))) {
             return buildAliyunTemplate(provider, roleArn, roleName, externalId);
         }
+        if ("gcp".equalsIgnoreCase(provider) || (roleArn != null && roleArn.endsWith(".iam.gserviceaccount.com"))) {
+            return buildGcpTemplate(provider, roleArn, externalId);
+        }
         return buildAwsTemplate(provider, roleArn, roleName, externalId);
     }
 
@@ -164,6 +167,92 @@ public class AssumeRoleTemplateService {
         );
         vo.setCommands(commands);
         return vo;
+    }
+
+    private AssumeRoleTemplateVO buildGcpTemplate(String provider, String targetSaEmail, String externalId) {
+        AssumeRoleTemplateVO vo = new AssumeRoleTemplateVO();
+        vo.setProviderCode(provider);
+        vo.setRoleArn(targetSaEmail);
+        vo.setExternalId(externalId);
+
+        String targetSa = (targetSaEmail == null || targetSaEmail.trim().isEmpty())
+                ? "cachecloud-adaptor@<TARGET_PROJECT_ID>.iam.gserviceaccount.com"
+                : targetSaEmail.trim();
+        String projectId = extractGcpProjectFromSaEmail(targetSa);
+
+        Map<String, Object> trustBinding = new LinkedHashMap<String, Object>();
+        trustBinding.put("role", "roles/iam.serviceAccountTokenCreator");
+        trustBinding.put("members", Collections.singletonList("serviceAccount:<CALLER_SERVICE_ACCOUNT_EMAIL>"));
+        Map<String, Object> trustPolicy = new LinkedHashMap<String, Object>();
+        trustPolicy.put("targetServiceAccount", targetSa);
+        trustPolicy.put("bindings", Collections.<Object>singletonList(trustBinding));
+        vo.setTrustPolicy(trustPolicy);
+
+        List<String> permissions = Arrays.asList(
+                "compute.projects.get",
+                "compute.regions.list",
+                "compute.zones.list",
+                "compute.machineTypes.list",
+                "compute.machineTypes.get",
+                "compute.images.list",
+                "compute.images.useReadOnly",
+                "compute.networks.list",
+                "compute.networks.get",
+                "compute.networks.create",
+                "compute.networks.delete",
+                "compute.networks.updatePolicy",
+                "compute.subnetworks.list",
+                "compute.subnetworks.get",
+                "compute.subnetworks.create",
+                "compute.subnetworks.delete",
+                "compute.subnetworks.use",
+                "compute.subnetworks.useExternalIp",
+                "compute.firewalls.list",
+                "compute.firewalls.get",
+                "compute.firewalls.create",
+                "compute.firewalls.patch",
+                "compute.instances.list",
+                "compute.instances.get",
+                "compute.instances.create",
+                "compute.instances.start",
+                "compute.instances.stop",
+                "compute.instances.reset",
+                "compute.instances.delete",
+                "compute.instances.setMetadata",
+                "compute.instances.setTags",
+                "compute.instances.setLabels",
+                "compute.disks.create",
+                "compute.zoneOperations.get",
+                "compute.regionOperations.get",
+                "compute.globalOperations.get"
+        );
+        Map<String, Object> permissionPolicy = new LinkedHashMap<String, Object>();
+        permissionPolicy.put("title", "CacheCloud Provider Adaptor Compute Role");
+        permissionPolicy.put("stage", "GA");
+        permissionPolicy.put("includedPermissions", permissions);
+        vo.setPermissionPolicy(permissionPolicy);
+
+        List<String> commands = Arrays.asList(
+                "gcloud iam service-accounts add-iam-policy-binding " + targetSa
+                        + " --member='serviceAccount:<CALLER_SERVICE_ACCOUNT_EMAIL>'"
+                        + " --role='roles/iam.serviceAccountTokenCreator'",
+                "gcloud iam roles create cachecloudProviderAdaptor --project=" + projectId
+                        + " --file=permission-policy.json",
+                "gcloud projects add-iam-policy-binding " + projectId
+                        + " --member='serviceAccount:" + targetSa + "'"
+                        + " --role='projects/" + projectId + "/roles/cachecloudProviderAdaptor'"
+        );
+        vo.setCommands(commands);
+        return vo;
+    }
+
+    private static String extractGcpProjectFromSaEmail(String saEmail) {
+        int at = saEmail.indexOf('@');
+        int dotIam = saEmail.indexOf(".iam.gserviceaccount.com");
+        if (at >= 0 && dotIam > at + 1) {
+            return saEmail.substring(at + 1, dotIam);
+        }
+        return "<TARGET_PROJECT_ID>";
     }
 
     private static String extractRoleName(String roleArn) {

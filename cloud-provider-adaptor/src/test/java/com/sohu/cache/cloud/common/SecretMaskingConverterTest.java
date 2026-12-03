@@ -62,6 +62,15 @@ public class SecretMaskingConverterTest {
                 .doesNotContain("MIIEowIBAAKCAQEAtest")
                 .contains("***REDACTED_PRIVATE_KEY***")
                 .endsWith(" done");
+
+        String fakeGcpToken = "ya29." + "a0AfH6SMUnitTestOAuth2TokenValue123456";
+        String gcpJson = "{\"private_key\":\"sa-private-key-body\",\"token\":\"" + fakeGcpToken + "\"}";
+        String maskedGcp = SecretMaskingConverter.mask(gcpJson);
+        assertThat(maskedGcp)
+                .doesNotContain("sa-private-key-body")
+                .doesNotContain(fakeGcpToken)
+                .contains("***REDACTED***")
+                .contains("***REDACTED_OAUTH_TOKEN***");
     }
 
     @Test

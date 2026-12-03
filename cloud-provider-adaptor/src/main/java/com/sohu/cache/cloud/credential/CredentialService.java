@@ -1,5 +1,7 @@
 package com.sohu.cache.cloud.credential;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
@@ -31,7 +33,9 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 /**
@@ -50,6 +54,8 @@ public class CredentialService {
             Pattern.compile("^arn:aws(-[a-z0-9]+)?:iam::\\d{12}:role/.+$");
     private static final Pattern ALIYUN_ROLE_ARN_PATTERN =
             Pattern.compile("^acs:ram::\\d+:role/.+$");
+    private static final Pattern GCP_SA_EMAIL_PATTERN =
+            Pattern.compile("^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\\.iam\\.gserviceaccount\\.com$");
     private static final Pattern MOCK_ROLE_ARN_PATTERN =
             Pattern.compile("^arn:mock:.+$");
 
@@ -167,7 +173,7 @@ public class CredentialService {
         entity.setSecretFingerprint(fp);
         entity.setAccountAlias(req.getAccountAlias());
         entity.setIdentityArn(identityArn);
-        entity.setExtraJson(req.getExtraJson());
+        entity.setExtraJson(resolved.extraJson);
         entity.setStatus(1);
         entity.setLastVerifyTime(verifyTime);
         entity.setLastVerifyOk(verifyOk);
@@ -214,6 +220,7 @@ public class CredentialService {
         Integer duration = req.getRoleSessionDurationSeconds() != null
                 ? req.getRoleSessionDurationSeconds() : existing.getRoleSessionDurationSeconds();
         String sessionPolicy = req.getSessionPolicy() != null ? trimToNull(req.getSessionPolicy()) : existing.getSessionPolicyJson();
+        String extraJson = req.getExtraJson() != null ? trimToNull(req.getExtraJson()) : existing.getExtraJson();
 
         if (authType == CredentialAuthType.ASSUME_ROLE && "RUNTIME".equals(baseSource)) {
             if (req.getAccessKeyId() == null) {
@@ -225,7 +232,7 @@ public class CredentialService {
         }
 
         ResolvedCredential resolved = validateAndBuild(provider, authType, baseSource,
-                ak, sk, sts, tokenExp, roleArn, roleSessionName, externalId, duration, sessionPolicy, false);
+                ak, sk, sts, tokenExp, roleArn, roleSessionName, externalId, duration, sessionPolicy, extraJson, false);
 
         String fp = fingerprint.of(existing.getProviderCode(), authType.name(), resolved.discriminator);
         CloudCredential dupFp = credentialDao.selectByFingerprint(existing.getProviderCode(), fp);
@@ -275,7 +282,7 @@ public class CredentialService {
         update.setSessionPolicyJson(resolved.plainDto.getSessionPolicyJson());
         update.setSecretFingerprint(fp);
         update.setAccountAlias(req.getAccountAlias() != null ? req.getAccountAlias() : existing.getAccountAlias());
-        update.setExtraJson(req.getExtraJson() != null ? req.getExtraJson() : existing.getExtraJson());
+        update.setExtraJson(resolved.extraJson);
         update.setStatus(targetStatus);
         update.setIdentityArn(identityArn);
         update.setLastVerifyTime(verifyTime);
@@ -424,6 +431,9 @@ public class CredentialService {
         dto.setRoleSessionDurationSeconds(entity.getRoleSessionDurationSeconds());
         dto.setSessionPolicyJson(entity.getSessionPolicyJson());
         dto.setBaseFromRuntime("RUNTIME".equalsIgnoreCase(entity.getBaseSource()));
+        if (!isBlank(entity.getExtraJson())) {
+            dto.setExtra(parseExtraJson(entity.getExtraJson()));
+        }
         return dto;
     }
 
@@ -469,7 +479,7 @@ public class CredentialService {
                 trimToNull(req.getSecurityToken()), req.getTokenExpiration(),
                 trimToNull(req.getRoleArn()), trimToNull(req.getRoleSessionName()),
                 trimToNull(req.getExternalId()), req.getRoleSessionDurationSeconds(),
-                trimToNull(req.getSessionPolicy()), true);
+                trimToNull(req.getSessionPolicy()), trimToNull(req.getExtraJson()), true);
     }
 
     private ResolvedCredential validateAndBuild(CloudProvider provider,
@@ -484,11 +494,15 @@ public class CredentialService {
                                                 String externalId,
                                                 Integer durationSeconds,
                                                 String sessionPolicy,
+                                                String extraJson,
                                                 boolean generateExternalIdIfAbsent) {
         if (provider.supportedAuthTypes() == null || !provider.supportedAuthTypes().contains(authType)) {
             throw new CpaException(ErrorCode.INVALID_PARAM,
                     "云厂商 " + provider.code() + " 不支持认证类型 " + authType);
         }
+
+        boolean isGcp = "gcp".equalsIgnoreCase(provider.code());
+        Map<String, Object> extraMap = isBlank(extraJson) ? null : parseExtraJson(extraJson);
 
         com.sohu.cache.cloud.provider.model.CloudCredential dto = new com.sohu.cache.cloud.provider.model.CloudCredential();
         dto.setProviderCode(provider.code());
@@ -499,18 +513,36 @@ public class CredentialService {
         String generatedExternalId = null;
 
         if (authType == CredentialAuthType.AK_SK) {
-            if (isBlank(ak) || isBlank(sk)) {
+            String resolvedAk = ak;
+            if (isGcp && !isBlank(sk)) {
+                JsonNode sa = parseGcpServiceAccountJson(sk);
+                if (isBlank(resolvedAk)) {
+                    resolvedAk = trimToNull(sa.path("client_email").asText(null));
+                }
+                extraMap = ensureGcpProjectId(extraMap, trimToNull(sa.path("project_id").asText(null)));
+            }
+            if (isBlank(resolvedAk) || isBlank(sk)) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证必须填写 accessKeyId 和 accessKeySecret");
             }
             if (!isBlank(stsToken) || tokenExpiration != null || !isBlank(roleArn) || !isBlank(externalId)) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "AK_SK 凭证不允许携带 securityToken/tokenExpiration/roleArn/externalId");
             }
             baseSource = "STORED";
-            discriminator = ak;
-            dto.setAccessKeyId(ak);
+            discriminator = resolvedAk;
+            dto.setAccessKeyId(resolvedAk);
             dto.setAccessKeySecret(sk);
         } else if (authType == CredentialAuthType.STS_TOKEN) {
-            if (isBlank(ak) || isBlank(sk) || isBlank(stsToken) || tokenExpiration == null) {
+            if (isGcp) {
+                if (isBlank(stsToken) || tokenExpiration == null) {
+                    throw new CpaException(ErrorCode.INVALID_PARAM,
+                            "GCP STS_TOKEN (OAuth2) 凭证必须填写 securityToken 和 tokenExpiration");
+                }
+                String projectId = extractProjectId(extraMap);
+                if (isBlank(projectId)) {
+                    throw new CpaException(ErrorCode.INVALID_PARAM,
+                            "GCP STS_TOKEN 凭证必须在 extraJson 中提供 projectId");
+                }
+            } else if (isBlank(ak) || isBlank(sk) || isBlank(stsToken) || tokenExpiration == null) {
                 throw new CpaException(ErrorCode.INVALID_PARAM,
                         "STS_TOKEN 凭证必须填写 accessKeyId、accessKeySecret、securityToken 和 tokenExpiration");
             }
@@ -521,7 +553,7 @@ public class CredentialService {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "STS_TOKEN 凭证不允许携带 roleArn");
             }
             baseSource = "STORED";
-            discriminator = ak;
+            discriminator = !isBlank(ak) ? ak : ("oauth2:" + extractProjectId(extraMap));
             dto.setAccessKeyId(ak);
             dto.setAccessKeySecret(sk);
             dto.setSecurityToken(stsToken);
@@ -543,10 +575,18 @@ public class CredentialService {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "阿里云 ASSUME_ROLE 暂不支持 baseSource=RUNTIME，请使用 baseSource=STORED");
             }
             if ("STORED".equals(baseSource)) {
-                if (isBlank(ak) || isBlank(sk)) {
+                String resolvedAk = ak;
+                if (isGcp && !isBlank(sk)) {
+                    JsonNode sa = parseGcpServiceAccountJson(sk);
+                    if (isBlank(resolvedAk)) {
+                        resolvedAk = trimToNull(sa.path("client_email").asText(null));
+                    }
+                    extraMap = ensureGcpProjectId(extraMap, trimToNull(sa.path("project_id").asText(null)));
+                }
+                if (isBlank(resolvedAk) || isBlank(sk)) {
                     throw new CpaException(ErrorCode.INVALID_PARAM, "baseSource=STORED 时必须填写基础 accessKeyId 和 accessKeySecret");
                 }
-                dto.setAccessKeyId(ak);
+                dto.setAccessKeyId(resolvedAk);
                 dto.setAccessKeySecret(sk);
             } else {
                 if (!isBlank(ak) || !isBlank(sk)) {
@@ -585,13 +625,19 @@ public class CredentialService {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "RUNTIME_IDENTITY 凭证不允许传入任何密钥或角色字段");
             }
             baseSource = "RUNTIME";
-            discriminator = "runtime";
+            String projectId = isGcp ? extractProjectId(extraMap) : null;
+            discriminator = isBlank(projectId) ? "runtime" : ("runtime:" + projectId);
             dto.setBaseFromRuntime(true);
         } else {
             throw new CpaException(ErrorCode.INVALID_PARAM, "不支持的认证类型: " + authType);
         }
 
-        return new ResolvedCredential(authType, baseSource, discriminator, generatedExternalId, dto);
+        String persistedExtraJson = extraJson;
+        if (extraMap != null && !extraMap.isEmpty()) {
+            dto.setExtra(extraMap);
+            persistedExtraJson = serializeExtraJson(extraMap);
+        }
+        return new ResolvedCredential(authType, baseSource, discriminator, generatedExternalId, persistedExtraJson, dto);
     }
 
     private void validateRoleArnFormat(String providerCode, String roleArn) {
@@ -605,14 +651,78 @@ public class CredentialService {
                 throw new CpaException(ErrorCode.INVALID_PARAM,
                         "阿里云 roleArn 格式无效，示例: acs:ram::1234567890123456:role/cachecloud-provider");
             }
+        } else if ("gcp".equalsIgnoreCase(providerCode)) {
+            if (!GCP_SA_EMAIL_PATTERN.matcher(roleArn).matches()) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "GCP 目标服务账号邮箱格式无效，示例: cachecloud-adaptor@my-project.iam.gserviceaccount.com");
+            }
         } else {
             boolean matchesAny = AWS_ROLE_ARN_PATTERN.matcher(roleArn).matches()
                     || ALIYUN_ROLE_ARN_PATTERN.matcher(roleArn).matches()
+                    || GCP_SA_EMAIL_PATTERN.matcher(roleArn).matches()
                     || MOCK_ROLE_ARN_PATTERN.matcher(roleArn).matches();
             if (!matchesAny) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "roleArn 格式无效: " + roleArn);
             }
         }
+    }
+
+    private JsonNode parseGcpServiceAccountJson(String rawJson) {
+        try {
+            JsonNode root = objectMapper.readTree(rawJson);
+            if (root == null || !root.isObject() || !"service_account".equals(root.path("type").asText())) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "GCP accessKeySecret 必须是合法的 Service Account JSON（包含 type=service_account、client_email 与 private_key）");
+            }
+            if (isBlank(root.path("client_email").asText(null)) || isBlank(root.path("private_key").asText(null))) {
+                throw new CpaException(ErrorCode.INVALID_PARAM,
+                        "GCP Service Account JSON 缺少 client_email 或 private_key 字段");
+            }
+            return root;
+        } catch (CpaException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "GCP Service Account JSON 解析失败");
+        }
+    }
+
+    private Map<String, Object> parseExtraJson(String raw) {
+        try {
+            Map<String, Object> parsed = objectMapper.readValue(raw, new TypeReference<LinkedHashMap<String, Object>>() {});
+            return parsed == null ? new LinkedHashMap<String, Object>() : parsed;
+        } catch (Exception ex) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "extraJson 必须是合法的 JSON 对象");
+        }
+    }
+
+    private String serializeExtraJson(Map<String, Object> extra) {
+        try {
+            return objectMapper.writeValueAsString(extra);
+        } catch (Exception ex) {
+            throw new CpaException(ErrorCode.INTERNAL_ERROR, "序列化凭证 extraJson 失败");
+        }
+    }
+
+    private static Map<String, Object> ensureGcpProjectId(Map<String, Object> extraMap, String saProjectId) {
+        if (isBlank(saProjectId)) {
+            return extraMap;
+        }
+        Map<String, Object> map = extraMap == null ? new LinkedHashMap<String, Object>() : new LinkedHashMap<String, Object>(extraMap);
+        if (isBlank(extractProjectId(map))) {
+            map.put("projectId", saProjectId);
+        }
+        return map;
+    }
+
+    private static String extractProjectId(Map<String, Object> extraMap) {
+        if (extraMap == null || extraMap.isEmpty()) {
+            return null;
+        }
+        Object v = extraMap.get("projectId");
+        if (v == null) {
+            v = extraMap.get("project_id");
+        }
+        return v == null ? null : trimToNull(String.valueOf(v));
     }
 
     private void validateSessionPolicyJson(String sessionPolicy) {
@@ -711,17 +821,20 @@ public class CredentialService {
         private final String baseSource;
         private final String discriminator;
         private final String generatedExternalId;
+        private final String extraJson;
         private final com.sohu.cache.cloud.provider.model.CloudCredential plainDto;
 
         private ResolvedCredential(CredentialAuthType authType,
                                    String baseSource,
                                    String discriminator,
                                    String generatedExternalId,
+                                   String extraJson,
                                    com.sohu.cache.cloud.provider.model.CloudCredential plainDto) {
             this.authType = authType;
             this.baseSource = baseSource;
             this.discriminator = discriminator;
             this.generatedExternalId = generatedExternalId;
+            this.extraJson = extraJson;
             this.plainDto = plainDto;
         }
     }
