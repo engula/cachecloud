@@ -508,4 +508,65 @@ public class CredentialServiceTest {
         rename.setAccountAlias("runtime-aws");
         service.update(41L, rename, false, "cachecloud-web", "127.0.0.1");
     }
+
+    @Test
+    public void supportsGcpAuthTypesAutoExtractsSaMetadataAndDeserializesExtraJson() {
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.code()).thenReturn("gcp");
+        when(credentialDao.insert(any(CloudCredential.class))).thenAnswer(inv -> {
+            ((CloudCredential) inv.getArgument(0)).setId(51L);
+            return 1;
+        });
+
+        // 1. GCP AK_SK (Service Account JSON)：未传 accessKeyId / extraJson 时自动提取 client_email 与 projectId
+        CreateCredentialRequest saReq = new CreateCredentialRequest();
+        saReq.setName("gcp-sa");
+        saReq.setProviderCode("gcp");
+        saReq.setAuthType(CredentialAuthType.AK_SK);
+        saReq.setAccessKeySecret("{\"type\":\"service_account\",\"project_id\":\"gcp-proj-1\","
+                + "\"client_email\":\"bot@gcp-proj-1.iam.gserviceaccount.com\",\"private_key\":\"unit-test-pem\"}");
+
+        CreateCredentialResponse resp = service.create(saReq, false, "cachecloud-web", "127.0.0.1");
+        assertThat(resp.getId()).isEqualTo(51L);
+        ArgumentCaptor<CloudCredential> cap = ArgumentCaptor.forClass(CloudCredential.class);
+        verify(credentialDao).insert(cap.capture());
+        CloudCredential inserted = cap.getValue();
+        assertThat(cipher.decrypt(inserted.getAccessKeyId())).isEqualTo("bot@gcp-proj-1.iam.gserviceaccount.com");
+        assertThat(inserted.getExtraJson()).contains("gcp-proj-1");
+
+        // loadDto 反序列化 extraJson -> dto.extra.projectId
+        inserted.setId(51L);
+        when(credentialDao.selectById(51L)).thenReturn(inserted);
+        com.sohu.cache.cloud.provider.model.CloudCredential loaded = service.loadDto(51L);
+        assertThat(loaded.getExtra()).containsEntry("projectId", "gcp-proj-1");
+
+        // 2. GCP STS_TOKEN (OAuth2)：无需 AK/SK，需要 extraJson.projectId
+        CreateCredentialRequest oauthReq = new CreateCredentialRequest();
+        oauthReq.setName("gcp-oauth");
+        oauthReq.setProviderCode("gcp");
+        oauthReq.setAuthType(CredentialAuthType.STS_TOKEN);
+        oauthReq.setSecurityToken("unit-test-oauth-tok");
+        oauthReq.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419200L + 3600L)));
+        oauthReq.setExtraJson("{\"projectId\":\"gcp-oauth-proj\"}");
+        service.create(oauthReq, false, "cachecloud-web", "127.0.0.1");
+
+        // 3. GCP ASSUME_ROLE (baseSource=RUNTIME)：校验 GCP SA 邮箱格式
+        CreateCredentialRequest badRole = new CreateCredentialRequest();
+        badRole.setName("gcp-bad-role");
+        badRole.setProviderCode("gcp");
+        badRole.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        badRole.setBaseSource("RUNTIME");
+        badRole.setRoleArn("arn:aws:iam::112233445566:role/wrong");
+        assertThatThrownBy(() -> service.create(badRole, false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        CreateCredentialRequest okRole = new CreateCredentialRequest();
+        okRole.setName("gcp-impersonate");
+        okRole.setProviderCode("gcp");
+        okRole.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        okRole.setBaseSource("RUNTIME");
+        okRole.setRoleArn("target-sa@byoc-proj.iam.gserviceaccount.com");
+        service.create(okRole, false, "cachecloud-web", "127.0.0.1");
+    }
 }
