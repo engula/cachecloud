@@ -26,7 +26,7 @@ import java.util.UUID;
 
 /**
  * HMAC-SHA256 认证过滤器。
- * 校验顺序：白名单豁免 -> CIDR 校验 -> 请求体大小 -> 必填头 -> 已知 AccessKey -> 时间窗口 -> Nonce 防重放 -> 常量时间验签。
+ * 校验顺序：白名单豁免 -> CIDR 校验 -> 请求体大小 -> 必填头 -> 已知 AccessKey -> 时间窗口 -> 常量时间验签 -> Nonce 防重放。
  */
 public class HmacAuthFilter extends OncePerRequestFilter {
 
@@ -114,11 +114,6 @@ public class HmacAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        if (!nonceCache.putIfAbsent(accessKey, nonce)) {
-            writeUnauthorized(request, response, "nonce reused");
-            return;
-        }
-
         CachedBodyRequestWrapper wrapper;
         try {
             wrapper = new CachedBodyRequestWrapper(request);
@@ -131,6 +126,12 @@ public class HmacAuthFilter extends OncePerRequestFilter {
         String stringToSign = HmacSigner.stringToSign(request.getMethod(), path, tsHeader.trim(), nonce, bodyHash);
         if (!HmacSigner.verify(client.getSecretKey(), signature, stringToSign)) {
             writeUnauthorized(request, response, "bad signature");
+            return;
+        }
+
+        // 验签通过后才登记 nonce：只知道 access key 的调用方无法灌入伪造 nonce 挤掉已缓存条目
+        if (!nonceCache.putIfAbsent(accessKey, nonce)) {
+            writeUnauthorized(request, response, "nonce reused");
             return;
         }
 

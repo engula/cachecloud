@@ -197,6 +197,58 @@ public class HmacAuthFilterTest {
     }
 
     @Test
+    public void rejectsReplayedRequestBeforeReachingBusinessChain() throws Exception {
+        MockHttpServletRequest first = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, NONCE);
+        filter.doFilter(first, new MockHttpServletResponse(), new MockFilterChain());
+
+        MockHttpServletRequest replay = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, NONCE);
+        MockHttpServletResponse res = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        filter.doFilter(replay, res, chain);
+
+        assertThat(res.getStatus()).isEqualTo(401);
+        assertThat(res.getContentAsString()).contains("nonce reused");
+        assertThat(chain.getRequest()).as("重放请求不得进入业务链路").isNull();
+    }
+
+    @Test
+    public void rejectsBadSignatureWithoutConsumingNonce() throws Exception {
+        MockHttpServletRequest bad = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, "n-bad-then-good");
+        bad.removeHeader(HmacAuthFilter.HEADER_SIGNATURE);
+        bad.addHeader(HmacAuthFilter.HEADER_SIGNATURE, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        MockHttpServletResponse resBad = new MockHttpServletResponse();
+        filter.doFilter(bad, resBad, new MockFilterChain());
+
+        assertThat(resBad.getStatus()).isEqualTo(401);
+        assertThat(resBad.getContentAsString()).contains("UNAUTHORIZED").contains("bad signature");
+
+        // 验签失败不得占用 nonce，同一 nonce 的正确签名请求应放行
+        MockHttpServletRequest good = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, "n-bad-then-good");
+        MockHttpServletResponse resGood = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+        filter.doFilter(good, resGood, chain);
+
+        assertThat(resGood.getStatus()).isEqualTo(200);
+        assertThat(chain.getRequest()).isNotNull();
+    }
+
+    @Test
+    public void reportsBadSignatureWhenNonceAlreadyUsed() throws Exception {
+        MockHttpServletRequest first = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, NONCE);
+        filter.doFilter(first, new MockHttpServletResponse(), new MockFilterChain());
+
+        MockHttpServletRequest tampered = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, NONCE);
+        tampered.removeHeader(HmacAuthFilter.HEADER_SIGNATURE);
+        tampered.addHeader(HmacAuthFilter.HEADER_SIGNATURE, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        MockHttpServletResponse res = new MockHttpServletResponse();
+        filter.doFilter(tampered, res, new MockFilterChain());
+
+        assertThat(res.getStatus()).isEqualTo(401);
+        assertThat(res.getContentAsString()).contains("bad signature");
+        assertThat(res.getContentAsString()).doesNotContain("nonce reused");
+    }
+
+    @Test
     public void rejectsBadSignatureWith401() throws Exception {
         MockHttpServletRequest req = signedRequest("GET", "/v1/providers", null, new byte[0], FIXED_EPOCH, "n-bad-sig");
         req.removeHeader(HmacAuthFilter.HEADER_SIGNATURE);
