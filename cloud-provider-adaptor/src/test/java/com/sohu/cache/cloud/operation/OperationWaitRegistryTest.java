@@ -1,6 +1,8 @@
 package com.sohu.cache.cloud.operation;
 
 import com.sohu.cache.cloud.common.ApiResponse;
+import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
 import org.junit.Test;
 import org.springframework.web.context.request.async.DeferredResult;
@@ -130,6 +132,32 @@ public class OperationWaitRegistryTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    public void removesWaiterWhenRecheckThrows() {
+        OperationWaitRegistry registry = new OperationWaitRegistry();
+
+        DeferredResult<ApiResponse<OperationVO>> dr = registry.registerSingle(42L, 30, () -> {
+            throw new CpaException(ErrorCode.NOT_FOUND, "操作记录不存在: 42");
+        });
+
+        // 复查异常不得逃出注册流程，等待者必须被清理，避免注册表无界增长
+        assertThat(registry.activeWaiterCount(42L)).isEqualTo(0);
+        assertThat(dr.hasResult()).isTrue();
+    }
+
+    @Test
+    public void removesBatchWaiterWhenRecheckThrows() {
+        OperationWaitRegistry registry = new OperationWaitRegistry();
+
+        DeferredResult<ApiResponse<Object>> dr = registry.registerBatch(Arrays.asList(1L, 2L), 30, "all", () -> {
+            throw new CpaException(ErrorCode.NOT_FOUND, "操作记录不存在");
+        });
+
+        assertThat(registry.activeWaiterCount(1L)).isEqualTo(0);
+        assertThat(registry.activeWaiterCount(2L)).isEqualTo(0);
+        assertThat(dr.hasResult()).isTrue();
     }
 
     private static OperationVO op(Long id, String status) {

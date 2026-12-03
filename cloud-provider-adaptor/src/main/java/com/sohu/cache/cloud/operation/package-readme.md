@@ -5,8 +5,29 @@
 ## 类清单
 - `OperationAction` — 异步操作动作枚举（覆盖 VM、VPC、SUBNET，含资源类型、目标状态及是否轮询）。
 - `entity/CloudOperation`、`dao/CloudOperationDao` — 对应 `cloud_operation` 表，SQL 位于 `resources/mapper/CloudOperationDao.xml`。
+  DAO 除 `selectRunning` 外另有两个兜底查询：`selectStalePending`（滞留的 `PENDING` 行）与 `selectTimedOutRunning`（已超时的 `RUNNING` 行），均按 `create_time` 过滤。
 - `dto/OperationVO` — 对外操作状态视图（含批量创建 `vmIds`）。
 - `OperationWaitRegistry` — 基于 `DeferredResult` 的先注册后复查长轮询注册表，支持单条与批量 `waitFor=any|all`，终态即时唤醒、超时返回最新状态（HTTP 200）。
+  注册后的立即复查若抛异常（如操作行已被清理），会先摘除等待者再把异常交回容器，注册表不会泄漏。
 - `OperationService` — 同资源并发互斥校验、`PENDING → RUNNING/SUCCESS/FAILED` 流转、终态通知 `OperationWaitRegistry`、单条/批量/分页查询。
-- `OperationPoller` — 单线程定时轮询器，按 `(credentialId, regionId)` 分组批量查询 VM、VPC 与子网状态，限流时跳过本轮 tick，并结合 `SshProbe` 推进操作至终态。
+  - 结局未携带 `resourceId` 时保留提交时的 `resource_id`，避免互斥键被抹成 NULL。
+- `OperationPoller` — 单线程定时轮询器，按 `(credentialId, regionId)` 分组批量查询 VM、VPC 与子网状态，限流时跳过本轮 tick（但仍刷新本组 `update_time`，避免长期占据批次头部饿死其他操作），并结合 `SshProbe` 推进操作至终态。
+  - **滞留 `PENDING` 回收**：`submit()` 先以 `PENDING` 落库、调用厂商后才转 `RUNNING`，若进程在两者之间被中断，该行会永远停在 `PENDING`（轮询器只捞 `RUNNING`，互斥检查却计 `PENDING+RUNNING`），
+    导致该 `resource_id` 上的后续操作永久 409。轮询器每轮先按 `create_time` 超过 `cpa.operation.timeout-minutes` 回收这类行，置为 `FAILED(TIMEOUT)` 并唤醒等待中的长轮询。
+  - **超时兜底**：整体超时只依赖 `create_time`，因此未进入本轮批次（`BATCH_LIMIT=50`）的 `RUNNING` 操作同样会被判超时，不会永远 `RUNNING` 下去占用资源互斥。
+  - **厂商状态为空不算可用**：VPC 状态为 null 时不判定 `CREATE_VPC` 成功（与虚机路径一致）。
+  - **创建失败标记**：创建类操作失败/超时时，把对应 `cloud_vpc` / `cloud_subnet` 行标记为 `Failed`（见 network 包的 `NetworkResourceStatus`）。
+- `OperationErrorCode` — `cloud_operation.error_code` 的 CPA 级错误码词汇表（见下）。
+- `PageOffset` — 分页参数归一化与偏移量计算（`page`/`size` 归一 + 偏移量用 long 计算并校验），operation 与 network 两个包共用同一份分页口径。
 - `OperationController` — `/v1/operations` REST 查询与长轮询接口（`waitSeconds` 上限由 `cpa.operation.wait-max-seconds` 控制）。
+
+## `cloud_operation.error_code` 词汇表
+| 取值来源 | 示例 | 说明 |
+|---|---|---|
+| `ErrorCode` 枚举名 | `INVALID_PARAM`、`CONFLICT`、`CREDENTIAL_EXPIRED` | CPA 自身的校验/凭证类失败 |
+| 包内常量 `OperationErrorCode.TIMEOUT` | `TIMEOUT` | 操作整体超时（依据 `create_time` 与 `cpa.operation.timeout-minutes`） |
+| 厂商原始错误码 | `ImageNotFound`、`StartFailed` | 厂商侧错误码，厂商错误文本同时写入 `error_message` |
+
+`ErrorCode` 位于 `common` 包（不在本次改动范围内），因此超时码没有加入该枚举，而是在本包以常量形式定义，
+取值与设计文档的 `FAILED(TIMEOUT)` 保持一致。厂商原始错误码不做前缀改写，以保持既有对外契约
+（`cachecloud-web` 按原始码打印日志）；若要彻底统一为 `ErrorCode` 枚举，需要同时改动 `common/ErrorCode` 与 `vm` 包的既有断言。

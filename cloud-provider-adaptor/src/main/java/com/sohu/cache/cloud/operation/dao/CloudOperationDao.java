@@ -36,6 +36,18 @@ public interface CloudOperationDao {
 
     List<CloudOperation> selectRunning(@Param("limit") int limit);
 
+    /**
+     * 查询滞留的 PENDING 操作（提交后未能在超时窗口内进入 RUNNING/SUCCESS/FAILED）
+     */
+    List<CloudOperation> selectStalePending(@Param("olderThan") Date olderThan,
+                                            @Param("limit") int limit);
+
+    /**
+     * 查询已超过整体超时时间但仍处于 RUNNING 的操作（超时判定只依赖 create_time，无需轮询厂商）
+     */
+    List<CloudOperation> selectTimedOutRunning(@Param("olderThan") Date olderThan,
+                                               @Param("limit") int limit);
+
     List<CloudOperation> selectPage(@Param("status") String status,
                                     @Param("resourceType") String resourceType,
                                     @Param("resourceId") String resourceId,

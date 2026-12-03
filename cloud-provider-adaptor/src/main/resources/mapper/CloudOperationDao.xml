@@ -73,6 +73,24 @@
         LIMIT #{limit}
     </select>
 
+    <select id="selectStalePending" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE status = 'PENDING'
+          AND create_time &lt; #{olderThan}
+        ORDER BY create_time ASC
+        LIMIT #{limit}
+    </select>
+
+    <select id="selectTimedOutRunning" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE status = 'RUNNING'
+          AND create_time &lt; #{olderThan}
+        ORDER BY create_time ASC
+        LIMIT #{limit}
+    </select>
+
     <select id="selectPage" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
         SELECT <include refid="baseColumns"/>
         FROM cloud_operation

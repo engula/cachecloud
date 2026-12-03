@@ -1,7 +1,9 @@
 package com.sohu.cache.cloud.operation;
 
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.network.NetworkResourceStatus;
 import com.sohu.cache.cloud.network.dao.CloudSubnetDao;
 import com.sohu.cache.cloud.network.dao.CloudVpcDao;
 import com.sohu.cache.cloud.network.entity.CloudSubnet;
@@ -28,10 +30,13 @@ import org.mockito.ArgumentCaptor;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -173,7 +178,7 @@ public class OperationPollerTest {
         clock.advanceSeconds(300);
         poller.pollOnce();
 
-        verify(operationService).markFailed(eq(102L), eq("TIMEOUT"), anyString(), isNull());
+        verify(operationService).markFailed(eq(102L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
         verify(vmDao).clearTargetStatusByIds(Collections.singletonList(11L));
     }
 
@@ -221,7 +226,7 @@ public class OperationPollerTest {
     }
 
     @Test
-    public void throttlingProviderErrorSkipsGroupForThisTick() {
+    public void throttlingProviderErrorTouchesGroupSoItDoesNotMonopolizeBatch() {
         CloudOperation op = runningOp(401L, OperationAction.START_VM, "c-1");
         CloudVm vm = vmRow(41L, "c-1", "STARTING", "RUNNING", null);
 
@@ -234,7 +239,8 @@ public class OperationPollerTest {
 
         verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
         verify(operationService, never()).markSuccess(anyLong(), any());
-        verify(operationService, never()).touch(anyLong());
+        // 限流跳过的分组必须刷新 update_time，否则它会一直占据批次头部饿死其他操作
+        verify(operationService).touch(401L);
     }
 
     @Test
@@ -250,8 +256,15 @@ public class OperationPollerTest {
 
         poller.pollOnce();
 
-        verify(operationService).markFailed(eq(501L), eq("TIMEOUT"), anyString(), isNull());
+        verify(operationService).markFailed(eq(501L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
         verify(vmDao).clearTargetStatusByIds(Collections.singletonList(51L));
+    }
+
+    @Test
+    public void timeoutErrorCodeIsNotAnErrorCodeEnumName() {
+        assertThat(OperationErrorCode.TIMEOUT).isEqualTo("TIMEOUT");
+        assertThat(Arrays.stream(ErrorCode.values()).map(Enum::name).toArray(String[]::new))
+                .doesNotContain(OperationErrorCode.TIMEOUT);
     }
 
     @Test
@@ -349,7 +362,7 @@ public class OperationPollerTest {
         clock.advanceSeconds(400);
         when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
         poller.pollOnce();
-        verify(operationService, never()).markFailed(eq(901L), eq("TIMEOUT"), anyString(), isNull());
+        verify(operationService, never()).markFailed(eq(901L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
     }
 
     @Test
@@ -358,12 +371,13 @@ public class OperationPollerTest {
         CloudOperation opDelete = runningOp(1002L, OperationAction.DELETE_VPC, "vpc-old");
         when(operationDao.selectRunning(50)).thenReturn(Arrays.asList(opCreate, opDelete));
 
-        // 1. 限流时跳过本轮，既不 fail 也不 touch
+        // 1. 限流时跳过本轮厂商调用，但必须刷新本组 update_time，且不判失败
         when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
                 .thenThrow(new ProviderException("docker", "Throttling", "限流", "req-v1", true));
         poller.pollOnce();
         verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
-        verify(operationService, never()).touch(anyLong());
+        verify(operationService).touch(1001L);
+        verify(operationService).touch(1002L);
 
         // 2. 正常返回：vpc-new 已 Available，vpc-old 已消失
         Vpc liveNew = new Vpc();
@@ -398,6 +412,8 @@ public class OperationPollerTest {
                 .thenThrow(new ProviderException("docker", "RequestLimitExceeded", "限流", "req-s1", true));
         poller.pollOnce();
         verify(operationService, never()).markFailed(anyLong(), anyString(), anyString(), any());
+        verify(operationService).touch(1101L);
+        verify(operationService).touch(1102L);
 
         // 2. 正常完成创建与删除
         Subnet liveNew = new Subnet();
@@ -420,6 +436,103 @@ public class OperationPollerTest {
         verify(operationService).markSuccess(eq(1102L), isNull());
     }
 
+    @Test
+    public void reapsStalePendingOperationAsFailed() {
+        CloudOperation stale = pendingOp(1601L, OperationAction.CREATE_VPC, "vpc-pending");
+        stale.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(stale));
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(1601L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
+    }
+
+    @Test
+    public void keepsPendingOperationWithinTimeoutUntouched() {
+        CloudOperation fresh = pendingOp(1602L, OperationAction.CREATE_VPC, "vpc-fresh");
+        fresh.setCreateTime(Date.from(BASE_TIME.minusSeconds(60)));
+        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(fresh));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markFailed(eq(1602L), anyString(), anyString(), any());
+    }
+
+    @Test
+    public void doesNotReapRunningOperationAsStalePending() {
+        CloudOperation running = runningOp(1603L, OperationAction.START_VM, "c-1");
+        running.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(running));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markFailed(eq(1603L), anyString(), anyString(), any());
+    }
+
+    @Test
+    public void timesOutRunningOperationThatWasNotSelectedInThisTick() {
+        List<CloudOperation> batch = new ArrayList<CloudOperation>();
+        for (long i = 1; i <= 50; i++) {
+            batch.add(runningOp(1700 + i, OperationAction.START_VM, "c-" + i));
+        }
+        // 第 51 条：落在本轮批次之外，且已超过整体超时时间
+        CloudOperation beyondBatch = runningOp(1751L, OperationAction.START_VM, "c-51");
+        beyondBatch.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+
+        when(operationDao.selectRunning(50)).thenReturn(batch);
+        when(operationDao.selectTimedOutRunning(any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(beyondBatch));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.<VmInstance>emptyList());
+
+        poller.pollOnce();
+
+        // 未进入本轮批次的操作也必须按 create_time 判超时
+        verify(operationService).markFailed(eq(1751L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
+    }
+
+    @Test
+    public void marksVpcRowFailedWhenCreateOperationTimesOut() {
+        CloudOperation op = runningOp(1801L, OperationAction.CREATE_VPC, "vpc-new");
+        op.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+
+        Vpc live = new Vpc();
+        live.setVpcId("vpc-new");
+        live.setStatus("Pending");
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(live));
+
+        CloudVpc row = new CloudVpc();
+        row.setId(81L);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-new")).thenReturn(row);
+
+        poller.pollOnce();
+
+        verify(vpcDao).updateStatus(81L, NetworkResourceStatus.FAILED);
+        verify(operationService).markFailed(eq(1801L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
+    }
+
+    @Test
+    public void doesNotCompleteVpcCreateWhenProviderStatusIsNull() {
+        CloudOperation op = runningOp(1901L, OperationAction.CREATE_VPC, "vpc-new");
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+
+        Vpc live = new Vpc();
+        live.setVpcId("vpc-new");
+        live.setStatus(null);
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(live));
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markSuccess(eq(1901L), any());
+        verify(operationService).touch(1901L);
+    }
+
     private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {
         CloudOperation op = new CloudOperation();
         op.setId(id);
@@ -430,6 +543,22 @@ public class OperationPollerTest {
         op.setResourceId(resourceId);
         op.setAction(action.name());
         op.setStatus(OperationService.STATUS_RUNNING);
+        op.setTargetStatus(action.getTargetStatus());
+        op.setCreateTime(Date.from(BASE_TIME));
+        op.setUpdateTime(Date.from(BASE_TIME));
+        return op;
+    }
+
+    private CloudOperation pendingOp(Long id, OperationAction action, String resourceId) {
+        CloudOperation op = new CloudOperation();
+        op.setId(id);
+        op.setCredentialId(1L);
+        op.setProviderCode("docker");
+        op.setRegionId("local");
+        op.setResourceType(action.getResourceType());
+        op.setResourceId(resourceId);
+        op.setAction(action.name());
+        op.setStatus(OperationService.STATUS_PENDING);
         op.setTargetStatus(action.getTargetStatus());
         op.setCreateTime(Date.from(BASE_TIME));
         op.setUpdateTime(Date.from(BASE_TIME));

@@ -16,6 +16,7 @@ import com.sohu.cache.cloud.network.entity.CloudSubnet;
 import com.sohu.cache.cloud.network.entity.CloudVpc;
 import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.operation.OperationService;
+import com.sohu.cache.cloud.operation.PageOffset;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
@@ -25,6 +26,8 @@ import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.vm.NetworkGuard;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -33,6 +36,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -40,6 +44,8 @@ import java.util.regex.Pattern;
  */
 @Service
 public class NetworkService {
+
+    private static final Logger log = LoggerFactory.getLogger(NetworkService.class);
 
     private static final Pattern CIDR_PATTERN =
             Pattern.compile("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)/([0-9]|[1-2][0-9]|3[0-2])$");
@@ -88,21 +94,19 @@ public class NetworkService {
     }
 
     public PageResult<VpcVO> listVpcs(Long credentialId, String regionId, String vpcId, int page, int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(200, Math.max(1, size));
-        int offset = (safePage - 1) * safeSize;
+        PageOffset pageOffset = PageOffset.of(page, size);
 
         String trimmedRegion = trimToNull(regionId);
         String trimmedVpc = trimToNull(vpcId);
         long total = vpcDao.countPage(credentialId, trimmedRegion, trimmedVpc);
         List<CloudVpc> rows = total == 0
                 ? Collections.<CloudVpc>emptyList()
-                : vpcDao.selectPage(credentialId, trimmedRegion, trimmedVpc, offset, safeSize);
+                : vpcDao.selectPage(credentialId, trimmedRegion, trimmedVpc, pageOffset.getOffset(), pageOffset.getSize());
         List<VpcVO> items = new ArrayList<VpcVO>(rows.size());
         for (CloudVpc row : rows) {
             items.add(VpcVO.from(row));
         }
-        return PageResult.of(total, safePage, safeSize, items);
+        return PageResult.of(total, pageOffset.getPage(), pageOffset.getSize(), items);
     }
 
     public SyncNetworkResponse syncVpcs(Long credentialId, String regionId) {
@@ -130,18 +134,18 @@ public class NetworkService {
                 row.setVpcName(live.getName());
                 row.setCidrBlock(live.getCidrBlock() == null ? "" : live.getCidrBlock());
                 row.setIsDefault(live.isDefault() ? 1 : 0);
-                row.setStatus(live.getStatus() == null ? "Available" : live.getStatus());
+                row.setStatus(live.getStatus() == null ? NetworkResourceStatus.AVAILABLE : live.getStatus());
                 row.setManaged(0);
                 vpcDao.insert(row);
                 adopted++;
             } else {
-                existing.setCredentialId(credentialId);
+                existing.setCredentialId(resolveOwnerCredentialId(existing.getCredentialId(), credentialId, "VPC", live.getVpcId()));
                 existing.setVpcName(live.getName());
                 if (!isBlank(live.getCidrBlock())) {
                     existing.setCidrBlock(live.getCidrBlock());
                 }
                 existing.setIsDefault(live.isDefault() ? 1 : 0);
-                if (!isBlank(live.getStatus())) {
+                if (!isBlank(live.getStatus()) && !NetworkResourceStatus.isInFlight(existing.getStatus())) {
                     existing.setStatus(live.getStatus());
                 }
                 // 保持已有 managed 标记不变（自建=1，纳管=0）
@@ -165,35 +169,55 @@ public class NetworkService {
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String requestJson = toSafeJson(vpcCreateSummary(req));
 
-        return operationService.submit(
-                OperationAction.CREATE_VPC,
-                cred.getId(),
-                cred.getProviderCode(),
-                region,
-                null,
-                null,
-                requestJson,
-                clientKey,
-                op -> {
-                    String cloudVpcId = provider.createVpc(cred, region, req.getName().trim(),
-                            req.getCidrBlock().trim(), req.getDescription());
-                    CloudVpc entity = new CloudVpc();
-                    entity.setCredentialId(cred.getId());
-                    entity.setProviderCode(cred.getProviderCode());
-                    entity.setRegionId(region);
-                    entity.setVpcId(cloudVpcId);
-                    entity.setVpcName(req.getName().trim());
-                    entity.setCidrBlock(req.getCidrBlock().trim());
-                    entity.setIsDefault(0);
-                    entity.setStatus("Pending");
-                    entity.setManaged(1);
-                    vpcDao.insert(entity);
+        final AtomicReference<String> createdVpcId = new AtomicReference<String>();
+        try {
+            return operationService.submit(
+                    OperationAction.CREATE_VPC,
+                    cred.getId(),
+                    cred.getProviderCode(),
+                    region,
+                    null,
+                    null,
+                    requestJson,
+                    clientKey,
+                    op -> {
+                        String cloudVpcId = provider.createVpc(cred, region, req.getName().trim(),
+                                req.getCidrBlock().trim(), req.getDescription());
+                        createdVpcId.set(cloudVpcId);
+                        CloudVpc entity = new CloudVpc();
+                        entity.setCredentialId(cred.getId());
+                        entity.setProviderCode(cred.getProviderCode());
+                        entity.setRegionId(region);
+                        entity.setVpcId(cloudVpcId);
+                        entity.setVpcName(req.getName().trim());
+                        entity.setCidrBlock(req.getCidrBlock().trim());
+                        entity.setIsDefault(0);
+                        entity.setStatus(NetworkResourceStatus.PENDING);
+                        entity.setManaged(1);
+                        vpcDao.insert(entity);
 
-                    Map<String, Object> res = new LinkedHashMap<String, Object>();
-                    res.put("id", entity.getId());
-                    res.put("vpcId", cloudVpcId);
-                    return new OperationService.SyncOutcome(cloudVpcId, null, null, null, toSafeJson(res));
-                });
+                        Map<String, Object> res = new LinkedHashMap<String, Object>();
+                        res.put("id", entity.getId());
+                        res.put("vpcId", cloudVpcId);
+                        return new OperationService.SyncOutcome(cloudVpcId, null, null, null, toSafeJson(res));
+                    });
+        } catch (RuntimeException ex) {
+            // 行已落库但操作最终失败：标记为 Failed，避免对外报告一个可能并不存在的可用资源
+            markVpcCreateFailed(cred.getProviderCode(), region, createdVpcId.get());
+            throw ex;
+        }
+    }
+
+    private void markVpcCreateFailed(String providerCode, String regionId, String vpcId) {
+        if (vpcId == null) {
+            // 厂商创建即失败：不会落库行，无需标记
+            return;
+        }
+        CloudVpc row = vpcDao.selectByCloudId(providerCode, regionId, vpcId);
+        if (row != null) {
+            vpcDao.updateStatus(row.getId(), NetworkResourceStatus.FAILED);
+            log.warn("VPC 创建操作失败，资源行标记为 Failed: vpcId={}, rowId={}", vpcId, row.getId());
+        }
     }
 
     public OperationVO deleteVpc(Long id, String clientKey) {
@@ -232,7 +256,7 @@ public class NetworkService {
                 clientKey,
                 op -> {
                     provider.deleteVpc(cred, vpc.getRegionId(), vpc.getVpcId());
-                    vpcDao.updateStatus(vpc.getId(), "Deleting");
+                    vpcDao.updateStatus(vpc.getId(), NetworkResourceStatus.DELETING);
                     return OperationService.SyncOutcome.single(vpc.getVpcId());
                 });
     }
@@ -243,9 +267,7 @@ public class NetworkService {
                                             String zoneId,
                                             int page,
                                             int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(200, Math.max(1, size));
-        int offset = (safePage - 1) * safeSize;
+        PageOffset pageOffset = PageOffset.of(page, size);
 
         String trimmedRegion = trimToNull(regionId);
         String trimmedVpc = trimToNull(vpcId);
@@ -253,12 +275,13 @@ public class NetworkService {
         long total = subnetDao.countPage(credentialId, trimmedRegion, trimmedVpc, trimmedZone);
         List<CloudSubnet> rows = total == 0
                 ? Collections.<CloudSubnet>emptyList()
-                : subnetDao.selectPage(credentialId, trimmedRegion, trimmedVpc, trimmedZone, offset, safeSize);
+                : subnetDao.selectPage(credentialId, trimmedRegion, trimmedVpc, trimmedZone,
+                        pageOffset.getOffset(), pageOffset.getSize());
         List<SubnetVO> items = new ArrayList<SubnetVO>(rows.size());
         for (CloudSubnet row : rows) {
             items.add(SubnetVO.from(row));
         }
-        return PageResult.of(total, safePage, safeSize, items);
+        return PageResult.of(total, pageOffset.getPage(), pageOffset.getSize(), items);
     }
 
     public SyncNetworkResponse syncSubnets(Long credentialId, String regionId, String vpcId) {
@@ -289,12 +312,12 @@ public class NetworkService {
                 row.setSubnetName(live.getName());
                 row.setCidrBlock(live.getCidrBlock() == null ? "" : live.getCidrBlock());
                 row.setAvailableIpCount(live.getAvailableIpCount());
-                row.setStatus("Available");
+                row.setStatus(NetworkResourceStatus.AVAILABLE);
                 row.setManaged(0);
                 subnetDao.insert(row);
                 adopted++;
             } else {
-                existing.setCredentialId(credentialId);
+                existing.setCredentialId(resolveOwnerCredentialId(existing.getCredentialId(), credentialId, "子网", live.getSubnetId()));
                 if ("gcp".equalsIgnoreCase(cred.getProviderCode())) {
                     existing.setZoneId("");
                 } else if (!isBlank(live.getZoneId())) {
@@ -308,7 +331,9 @@ public class NetworkService {
                     existing.setCidrBlock(live.getCidrBlock());
                 }
                 existing.setAvailableIpCount(live.getAvailableIpCount());
-                existing.setStatus("Available");
+                if (!NetworkResourceStatus.isInFlight(existing.getStatus())) {
+                    existing.setStatus(NetworkResourceStatus.AVAILABLE);
+                }
                 subnetDao.updateById(existing);
             }
             synced++;
@@ -337,36 +362,56 @@ public class NetworkService {
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String requestJson = toSafeJson(subnetCreateSummary(req));
 
-        return operationService.submit(
-                OperationAction.CREATE_SUBNET,
-                cred.getId(),
-                cred.getProviderCode(),
-                region,
-                null,
-                null,
-                requestJson,
-                clientKey,
-                op -> {
-                    String cloudSubnetId = provider.createSubnet(cred, region, persistedZone, vpcId,
-                            req.getName().trim(), req.getCidrBlock().trim());
-                    CloudSubnet entity = new CloudSubnet();
-                    entity.setCredentialId(cred.getId());
-                    entity.setProviderCode(cred.getProviderCode());
-                    entity.setRegionId(region);
-                    entity.setZoneId(persistedZone);
-                    entity.setVpcId(vpcId);
-                    entity.setSubnetId(cloudSubnetId);
-                    entity.setSubnetName(req.getName().trim());
-                    entity.setCidrBlock(req.getCidrBlock().trim());
-                    entity.setStatus("Pending");
-                    entity.setManaged(1);
-                    subnetDao.insert(entity);
+        final AtomicReference<String> createdSubnetId = new AtomicReference<String>();
+        try {
+            return operationService.submit(
+                    OperationAction.CREATE_SUBNET,
+                    cred.getId(),
+                    cred.getProviderCode(),
+                    region,
+                    null,
+                    null,
+                    requestJson,
+                    clientKey,
+                    op -> {
+                        String cloudSubnetId = provider.createSubnet(cred, region, persistedZone, vpcId,
+                                req.getName().trim(), req.getCidrBlock().trim());
+                        createdSubnetId.set(cloudSubnetId);
+                        CloudSubnet entity = new CloudSubnet();
+                        entity.setCredentialId(cred.getId());
+                        entity.setProviderCode(cred.getProviderCode());
+                        entity.setRegionId(region);
+                        entity.setZoneId(persistedZone);
+                        entity.setVpcId(vpcId);
+                        entity.setSubnetId(cloudSubnetId);
+                        entity.setSubnetName(req.getName().trim());
+                        entity.setCidrBlock(req.getCidrBlock().trim());
+                        entity.setStatus(NetworkResourceStatus.PENDING);
+                        entity.setManaged(1);
+                        subnetDao.insert(entity);
 
-                    Map<String, Object> res = new LinkedHashMap<String, Object>();
-                    res.put("id", entity.getId());
-                    res.put("subnetId", cloudSubnetId);
-                    return new OperationService.SyncOutcome(cloudSubnetId, null, null, null, toSafeJson(res));
-                });
+                        Map<String, Object> res = new LinkedHashMap<String, Object>();
+                        res.put("id", entity.getId());
+                        res.put("subnetId", cloudSubnetId);
+                        return new OperationService.SyncOutcome(cloudSubnetId, null, null, null, toSafeJson(res));
+                    });
+        } catch (RuntimeException ex) {
+            // 行已落库但操作最终失败：标记为 Failed，避免对外报告一个可能并不存在的可用资源
+            markSubnetCreateFailed(cred.getProviderCode(), region, createdSubnetId.get());
+            throw ex;
+        }
+    }
+
+    private void markSubnetCreateFailed(String providerCode, String regionId, String subnetId) {
+        if (subnetId == null) {
+            // 厂商创建即失败：不会落库行，无需标记
+            return;
+        }
+        CloudSubnet row = subnetDao.selectByCloudId(providerCode, regionId, subnetId);
+        if (row != null) {
+            subnetDao.updateStatus(row.getId(), NetworkResourceStatus.FAILED);
+            log.warn("子网创建操作失败，资源行标记为 Failed: subnetId={}, rowId={}", subnetId, row.getId());
+        }
     }
 
     public OperationVO deleteSubnet(Long id, String clientKey) {
@@ -401,7 +446,7 @@ public class NetworkService {
                 clientKey,
                 op -> {
                     provider.deleteSubnet(cred, subnet.getRegionId(), subnet.getSubnetId());
-                    subnetDao.updateStatus(subnet.getId(), "Deleting");
+                    subnetDao.updateStatus(subnet.getId(), NetworkResourceStatus.DELETING);
                     return OperationService.SyncOutcome.single(subnet.getSubnetId());
                 });
     }
@@ -431,6 +476,31 @@ public class NetworkService {
             }
         }
         return byId;
+    }
+
+    /**
+     * 资源归属保护：cloud_vpc / cloud_subnet 的唯一键不含 credential_id，一行只能有一个归属。
+     * 因此已归属其它凭证的行不允许被本次同步改写归属（否则原凭证的列表会凭空变空，
+     * 且另一个凭证可以删除原凭证创建的资源）；本次同步只刷新名称、CIDR、状态等属性。
+     *
+     * @param ownerCredentialId 行当前归属的凭证
+     * @param syncingCredentialId 本次同步使用的凭证
+     * @return 该行应当保留的归属凭证
+     */
+    private Long resolveOwnerCredentialId(Long ownerCredentialId,
+                                          Long syncingCredentialId,
+                                          String resourceType,
+                                          String resourceId) {
+        if (ownerCredentialId == null) {
+            // 无归属的历史行由本次同步的凭证接管
+            return syncingCredentialId;
+        }
+        if (!ownerCredentialId.equals(syncingCredentialId)) {
+            log.warn("跳过跨凭证资源归属改写: type={}, id={}, 行归属凭证={}, 本次同步凭证={}",
+                    resourceType, resourceId, ownerCredentialId, syncingCredentialId);
+            return ownerCredentialId;
+        }
+        return syncingCredentialId;
     }
 
     private static void validateCidr(String cidr) {
