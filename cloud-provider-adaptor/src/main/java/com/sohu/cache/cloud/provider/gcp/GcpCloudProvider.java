@@ -21,6 +21,8 @@ import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.security.HmacSigner;
 import com.sohu.cache.cloud.vm.SshKeyPairService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -47,6 +49,7 @@ import java.util.UUID;
 public class GcpCloudProvider implements CloudProvider {
 
     public static final String CODE = "gcp";
+    private static final Logger log = LoggerFactory.getLogger(GcpCloudProvider.class);
     private static final int MAX_PAGES = 20;
 
     private final GcpClientFactory clientFactory;
@@ -281,20 +284,20 @@ public class GcpCloudProvider implements CloudProvider {
             List<String> sshCidrs = cleanCidrs(spec.getSshCidrs());
             if (!sshCidrs.isEmpty()) {
                 ensureFirewallRule(client,
-                        GcpModelMapper.sanitizeRfc1035Name(sgTag + "-" + vpcHash + "-ssh", "cpa-ssh"),
+                        GcpModelMapper.buildFirewallRuleName(sgTag, vpcHash, "ssh"),
                         networkSelfLink, sgTag, "tcp", Collections.singletonList("22"), sshCidrs,
                         "CacheCloud SSH ingress");
             }
             List<String> redisCidrs = cleanCidrs(spec.getRedisCidrs());
             if (!redisCidrs.isEmpty()) {
                 ensureFirewallRule(client,
-                        GcpModelMapper.sanitizeRfc1035Name(sgTag + "-" + vpcHash + "-redis", "cpa-redis"),
+                        GcpModelMapper.buildFirewallRuleName(sgTag, vpcHash, "redis"),
                         networkSelfLink, sgTag, "tcp", Collections.singletonList("6379-65535"), redisCidrs,
                         "CacheCloud Redis ingress");
             }
             if (!isBlank(spec.getIntraCidr())) {
                 ensureFirewallRule(client,
-                        GcpModelMapper.sanitizeRfc1035Name(sgTag + "-" + vpcHash + "-intra", "cpa-intra"),
+                        GcpModelMapper.buildFirewallRuleName(sgTag, vpcHash, "intra"),
                         networkSelfLink, sgTag, "all", null, Collections.singletonList(spec.getIntraCidr().trim()),
                         "CacheCloud Intra-Subnet ingress");
             }
@@ -315,26 +318,27 @@ public class GcpCloudProvider implements CloudProvider {
     }
 
     // ---- 云主机生命周期 ----
-
     @Override
     public List<VmInstance> listInstances(CloudCredential credential, String regionId, VmFilter filter) {
         GcpComputeClient client = clientFactory.computeClient(credential);
-        Map<String, List<JsonNode>> agg = client.getAggregatedItems(
-                "/projects/" + GcpComputeClient.urlEncode(client.getProjectId()) + "/aggregated/instances",
-                "instances", MAX_PAGES);
-
         String targetRegion = isBlank(regionId) ? null : regionId.trim();
         String targetZone = (filter == null || isBlank(filter.getZoneId())) ? null : filter.getZoneId().trim();
         String targetVpc = (filter == null || isBlank(filter.getVpcId())) ? null : filter.getVpcId().trim();
         String targetSubnet = (filter == null || isBlank(filter.getSubnetId())) ? null : filter.getSubnetId().trim();
         String targetRole = (filter == null || isBlank(filter.getPlacementRole()))
-                ? null : filter.getPlacementRole().trim().toUpperCase(Locale.ROOT);
+                ? null
+                : filter.getPlacementRole().trim().toUpperCase(Locale.ROOT);
         Set<String> idSet = (filter == null || filter.getInstanceIds() == null || filter.getInstanceIds().isEmpty())
                 ? Collections.<String>emptySet()
                 : new HashSet<String>(filter.getInstanceIds());
         Set<String> ipSet = (filter == null || filter.getPrivateIps() == null || filter.getPrivateIps().isEmpty())
                 ? Collections.<String>emptySet()
                 : new HashSet<String>(filter.getPrivateIps());
+
+        // 服务端过滤：轮询每 10 秒就会拉一次全量 aggregated/instances，能下推到 API 的条件必须下推
+        String basePath = "/projects/" + GcpComputeClient.urlEncode(client.getProjectId()) + "/aggregated/instances";
+        String filterClause = buildInstanceFilterClause(filter, targetRole);
+        Map<String, List<JsonNode>> agg = queryAggregatedInstances(client, basePath, filterClause);
 
         List<VmInstance> result = new ArrayList<VmInstance>();
         for (Map.Entry<String, List<JsonNode>> entry : agg.entrySet()) {
@@ -369,6 +373,90 @@ public class GcpCloudProvider implements CloudProvider {
             }
         }
         return result;
+    }
+
+    /**
+     * 构造 aggregated/instances 的服务端过滤表达式（只使用 GCE 确定支持的字段：name / labels.*）
+     */
+    static String buildInstanceFilterClause(VmFilter filter, String targetRole) {
+        List<String> clauses = new ArrayList<String>();
+        if (filter != null && filter.getInstanceIds() != null && !filter.getInstanceIds().isEmpty()) {
+            List<String> nameClauses = new ArrayList<String>();
+            for (String rawId : filter.getInstanceIds()) {
+                if (isBlank(rawId)) {
+                    continue;
+                }
+                String trimmed = rawId.trim();
+                int slash = trimmed.lastIndexOf('/');
+                String name = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+                nameClauses.add("(name eq \"" + name + "\")");
+            }
+            if (!nameClauses.isEmpty()) {
+                clauses.add("(" + joinWithOr(nameClauses) + ")");
+            }
+        }
+        if (!isBlank(targetRole)) {
+            // 标签值大小写不敏感（客户端过滤也是），服务端过滤按两种大小写同时匹配，避免漏掉大写标签的实例
+            String lowerRole = targetRole.toLowerCase(Locale.ROOT);
+            String upperRole = targetRole.toUpperCase(Locale.ROOT);
+            if (lowerRole.equals(upperRole)) {
+                clauses.add("(labels.cpa-role eq \"" + lowerRole + "\")");
+            } else {
+                clauses.add("((labels.cpa-role eq \"" + lowerRole + "\") OR (labels.cpa-role eq \"" + upperRole + "\"))");
+            }
+        }
+        if (clauses.isEmpty()) {
+            return null;
+        }
+        return joinWithAnd(clauses);
+    }
+
+    /**
+     * 带服务端过滤拉取 aggregated/instances；过滤表达式被 API 拒绝时回退为全量拉取 + 客户端过滤
+     */
+    private Map<String, List<JsonNode>> queryAggregatedInstances(GcpComputeClient client,
+                                                                  String basePath,
+                                                                  String filterClause) {
+        if (isBlank(filterClause)) {
+            return client.getAggregatedItems(basePath, "instances", MAX_PAGES);
+        }
+        String path = basePath + "?filter=" + GcpComputeClient.urlEncode(filterClause);
+        try {
+            return client.getAggregatedItems(path, "instances", MAX_PAGES);
+        } catch (ProviderException ex) {
+            if (!isInvalidFilterError(ex)) {
+                throw ex;
+            }
+            log.warn("GCP aggregated/instances 服务端过滤被拒绝({})，回退为全量拉取后客户端过滤", ex.getProviderErrorCode());
+            return client.getAggregatedItems(basePath, "instances", MAX_PAGES);
+        }
+    }
+
+    private static boolean isInvalidFilterError(ProviderException ex) {
+        return GcpComputeClient.matchesErrorCode(ex.getProviderErrorCode(),
+                "INVALID_ARGUMENT", "HTTP_400", "invalid");
+    }
+
+    private static String joinWithOr(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (sb.length() > 0) {
+                sb.append(" OR ");
+            }
+            sb.append(part);
+        }
+        return sb.toString();
+    }
+
+    private static String joinWithAnd(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (sb.length() > 0) {
+                sb.append(" AND ");
+            }
+            sb.append(part);
+        }
+        return sb.toString();
     }
 
     @Override
@@ -466,7 +554,7 @@ public class GcpCloudProvider implements CloudProvider {
                     + "/zones/" + GcpComputeClient.urlEncode(zn.zone)
                     + "/instances/" + GcpComputeClient.urlEncode(zn.name));
         } catch (ProviderException ex) {
-            if ("notFound".equalsIgnoreCase(ex.getProviderErrorCode()) || "HTTP_404".equalsIgnoreCase(ex.getProviderErrorCode())) {
+            if (GcpComputeClient.matchesErrorCode(ex.getProviderErrorCode(), "notFound", "HTTP_404")) {
                 return;
             }
             throw ex;
@@ -614,7 +702,7 @@ public class GcpCloudProvider implements CloudProvider {
         try {
             client.post("/projects/" + proj + "/global/firewalls", body);
         } catch (ProviderException ex) {
-            if ("alreadyExists".equalsIgnoreCase(ex.getProviderErrorCode()) || "HTTP_409".equalsIgnoreCase(ex.getProviderErrorCode())) {
+            if (GcpComputeClient.matchesErrorCode(ex.getProviderErrorCode(), "alreadyExists", "HTTP_409")) {
                 // 并发创建竞态 -> 先拉取既有规则并合并 sourceRanges，避免覆盖其他子网 CIDR
                 JsonNode raced = client.getOrNull(fwPath);
                 Set<String> mergedRanges = new LinkedHashSet<String>();

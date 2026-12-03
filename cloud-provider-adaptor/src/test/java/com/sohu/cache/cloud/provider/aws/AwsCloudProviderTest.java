@@ -434,6 +434,151 @@ public class AwsCloudProviderTest {
                 });
     }
 
+    @Test
+    public void usesAmiRootDeviceNameForRootBlockDeviceMapping() {
+        when(ec2Client.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(DescribeImagesResponse.builder().images(Collections.singletonList(
+                        software.amazon.awssdk.services.ec2.model.Image.builder()
+                                .imageId("ami-123").rootDeviceName("/dev/xvda").build())).build());
+        when(ec2Client.runInstances(any(RunInstancesRequest.class)))
+                .thenReturn(RunInstancesResponse.builder().instances(Collections.singletonList(
+                        Instance.builder().instanceId("i-aws-root").build())).build());
+
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("us-east-1");
+        req.setInstanceType("m6i.large");
+        req.setImageId("ami-123");
+        req.setCount(1);
+        req.setSystemDiskGb(50);
+        req.setOsType("ubuntu");
+
+        provider.runInstances(cred, req, "cpa-op-root-dev");
+
+        ArgumentCaptor<RunInstancesRequest> cap = ArgumentCaptor.forClass(RunInstancesRequest.class);
+        verify(ec2Client).runInstances(cap.capture());
+        assertThat(cap.getValue().blockDeviceMappings().get(0).deviceName()).isEqualTo("/dev/xvda");
+    }
+
+    @Test
+    public void fallsBackToDefaultRootDeviceNameWhenAmiReportsNone() {
+        when(ec2Client.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(DescribeImagesResponse.builder().images(Collections.singletonList(
+                        software.amazon.awssdk.services.ec2.model.Image.builder()
+                                .imageId("ami-123").build())).build());
+        when(ec2Client.runInstances(any(RunInstancesRequest.class)))
+                .thenReturn(RunInstancesResponse.builder().instances(Collections.singletonList(
+                        Instance.builder().instanceId("i-aws-root").build())).build());
+
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("us-east-1");
+        req.setInstanceType("m6i.large");
+        req.setImageId("ami-123");
+        req.setCount(1);
+        req.setSystemDiskGb(50);
+
+        provider.runInstances(cred, req, "cpa-op-root-fallback");
+
+        ArgumentCaptor<RunInstancesRequest> cap = ArgumentCaptor.forClass(RunInstancesRequest.class);
+        verify(ec2Client).runInstances(cap.capture());
+        assertThat(cap.getValue().blockDeviceMappings().get(0).deviceName()).isEqualTo("/dev/sda1");
+    }
+
+    @Test
+    public void listsImagesFollowingNextTokenUntilExhausted() {
+        when(ec2Client.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(DescribeImagesResponse.builder().nextToken("img-tok-2").images(Collections.singletonList(
+                        software.amazon.awssdk.services.ec2.model.Image.builder()
+                                .imageId("ami-page1").name("ubuntu-a").build())).build())
+                .thenReturn(DescribeImagesResponse.builder().images(Collections.singletonList(
+                        software.amazon.awssdk.services.ec2.model.Image.builder()
+                                .imageId("ami-page2").name("ubuntu-b").build())).build());
+
+        List<Image> imgs = provider.listImages(cred, "us-east-1", null);
+        assertThat(imgs).extracting(Image::getImageId).containsExactly("ami-page1", "ami-page2");
+        verify(ec2Client, times(2)).describeImages(any(DescribeImagesRequest.class));
+    }
+
+    @Test
+    public void listsVpcsAndSubnetsFollowingNextTokenUntilExhausted() {
+        when(ec2Client.describeVpcs(any(DescribeVpcsRequest.class)))
+                .thenReturn(DescribeVpcsResponse.builder().nextToken("vpc-tok-2").vpcs(Collections.singletonList(
+                        Vpc.builder().vpcId("vpc-page1").cidrBlock("10.0.0.0/16").build())).build())
+                .thenReturn(DescribeVpcsResponse.builder().vpcs(Collections.singletonList(
+                        Vpc.builder().vpcId("vpc-page2").cidrBlock("10.1.0.0/16").build())).build());
+        assertThat(provider.listVpcs(cred, "us-east-1", null)).extracting("vpcId")
+                .containsExactly("vpc-page1", "vpc-page2");
+        verify(ec2Client, times(2)).describeVpcs(any(DescribeVpcsRequest.class));
+
+        when(ec2Client.describeSubnets(any(DescribeSubnetsRequest.class)))
+                .thenReturn(DescribeSubnetsResponse.builder().nextToken("sub-tok-2").subnets(Collections.singletonList(
+                        Subnet.builder().subnetId("subnet-page1").vpcId("vpc-page1").build())).build())
+                .thenReturn(DescribeSubnetsResponse.builder().subnets(Collections.singletonList(
+                        Subnet.builder().subnetId("subnet-page2").vpcId("vpc-page1").build())).build());
+        assertThat(provider.listSubnets(cred, "us-east-1", "vpc-page1", null)).extracting("subnetId")
+                .containsExactly("subnet-page1", "subnet-page2");
+        verify(ec2Client, times(2)).describeSubnets(any(DescribeSubnetsRequest.class));
+    }
+
+    @Test
+    public void queriesInstanceIdsAndPrivateIpsWithSeparateFilters() {
+        List<String> ids = new ArrayList<String>(120);
+        List<String> ips = new ArrayList<String>(120);
+        for (int i = 0; i < 120; i++) {
+            ids.add("i-union-" + i);
+            ips.add("192.0.2." + (i + 1));
+        }
+        when(ec2Client.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-union-id").state(InstanceState.builder().name("running").build()).build())
+                        .build()).build())
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-union-id2").state(InstanceState.builder().name("running").build()).build())
+                        .build()).build())
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-union-ip").state(InstanceState.builder().name("running").build()).build())
+                        .build()).build())
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-union-ip2").state(InstanceState.builder().name("running").build()).build())
+                        .build()).build());
+
+        VmFilter filter = new VmFilter();
+        filter.setInstanceIds(ids);
+        filter.setPrivateIps(ips);
+        List<VmInstance> result = provider.listInstances(cred, "us-east-1", filter);
+        assertThat(result).extracting(VmInstance::getInstanceId)
+                .containsExactly("i-union-id", "i-union-id2", "i-union-ip", "i-union-ip2");
+
+        ArgumentCaptor<DescribeInstancesRequest> descCap = ArgumentCaptor.forClass(DescribeInstancesRequest.class);
+        verify(ec2Client, times(4)).describeInstances(descCap.capture());
+        for (DescribeInstancesRequest sent : descCap.getAllValues()) {
+            boolean hasIdFilter = sent.filters().stream().anyMatch(f -> "instance-id".equals(f.name()));
+            boolean hasIpFilter = sent.filters().stream().anyMatch(f -> "private-ip-address".equals(f.name()));
+            assertThat(hasIdFilter && hasIpFilter).isFalse();
+        }
+    }
+
+    @Test
+    public void warnsWhenInstanceListPageCapIsReached() {
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(AwsCloudProvider.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            when(ec2Client.describeInstances(any(DescribeInstancesRequest.class)))
+                    .thenReturn(DescribeInstancesResponse.builder().nextToken("always-more")
+                            .reservations(Reservation.builder().instances(Instance.builder()
+                                    .instanceId("i-cap").state(InstanceState.builder().name("running").build()).build())
+                                    .build()).build());
+            provider.listInstances(cred, "us-east-1", null);
+            assertThat(appender.list).anyMatch(e -> e.getLevel().toString().equals("WARN")
+                    && e.getFormattedMessage().contains("DescribeInstances"));
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
     private static Ec2Exception ec2Exception(String code, String msg, int statusCode) {
         return (Ec2Exception) Ec2Exception.builder()
                 .statusCode(statusCode)

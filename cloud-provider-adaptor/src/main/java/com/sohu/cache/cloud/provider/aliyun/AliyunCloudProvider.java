@@ -56,6 +56,7 @@ import com.aliyun.vpc20160428.models.DescribeVpcsResponseBody;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.common.CpaException;
+import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.provider.CallerIdentity;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.ProviderException;
@@ -74,6 +75,7 @@ import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.vm.SshKeyPairService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.security.MessageDigest;
@@ -104,7 +106,12 @@ public class AliyunCloudProvider implements CloudProvider {
     private static final int INSTANCE_TYPE_BATCH_SIZE = 100;
     private static final int INSTANCE_FILTER_BATCH_SIZE = 100;
     private static final int MAX_SPEC_PAGES = 20;
-    private static final int MAX_IMAGE_PAGES = 5;
+    /** 镜像目录默认分页上限（单页 100 条） */
+    private static final int MAX_IMAGE_PAGES = 20;
+    /** 镜像目录单页条数 */
+    private static final int IMAGE_PAGE_SIZE = 100;
+    /** 安全组 / 密钥对查找单页条数 */
+    private static final int LOOKUP_PAGE_SIZE = 50;
     private static final int MAX_LIST_PAGES = 50;
     private static final int DEFAULT_PUBLIC_BANDWIDTH_MBPS = 5;
 
@@ -131,9 +138,17 @@ public class AliyunCloudProvider implements CloudProvider {
     private final AliyunClientFactory clientFactory;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final SecureRandom secureRandom = new SecureRandom();
+    /** 镜像目录分页上限（可配置，达到上限时告警而不是静默截断） */
+    private final int maxImagePages;
 
+    @Autowired
     public AliyunCloudProvider(AliyunClientFactory clientFactory) {
+        this(clientFactory, MAX_IMAGE_PAGES);
+    }
+
+    AliyunCloudProvider(AliyunClientFactory clientFactory, int maxImagePages) {
         this.clientFactory = clientFactory;
+        this.maxImagePages = maxImagePages > 0 ? maxImagePages : MAX_IMAGE_PAGES;
     }
 
     @Override
@@ -257,20 +272,24 @@ public class AliyunCloudProvider implements CloudProvider {
             com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
             List<Image> result = new ArrayList<Image>();
             String filterOs = isBlank(osType) ? null : osType.trim().toLowerCase(Locale.ROOT);
-            for (int page = 1; page <= MAX_IMAGE_PAGES; page++) {
+            // 阿里云 DescribeImages 的 OSType 只接受 linux / windows：归一化词表里的 windows 直传，其余（含 ubuntu/centos/rocky/debian/alinux）统一按 linux 查询
+            String apiOsType = "windows".equals(filterOs) ? "windows" : "linux";
+            boolean hitCap = true;
+            for (int page = 1; page <= maxImagePages; page++) {
                 DescribeImagesRequest req = new DescribeImagesRequest()
                         .setRegionId(regionId)
                         .setImageOwnerAlias("system")
-                        .setOSType("linux")
+                        .setOSType(apiOsType)
                         .setStatus("Available")
                         .setPageNumber(page)
-                        .setPageSize(100);
+                        .setPageSize(IMAGE_PAGE_SIZE);
                 DescribeImagesResponse resp = ecs.describeImages(req);
                 List<DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage> rows =
                         (resp != null && resp.getBody() != null && resp.getBody().getImages() != null)
                                 ? resp.getBody().getImages().getImage()
                                 : null;
                 if (rows == null || rows.isEmpty()) {
+                    hitCap = false;
                     break;
                 }
                 for (DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage row : rows) {
@@ -282,9 +301,13 @@ public class AliyunCloudProvider implements CloudProvider {
                         result.add(img);
                     }
                 }
-                if (rows.size() < 100) {
+                if (rows.size() < IMAGE_PAGE_SIZE) {
+                    hitCap = false;
                     break;
                 }
+            }
+            if (hitCap) {
+                log.warn("阿里云 DescribeImages 分页达到上限({} 页)，镜像目录可能被截断", maxImagePages);
             }
             return result;
         });
@@ -298,6 +321,7 @@ public class AliyunCloudProvider implements CloudProvider {
             com.aliyun.vpc20160428.Client vpcClient = clientFactory.vpcClient(credential, regionId);
             List<Vpc> result = new ArrayList<Vpc>();
             String joinedIds = (vpcIds == null || vpcIds.isEmpty()) ? null : joinNonBlank(vpcIds);
+            boolean hitCap = true;
             for (int page = 1; page <= MAX_LIST_PAGES; page++) {
                 DescribeVpcsRequest req = new DescribeVpcsRequest()
                         .setRegionId(regionId)
@@ -312,6 +336,7 @@ public class AliyunCloudProvider implements CloudProvider {
                                 ? resp.getBody().getVpcs().getVpc()
                                 : null;
                 if (rows == null || rows.isEmpty()) {
+                    hitCap = false;
                     break;
                 }
                 for (DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcsVpc row : rows) {
@@ -321,8 +346,12 @@ public class AliyunCloudProvider implements CloudProvider {
                     }
                 }
                 if (rows.size() < 50) {
+                    hitCap = false;
                     break;
                 }
+            }
+            if (hitCap) {
+                log.warn("阿里云 DescribeVpcs 分页达到上限({} 页)，VPC 列表可能被截断", MAX_LIST_PAGES);
             }
             return result;
         });
@@ -357,6 +386,7 @@ public class AliyunCloudProvider implements CloudProvider {
         return invoke(() -> {
             com.aliyun.vpc20160428.Client vpcClient = clientFactory.vpcClient(credential, regionId);
             List<Subnet> result = new ArrayList<Subnet>();
+            boolean hitCap = true;
             for (int page = 1; page <= MAX_LIST_PAGES; page++) {
                 DescribeVSwitchesRequest req = new DescribeVSwitchesRequest()
                         .setRegionId(regionId)
@@ -374,6 +404,7 @@ public class AliyunCloudProvider implements CloudProvider {
                                 ? resp.getBody().getVSwitches().getVSwitch()
                                 : null;
                 if (rows == null || rows.isEmpty()) {
+                    hitCap = false;
                     break;
                 }
                 for (DescribeVSwitchesResponseBody.DescribeVSwitchesResponseBodyVSwitchesVSwitch row : rows) {
@@ -383,8 +414,12 @@ public class AliyunCloudProvider implements CloudProvider {
                     }
                 }
                 if (rows.size() < 50) {
+                    hitCap = false;
                     break;
                 }
+            }
+            if (hitCap) {
+                log.warn("阿里云 DescribeVSwitches 分页达到上限({} 页)，子网列表可能被截断", MAX_LIST_PAGES);
             }
             return result;
         });
@@ -415,11 +450,15 @@ public class AliyunCloudProvider implements CloudProvider {
 
     @Override
     public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, SecurityGroupSpec spec) {
+        // 安全组按 VPC 维度隔离：缺少 vpcId 时无法限定查找范围，可能误用其它 VPC 的同名安全组，直接拒绝
+        if (isBlank(vpcId)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "阿里云安全组必须指定 vpcId");
+        }
         return invoke(() -> {
             com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
             String sgName = (spec == null || isBlank(spec.getName())) ? "cachecloud-redis-sg" : spec.getName().trim();
 
-            String sgId = findSecurityGroupByName(ecs, regionId, vpcId, sgName);
+            String sgId = findSecurityGroupByName(ecs, regionId, vpcId.trim(), sgName);
             if (isBlank(sgId)) {
                 CreateSecurityGroupResponse created = ecs.createSecurityGroup(new CreateSecurityGroupRequest()
                         .setRegionId(regionId)
@@ -454,6 +493,9 @@ public class AliyunCloudProvider implements CloudProvider {
 
     @Override
     public SshKeyPairRef ensureSshKeyPair(CloudCredential credential, String regionId, String keyPairName, String publicKeyBody) {
+        if (isBlank(keyPairName) || isBlank(publicKeyBody)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "阿里云 SSH 密钥对名称与公钥内容不能为空");
+        }
         return invoke(() -> {
             com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
             String trimmedName = keyPairName.trim();
@@ -491,33 +533,26 @@ public class AliyunCloudProvider implements CloudProvider {
     public List<VmInstance> listInstances(CloudCredential credential, String regionId, VmFilter filter) {
         return invoke(() -> {
             com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
-            List<String> instanceIdChunks = filter == null || filter.getInstanceIds() == null
+            List<String> instanceIds = filter == null || filter.getInstanceIds() == null
                     ? Collections.<String>emptyList()
                     : new ArrayList<String>(filter.getInstanceIds());
-            List<String> ipChunks = filter == null || filter.getPrivateIps() == null
+            List<String> privateIps = filter == null || filter.getPrivateIps() == null
                     ? Collections.<String>emptyList()
                     : new ArrayList<String>(filter.getPrivateIps());
 
-            // 阿里云 DescribeInstances 对 InstanceIds / PrivateIpAddresses 单次最多接受 100 个，超限时分批查询并按 instanceId 去重合并
-            if (instanceIdChunks.size() > INSTANCE_FILTER_BATCH_SIZE) {
-                Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
-                for (int i = 0; i < instanceIdChunks.size(); i += INSTANCE_FILTER_BATCH_SIZE) {
-                    List<String> subIds = instanceIdChunks.subList(i, Math.min(instanceIdChunks.size(), i + INSTANCE_FILTER_BATCH_SIZE));
-                    queryInstancesBatch(ecs, regionId, filter, subIds, ipChunks, merged);
-                }
-                return new ArrayList<VmInstance>(merged.values());
-            }
-            if (ipChunks.size() > INSTANCE_FILTER_BATCH_SIZE) {
-                Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
-                for (int i = 0; i < ipChunks.size(); i += INSTANCE_FILTER_BATCH_SIZE) {
-                    List<String> subIps = ipChunks.subList(i, Math.min(ipChunks.size(), i + INSTANCE_FILTER_BATCH_SIZE));
-                    queryInstancesBatch(ecs, regionId, filter, instanceIdChunks, subIps, merged);
-                }
-                return new ArrayList<VmInstance>(merged.values());
-            }
-
+            // 阿里云 DescribeInstances 对 InstanceIds / PrivateIpAddresses 单次最多接受 100 个：
+            // 两个维度各自独立分批（每次请求只带一个维度），避免把未分批的兄弟维度一起塞进请求导致超限被拒
             Map<String, VmInstance> merged = new LinkedHashMap<String, VmInstance>();
-            queryInstancesBatch(ecs, regionId, filter, instanceIdChunks, ipChunks, merged);
+            if (instanceIds.isEmpty() && privateIps.isEmpty()) {
+                queryInstancesBatch(ecs, regionId, filter, null, null, merged);
+            } else {
+                for (List<String> idChunk : chunkList(instanceIds, INSTANCE_FILTER_BATCH_SIZE)) {
+                    queryInstancesBatch(ecs, regionId, filter, idChunk, null, merged);
+                }
+                for (List<String> ipChunk : chunkList(privateIps, INSTANCE_FILTER_BATCH_SIZE)) {
+                    queryInstancesBatch(ecs, regionId, filter, null, ipChunk, merged);
+                }
+            }
             return new ArrayList<VmInstance>(merged.values());
         });
     }
@@ -531,6 +566,7 @@ public class AliyunCloudProvider implements CloudProvider {
         String roleFilter = (filter == null || isBlank(filter.getPlacementRole()))
                 ? null
                 : filter.getPlacementRole().trim().toUpperCase(Locale.ROOT);
+        boolean hitCap = true;
         for (int page = 1; page <= MAX_LIST_PAGES; page++) {
             DescribeInstancesRequest req = new DescribeInstancesRequest()
                     .setRegionId(regionId)
@@ -559,6 +595,7 @@ public class AliyunCloudProvider implements CloudProvider {
                             ? resp.getBody().getInstances().getInstance()
                             : null;
             if (rows == null || rows.isEmpty()) {
+                hitCap = false;
                 break;
             }
             for (DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance row : rows) {
@@ -569,8 +606,12 @@ public class AliyunCloudProvider implements CloudProvider {
                 }
             }
             if (rows.size() < 100) {
+                hitCap = false;
                 break;
             }
+        }
+        if (hitCap) {
+            log.warn("阿里云 DescribeInstances 分页达到上限({} 页)，实例列表可能被截断", MAX_LIST_PAGES);
         }
     }
 
@@ -801,22 +842,33 @@ public class AliyunCloudProvider implements CloudProvider {
                                            String regionId,
                                            String vpcId,
                                            String sgName) throws Exception {
-        DescribeSecurityGroupsResponse resp = ecs.describeSecurityGroups(new DescribeSecurityGroupsRequest()
-                .setRegionId(regionId)
-                .setVpcId(vpcId)
-                .setSecurityGroupName(sgName)
-                .setPageSize(50));
-        if (resp == null || resp.getBody() == null
-                || resp.getBody().getSecurityGroups() == null
-                || resp.getBody().getSecurityGroups().getSecurityGroup() == null) {
-            return null;
-        }
-        for (DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup sg
-                : resp.getBody().getSecurityGroups().getSecurityGroup()) {
-            if (sg != null && sgName.equals(sg.getSecurityGroupName())) {
-                return sg.getSecurityGroupId();
+        // 安全组/密钥对均需扫描全部页面：只看第一页会「找不到」已存在的同名对象，进而创建重复资源
+        for (int page = 1; page <= MAX_LIST_PAGES; page++) {
+            DescribeSecurityGroupsRequest req = new DescribeSecurityGroupsRequest()
+                    .setRegionId(regionId)
+                    .setVpcId(vpcId)
+                    .setSecurityGroupName(sgName)
+                    .setPageNumber(page)
+                    .setPageSize(LOOKUP_PAGE_SIZE);
+            DescribeSecurityGroupsResponse resp = ecs.describeSecurityGroups(req);
+            List<DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup> rows =
+                    (resp != null && resp.getBody() != null && resp.getBody().getSecurityGroups() != null)
+                            ? resp.getBody().getSecurityGroups().getSecurityGroup()
+                            : null;
+            if (rows == null || rows.isEmpty()) {
+                return null;
+            }
+            for (DescribeSecurityGroupsResponseBody.DescribeSecurityGroupsResponseBodySecurityGroupsSecurityGroup sg
+                    : rows) {
+                if (sg != null && sgName.equals(sg.getSecurityGroupName())) {
+                    return sg.getSecurityGroupId();
+                }
+            }
+            if (rows.size() < LOOKUP_PAGE_SIZE) {
+                return null;
             }
         }
+        log.warn("阿里云 DescribeSecurityGroups 分页达到上限({} 页)，安全组 {} 的查找结果可能不完整", MAX_LIST_PAGES, sgName);
         return null;
     }
 
@@ -873,21 +925,30 @@ public class AliyunCloudProvider implements CloudProvider {
 
     private DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair findKeyPairByName(
             com.aliyun.ecs20140526.Client ecs, String regionId, String keyPairName) throws Exception {
-        DescribeKeyPairsResponse resp = ecs.describeKeyPairs(new DescribeKeyPairsRequest()
-                .setRegionId(regionId)
-                .setKeyPairName(keyPairName)
-                .setPageSize(50));
-        if (resp == null || resp.getBody() == null
-                || resp.getBody().getKeyPairs() == null
-                || resp.getBody().getKeyPairs().getKeyPair() == null) {
-            return null;
-        }
-        for (DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair kp
-                : resp.getBody().getKeyPairs().getKeyPair()) {
-            if (kp != null && keyPairName.equals(kp.getKeyPairName())) {
-                return kp;
+        for (int page = 1; page <= MAX_LIST_PAGES; page++) {
+            DescribeKeyPairsRequest req = new DescribeKeyPairsRequest()
+                    .setRegionId(regionId)
+                    .setKeyPairName(keyPairName)
+                    .setPageNumber(page)
+                    .setPageSize(LOOKUP_PAGE_SIZE);
+            DescribeKeyPairsResponse resp = ecs.describeKeyPairs(req);
+            List<DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair> rows =
+                    (resp != null && resp.getBody() != null && resp.getBody().getKeyPairs() != null)
+                            ? resp.getBody().getKeyPairs().getKeyPair()
+                            : null;
+            if (rows == null || rows.isEmpty()) {
+                return null;
+            }
+            for (DescribeKeyPairsResponseBody.DescribeKeyPairsResponseBodyKeyPairsKeyPair kp : rows) {
+                if (kp != null && keyPairName.equals(kp.getKeyPairName())) {
+                    return kp;
+                }
+            }
+            if (rows.size() < LOOKUP_PAGE_SIZE) {
+                return null;
             }
         }
+        log.warn("阿里云 DescribeKeyPairs 分页达到上限({} 页)，密钥对 {} 的查找结果可能不完整", MAX_LIST_PAGES, keyPairName);
         return null;
     }
 
@@ -947,6 +1008,17 @@ public class AliyunCloudProvider implements CloudProvider {
 
     private String toJsonArray(Collection<String> values) throws JsonProcessingException {
         return objectMapper.writeValueAsString(values);
+    }
+
+    private static List<List<String>> chunkList(List<String> items, int chunkSize) {
+        List<List<String>> chunks = new ArrayList<List<String>>();
+        if (items == null || items.isEmpty()) {
+            return chunks;
+        }
+        for (int i = 0; i < items.size(); i += chunkSize) {
+            chunks.add(new ArrayList<String>(items.subList(i, Math.min(items.size(), i + chunkSize))));
+        }
+        return chunks;
     }
 
     private static String joinNonBlank(Collection<String> values) {

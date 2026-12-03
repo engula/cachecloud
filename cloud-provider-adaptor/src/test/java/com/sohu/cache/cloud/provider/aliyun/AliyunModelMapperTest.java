@@ -130,6 +130,11 @@ public class AliyunModelMapperTest {
         assertThat(vpc.getVpcId()).isEqualTo("vpc-bp1");
         assertThat(vpc.isDefault()).isFalse();
 
+        // 无名 VPC 回退到 vpcId，避免 cloud_vpc.name 为空
+        Vpc unnamedVpc = AliyunModelMapper.toVpc(new DescribeVpcsResponseBody.DescribeVpcsResponseBodyVpcsVpc()
+                .setVpcId("vpc-unnamed").setCidrBlock("10.9.0.0/16").setStatus("Available"));
+        assertThat(unnamedVpc.getName()).isEqualTo("vpc-unnamed");
+
         Subnet sub = AliyunModelMapper.toSubnet(new DescribeVSwitchesResponseBody.DescribeVSwitchesResponseBodyVSwitchesVSwitch()
                 .setVSwitchId("vsw-bp1").setVpcId("vpc-bp1").setZoneId("cn-hangzhou-h")
                 .setVSwitchName("sub-h").setCidrBlock("10.0.1.0/24").setAvailableIpAddressCount(250L));

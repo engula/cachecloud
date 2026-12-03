@@ -33,6 +33,10 @@ public class RunVmRequest {
     private String placementRole;
     private String affinityGroup;
     private String osType;
+    /**
+     * 镜像根设备名（AWS 的 RootDeviceName）；为空时由云厂商实现自行解析
+     */
+    private String rootDeviceName;
     private List<Long> vmIds;
     private Map<String, String> tags;
 }

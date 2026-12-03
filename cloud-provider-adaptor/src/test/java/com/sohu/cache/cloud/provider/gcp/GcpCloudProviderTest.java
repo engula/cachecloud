@@ -31,9 +31,11 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.endsWith;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -205,7 +207,7 @@ public class GcpCloudProviderTest {
                 mapper.readTree("{\"name\":\"redis-ha-1\",\"zone\":\"zones/us-central1-a\",\"status\":\"RUNNING\","
                         + "\"networkInterfaces\":[{\"network\":\".../networks/prod-vpc\",\"subnetwork\":\".../subnetworks/sub-central\",\"networkIP\":\"10.128.0.11\"}],"
                         + "\"labels\":{\"cpa-role\":\"primary\"}}")));
-        when(computeClient.getAggregatedItems(eq("/projects/my-gcp-proj/aggregated/instances"), eq("instances"), anyInt()))
+        when(computeClient.getAggregatedItems(startsWith("/projects/my-gcp-proj/aggregated/instances"), eq("instances"), anyInt()))
                 .thenReturn(agg);
         VmFilter f = new VmFilter();
         f.setPlacementRole("PRIMARY");
@@ -223,6 +225,50 @@ public class GcpCloudProviderTest {
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/start", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/stop", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/reset", null);
+    }
+
+    @Test
+    public void pushesServerSideFilterIntoAggregatedInstancesQuery() throws Exception {
+        Map<String, List<JsonNode>> agg = Collections.singletonMap("zones/us-central1-a", Collections.singletonList(
+                mapper.readTree("{\"name\":\"redis-ha-1\",\"zone\":\"zones/us-central1-a\",\"status\":\"RUNNING\","
+                        + "\"networkInterfaces\":[{\"network\":\".../networks/prod-vpc\",\"subnetwork\":\".../subnetworks/sub-central\",\"networkIP\":\"10.128.0.11\"}],"
+                        + "\"labels\":{\"cpa-role\":\"primary\"}}")));
+        when(computeClient.getAggregatedItems(anyString(), eq("instances"), anyInt())).thenReturn(agg);
+
+        VmFilter f = new VmFilter();
+        f.setInstanceIds(Collections.singletonList("us-central1-a/redis-ha-1"));
+        f.setPlacementRole("PRIMARY");
+        List<VmInstance> listed = provider.listInstances(cred, "us-central1", f);
+        assertThat(listed).extracting(VmInstance::getInstanceId).containsExactly("us-central1-a/redis-ha-1");
+
+        ArgumentCaptor<String> pathCap = ArgumentCaptor.forClass(String.class);
+        verify(computeClient).getAggregatedItems(pathCap.capture(), eq("instances"), anyInt());
+        String decoded = java.net.URLDecoder.decode(pathCap.getValue(), "UTF-8");
+        assertThat(decoded).contains("filter=");
+        assertThat(decoded).contains("name eq \"redis-ha-1\"");
+        assertThat(decoded).contains("labels.cpa-role eq \"primary\"");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void usesDistinctFirewallRuleNamesForLongSecurityGroupName() throws Exception {
+        when(computeClient.getOrNull(anyString())).thenReturn(null);
+        SecurityGroupSpec spec = new SecurityGroupSpec(
+                "a-very-long-cachecloud-redis-security-group-name-that-gets-truncated-to-63-chars",
+                Collections.singletonList("10.0.0.1/32"),
+                Collections.singletonList("10.0.0.0/16"),
+                "10.128.0.0/20");
+        provider.ensureSecurityGroup(cred, "us-central1", "prod-vpc", spec);
+
+        ArgumentCaptor<Object> bodyCap = ArgumentCaptor.forClass(Object.class);
+        verify(computeClient, times(3)).post(eq("/projects/my-gcp-proj/global/firewalls"), bodyCap.capture());
+        java.util.Set<String> names = new java.util.HashSet<String>();
+        for (Object body : bodyCap.getAllValues()) {
+            String name = String.valueOf(((Map<String, Object>) body).get("name"));
+            assertThat(name).hasSizeLessThanOrEqualTo(63);
+            names.add(name);
+        }
+        assertThat(names).hasSize(3);
     }
 
     @Test
