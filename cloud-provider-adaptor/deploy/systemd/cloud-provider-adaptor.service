@@ -12,6 +12,10 @@ WorkingDirectory=/opt/cachecloud/adaptor
 # 敏感环境变量（CPA_CREDENTIAL_ENCRYPT_KEY、CPA_CLIENT_CACHECLOUD_WEB_SECRET、CPA_DB_PASSWORD 等）
 # 必须以 chmod 0600 / chown cachecloud:cachecloud 存放于独立环境文件，禁止写入命令行参数
 EnvironmentFile=/etc/cachecloud/cloud-provider-adaptor.env
+# 日志目录：logback 默认值是相对路径 logs，在 ProtectSystem=strict 下会解析为
+# /opt/cachecloud/adaptor/logs（不可写），因此这里显式指向 ReadWritePaths 白名单内的目录。
+# 环境文件里的同名变量优先级更高，仍可覆盖。
+Environment=CPA_LOG_DIR=/var/log/cachecloud-adaptor
 ExecStart=/usr/bin/java \
   -Xms256m -Xmx512m \
   -XX:+UseG1GC \
