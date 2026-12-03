@@ -1,10 +1,22 @@
 # Status — m7-gcp-provider (GCP Support)
 
 - **Branch:** `feat/cloud-provider-vm-hosts`
-- **Stage:** In Progress (Design Doc & Spec Written)
-- **Tasks:**
-  - [x] M7.0 Update design doc (§3.9b, §3.10, §3.16) and write M7 spec
-  - [ ] M7.1 Add `google-auth-library-oauth2-http`, config, `CredentialService`/`AssumeRoleTemplateService`, `SecretMaskingConverter`, `InstanceMetadataDetector` + tests
-  - [ ] M7.2 Implement `GcpClientFactory` & `GcpComputeClient` + tests
-  - [ ] M7.3 Implement `GcpModelMapper` & `GcpCloudProvider` + tests
-  - [ ] M7.4 Docs, full reactor build, live verification & independent Agent 2 code + security review
+- **Stage:** Complete & Independently Signed Off (M7.0–M7.4)
+- **Commits:** `9095e4b..HEAD`
+- **Unit Tests:** `JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64 mvn -pl cloud-provider-adaptor,cachecloud-web test` → **267/267 passed** (`cloud-provider-adaptor`: **224/224**, `cachecloud-web`: **43/43**)
+- **Live Verification:**
+  - `sql/1.1.sql` applied cleanly to MySQL (`access_key_secret TEXT`, `instance_id`/`resource_id VARCHAR(128)`)
+  - `GET /v1/providers` registers `['aliyun', 'aws', 'docker', 'gcp', 'mock']`
+  - Live 2048-bit RSA GCP SA JSON persisted encrypted in MySQL, returned masked, zero private-key logs
+  - Live GCP `ASSUME_ROLE` (`baseSource=RUNTIME`) credential + `gcloud` template generation verified
+  - Extended `local-loop.sh` (13 steps): exit 0
+- **Independent Agent 2 Review:**
+  - `SECURITY CHECKLIST: ✅ pass`
+  - `SPEC: ✅ compliant`
+  - `Ready: Yes`
+- **Completed Tasks:**
+  - [x] M7.0 Update design doc (§3.9b, §3.10, §3.16, §4.2) and write M7 spec
+  - [x] M7.1 Add `google-auth-library-oauth2-http:1.24.1`, `sql/1.1.sql`, config, `CredentialService`/`AssumeRoleTemplateService`, `SecretMaskingConverter`, `InstanceMetadataDetector` + tests
+  - [x] M7.2 Implement `GcpClientFactory` & `GcpComputeClient` + tests
+  - [x] M7.3 Implement `GcpModelMapper`, `GcpCloudProvider` & regional-subnet support in `VmService`/`LaunchRequestValidator`/`NetworkService` + tests
+  - [x] M7.4 Docs (`provider/gcp/package-readme.md` + updated readmes & `AGENTS.md`), live verification & independent Agent 2 Round-2 sign-off
