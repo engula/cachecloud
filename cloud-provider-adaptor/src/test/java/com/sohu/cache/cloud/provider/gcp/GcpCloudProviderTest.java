@@ -127,7 +127,7 @@ public class GcpCloudProviderTest {
         SecurityGroupSpec spec = new SecurityGroupSpec("cachecloud-redis-sg",
                 Collections.singletonList("10.0.0.1/32"),
                 Collections.singletonList("10.0.0.0/16"),
-                "10.128.0.0/20");
+                Collections.singletonList("10.128.0.0/20"));
         String sgTag = provider.ensureSecurityGroup(cred, "us-central1", "prod-vpc", spec);
         assertThat(sgTag).isEqualTo("cachecloud-redis-sg");
         verify(computeClient, times(2)).post(eq("/projects/my-gcp-proj/global/firewalls"), any());
@@ -143,6 +143,27 @@ public class GcpCloudProviderTest {
         assertThat(ref.getName()).isEqualTo("cachecloud-web");
         assertThat(ref.getFingerprint()).isNotBlank();
         assertThat(ref.isImported()).isFalse();
+    }
+
+    @Test
+    public void ensureSecurityGroupPutsEverySubnetCidrIntoIntraFirewallRule() throws Exception {
+        when(computeClient.getOrNull(endsWith("-intra"))).thenReturn(null);
+
+        SecurityGroupSpec spec = new SecurityGroupSpec("cachecloud-redis-sg",
+                Collections.<String>emptyList(),
+                Collections.<String>emptyList(),
+                Arrays.asList("10.0.1.0/24", "10.0.2.0/24"));
+
+        provider.ensureSecurityGroup(cred, "us-central1", "prod-vpc", spec);
+
+        ArgumentCaptor<Object> bodyCap = ArgumentCaptor.forClass(Object.class);
+        verify(computeClient).post(eq("/projects/my-gcp-proj/global/firewalls"), bodyCap.capture());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) bodyCap.getValue();
+        @SuppressWarnings("unchecked")
+        List<String> sourceRanges = (List<String>) body.get("sourceRanges");
+        // 防火墙规则的 sourceRanges 必须包含全部子网 CIDR
+        assertThat(sourceRanges).containsExactly("10.0.1.0/24", "10.0.2.0/24");
     }
 
     @Test
@@ -257,7 +278,7 @@ public class GcpCloudProviderTest {
                 "a-very-long-cachecloud-redis-security-group-name-that-gets-truncated-to-63-chars",
                 Collections.singletonList("10.0.0.1/32"),
                 Collections.singletonList("10.0.0.0/16"),
-                "10.128.0.0/20");
+                Collections.singletonList("10.128.0.0/20"));
         provider.ensureSecurityGroup(cred, "us-central1", "prod-vpc", spec);
 
         ArgumentCaptor<Object> bodyCap = ArgumentCaptor.forClass(Object.class);

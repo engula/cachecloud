@@ -223,7 +223,7 @@ public class AliyunCloudProviderTest {
                 "cachecloud-redis-sg",
                 Collections.singletonList("10.0.0.1/32"),
                 Collections.singletonList("10.0.0.1/32"),
-                "10.0.1.0/24");
+                Collections.singletonList("10.0.1.0/24"));
 
         String sgId = provider.ensureSecurityGroup(cred, "cn-hangzhou", "vpc-bp1", spec);
         assertThat(sgId).isEqualTo("sg-bp1");
@@ -233,6 +233,33 @@ public class AliyunCloudProviderTest {
         verify(ecsClient, times(2)).authorizeSecurityGroup(authCap.capture());
         assertThat(authCap.getAllValues()).extracting(AuthorizeSecurityGroupRequest::getPortRange)
                 .containsExactlyInAnyOrder("6379/65535", "-1/-1");
+    }
+
+    @Test
+    public void ensureSecurityGroupAuthorizesOneIntraRulePerSubnetCidr() throws Exception {
+        when(ecsClient.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+                .thenReturn(new DescribeSecurityGroupsResponse().setBody(new DescribeSecurityGroupsResponseBody()));
+        when(ecsClient.createSecurityGroup(any(CreateSecurityGroupRequest.class)))
+                .thenReturn(new CreateSecurityGroupResponse()
+                        .setBody(new CreateSecurityGroupResponseBody().setSecurityGroupId("sg-bp1")));
+        when(ecsClient.describeSecurityGroupAttribute(any(DescribeSecurityGroupAttributeRequest.class)))
+                .thenReturn(new DescribeSecurityGroupAttributeResponse()
+                        .setBody(new DescribeSecurityGroupAttributeResponseBody()));
+
+        SecurityGroupSpec spec = new SecurityGroupSpec("cachecloud-redis-sg",
+                Collections.<String>emptyList(),
+                Collections.<String>emptyList(),
+                Arrays.asList("10.0.1.0/24", "10.0.2.0/24"));
+
+        provider.ensureSecurityGroup(cred, "cn-hangzhou", "vpc-bp1", spec);
+
+        ArgumentCaptor<AuthorizeSecurityGroupRequest> authCap = ArgumentCaptor.forClass(AuthorizeSecurityGroupRequest.class);
+        // 每个子网一条「放通全部」规则，缺一条副本就无法与主节点通信
+        verify(ecsClient, times(2)).authorizeSecurityGroup(authCap.capture());
+        assertThat(authCap.getAllValues()).extracting(AuthorizeSecurityGroupRequest::getSourceCidrIp)
+                .containsExactly("10.0.1.0/24", "10.0.2.0/24");
+        assertThat(authCap.getAllValues()).extracting(AuthorizeSecurityGroupRequest::getPortRange)
+                .containsExactly("-1/-1", "-1/-1");
     }
 
     @Test

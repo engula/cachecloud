@@ -87,12 +87,25 @@ public class VmBootstrapServiceTest {
     }
 
     @Test
+    public void ensureSecurityGroupPassesEverySubnetCidrToProvider() {
+        CloudCredential cred = new CloudCredential();
+        cred.setId(1L);
+        cred.setProviderCode("docker");
+
+        service.ensureSecurityGroup(cred, "local", "vpc-local", Arrays.asList("10.0.1.0/24", "10.0.2.0/24"));
+
+        ArgumentCaptor<SecurityGroupSpec> captor = ArgumentCaptor.forClass(SecurityGroupSpec.class);
+        verify(provider).ensureSecurityGroup(eq(cred), eq("local"), eq("vpc-local"), captor.capture());
+        assertEquals(Arrays.asList("10.0.1.0/24", "10.0.2.0/24"), captor.getValue().getIntraCidrs());
+    }
+
+    @Test
     public void ensureSecurityGroupAddsHomePrivateIpWithoutDuplicates() {
         CloudCredential cred = new CloudCredential();
         cred.setId(1L);
         cred.setProviderCode("docker");
 
-        service.ensureSecurityGroup(cred, "local", "vpc-local", "10.228.0.0/24");
+        service.ensureSecurityGroup(cred, "local", "vpc-local", Collections.singletonList("10.228.0.0/24"));
 
         ArgumentCaptor<SecurityGroupSpec> captor = ArgumentCaptor.forClass(SecurityGroupSpec.class);
         verify(provider).ensureSecurityGroup(eq(cred), eq("local"), eq("vpc-local"), captor.capture());
@@ -116,7 +129,7 @@ public class VmBootstrapServiceTest {
         cred.setId(1L);
         cred.setProviderCode("docker");
 
-        assertThatThrownBy(() -> service.ensureSecurityGroup(cred, "local", "vpc-local", "10.228.0.0/24"))
+        assertThatThrownBy(() -> service.ensureSecurityGroup(cred, "local", "vpc-local", Collections.singletonList("10.228.0.0/24")))
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM)
                 .hasMessageContaining("private-ip");

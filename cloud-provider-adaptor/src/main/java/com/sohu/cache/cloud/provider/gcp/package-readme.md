@@ -25,7 +25,7 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
 - `GcpCloudProvider` — `CloudProvider` 实现（`code = "gcp"`，Bean 名 `gcpCloudProvider`）：
   - **凭证校验**：刷新 OAuth2 令牌并调用 `GET /projects/{project}` 返回 `CallerIdentity{accountId=projectId, userId=saEmail, arn="gcp:project:<project>:sa:<email>"}`。
   - **元数据**：`regions`、`zones`、`machineTypes`（按 zone 或 region 聚合去重）、`images`（按 `cpa.provider.gcp.image-projects` 查询并跳过 deprecated）。
-  - **网络与防火墙**：`global/networks`（自建时 `autoCreateSubnetworks=false`）、`regions/{region}/subnetworks`（GCP 子网为区域级）；`ensureSecurityGroup` 通过按网络标签（`targetTags=[sgTag]`）绑定的幂等 VPC 防火墙规则实现 SSH（`tcp:22`）、Redis（`tcp:6379-65535`）与子网内全通（`all`），并处理 `409 alreadyExists` 竞态。
+  - **网络与防火墙**：`global/networks`（自建时 `autoCreateSubnetworks=false`）、`regions/{region}/subnetworks`（GCP 子网为区域级）；`ensureSecurityGroup` 通过按网络标签（`targetTags=[sgTag]`）绑定的幂等 VPC 防火墙规则实现 SSH（`tcp:22`）、Redis（`tcp:6379-65535`）与子网内全通（`all`），并处理 `409 alreadyExists` 竞态；组内互访规则的 `sourceRanges` 包含 `SecurityGroupSpec.intraCidrs` 里的**全部**子网 CIDR（幂等合并，后续新增子网会补进同一条规则）。
   - **云主机生命周期**：
     - `runInstances` 为每台实例生成基于 `clientToken` 的确定性 UUID `requestId`；将 Base64 编码的 `userData` 解码为原始 UTF-8 `#cloud-config` 写入 GCE `metadata.user-data`（`keypair` 模式同时写入 `ssh-keys`）；仅在 `assignPublicIp=true` 时挂载 `ONE_TO_ONE_NAT`；配置 `pd-balanced` 系统盘/数据盘（`autoDelete=true`）、网络标签与规范化 labels。
     - `listInstances` 通过 `aggregated/instances` 拉取，并把**可下推的条件放进服务端 `filter=`**（实例 `name` 与 `labels.cpa-role`），避免轮询每 10 秒就全量下载整个项目；region/zone/vpc/subnet/IP 等条件仍保留客户端过滤。服务端过滤被 API 拒绝（`INVALID_ARGUMENT`/`HTTP_400`）时自动回退为全量拉取 + 客户端过滤。

@@ -170,7 +170,7 @@ public class VmService {
                     SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
                     String sgId = isBlank(req.getSecurityGroupId())
                             ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
-                            launch.vpcId, firstSubnet.getCidrBlock())
+                            launch.vpcId, collectSubnetCidrs(launch.slots))
                             : req.getSecurityGroupId().trim();
                     String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
                     String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode());
@@ -823,6 +823,31 @@ public class VmService {
 
         return new ResolvedLaunch(cred, provider, regionId, vpcId, resolvedSlots, spec,
                 resolvedImageId, chargeType, systemDiskGb, dataDiskGb, warnings);
+    }
+
+    /**
+     * 收集本次规划中全部槽位所在子网的 CIDR（去重且保持顺序）：
+     * 多可用区/多子网部署时每个子网都要放通，否则副本无法与主节点通信，CacheCloud 集群永远不会同步
+     */
+    private static List<String> collectSubnetCidrs(List<ResolvedSlot> slots) {
+        List<String> cidrs = new ArrayList<String>();
+        if (slots == null) {
+            return cidrs;
+        }
+        for (ResolvedSlot slot : slots) {
+            if (slot == null || slot.subnet == null) {
+                continue;
+            }
+            String cidr = slot.subnet.getCidrBlock();
+            if (isBlank(cidr)) {
+                continue;
+            }
+            String trimmed = cidr.trim();
+            if (!cidrs.contains(trimmed)) {
+                cidrs.add(trimmed);
+            }
+        }
+        return cidrs;
     }
 
     private static String buildGroupClientToken(Long opId, int groupIdx, String zoneId, String placementRole) {

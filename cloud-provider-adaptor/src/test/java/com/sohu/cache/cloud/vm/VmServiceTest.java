@@ -483,6 +483,40 @@ public class VmServiceTest {
     }
 
     @Test
+    public void createWithTwoSubnetsAuthorizesBothSubnetCidrsInSecurityGroup() {
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), eq("vpc-local"), isNull()))
+                .thenReturn(Arrays.asList(
+                        new Subnet("subnet-a", "vpc-local", "devnet-1", "sub-a", "10.0.1.0/24", 240),
+                        new Subnet("subnet-b", "vpc-local", "devnet-2", "sub-b", "10.0.2.0/24", 240)));
+        when(metadataService.listInstanceSpecs(1L, "local", "devnet-2")).thenReturn(
+                Collections.singletonList(spec("dev-2vcpu-4gb", 2, 4096, "x86_64", true, null)));
+
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        req.setZoneId(null);
+        req.setSubnetId(null);
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("devnet-1");
+        zp.setPrimarySubnetId("subnet-a");
+        zp.setReplicaZoneIds(Collections.singletonList("devnet-2"));
+        zp.setReplicaSubnetIds(Collections.singletonList("subnet-b"));
+        zp.setReplicasPerPrimary(1);
+        zp.setAffinityMode("STRICT_ROLE_ZONE");
+        req.setZonePlan(zp);
+
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-primary"))
+                .thenReturn(Collections.singletonList("cid-replica"));
+
+        vmService.create(req, "cachecloud-web");
+
+        ArgumentCaptor<SecurityGroupSpec> sgCap = ArgumentCaptor.forClass(SecurityGroupSpec.class);
+        verify(provider).ensureSecurityGroup(any(CloudCredential.class), eq("local"), eq("vpc-local"), sgCap.capture());
+        // 两个子网都必须放通，否则副本无法与主节点通信，CacheCloud 集群永远不会同步
+        assertEquals(Arrays.asList("10.0.1.0/24", "10.0.2.0/24"), sgCap.getValue().getIntraCidrs());
+    }
+
+    @Test
     public void createWithZonePlanGroupsRunInstancesByZoneAndRoleAndAttachesTags() {
         CreateVmRequest req = new CreateVmRequest();
         req.setCredentialId(1L);

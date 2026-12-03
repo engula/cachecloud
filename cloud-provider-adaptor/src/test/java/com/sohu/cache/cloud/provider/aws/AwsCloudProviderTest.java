@@ -209,7 +209,7 @@ public class AwsCloudProviderTest {
         SecurityGroupSpec sgSpec = new SecurityGroupSpec("cachecloud-redis-sg",
                 Collections.singletonList("10.0.0.1/32"),
                 Collections.singletonList("10.0.0.1/32"),
-                "10.0.1.0/24");
+                Collections.singletonList("10.0.1.0/24"));
         String sgId = provider.ensureSecurityGroup(cred, "us-east-1", "vpc-aws-1", sgSpec);
         assertThat(sgId).isEqualTo("sg-aws-1");
         verify(ec2Client, never()).createSecurityGroup(any(CreateSecurityGroupRequest.class));
@@ -267,6 +267,28 @@ public class AwsCloudProviderTest {
         SshKeyPairRef kpFresh = provider.ensureSshKeyPair(cred, "us-east-1", "cachecloud-fresh", pubKey);
         assertThat(kpFresh.getName()).isEqualTo("cachecloud-fresh");
         assertThat(kpFresh.isImported()).isTrue();
+    }
+
+    @Test
+    public void ensuresSecurityGroupAuthorizesOneIntraRulePerSubnetCidr() {
+        when(ec2Client.describeSecurityGroups(any(DescribeSecurityGroupsRequest.class)))
+                .thenReturn(DescribeSecurityGroupsResponse.builder().securityGroups(SecurityGroup.builder()
+                        .groupId("sg-aws-1").groupName("cachecloud-redis-sg").build()).build());
+
+        SecurityGroupSpec sgSpec = new SecurityGroupSpec("cachecloud-redis-sg",
+                Collections.<String>emptyList(),
+                Collections.<String>emptyList(),
+                Arrays.asList("10.0.1.0/24", "10.0.2.0/24"));
+
+        provider.ensureSecurityGroup(cred, "us-east-1", "vpc-aws-1", sgSpec);
+
+        ArgumentCaptor<AuthorizeSecurityGroupIngressRequest> authCap =
+                ArgumentCaptor.forClass(AuthorizeSecurityGroupIngressRequest.class);
+        verify(ec2Client).authorizeSecurityGroupIngress(authCap.capture());
+        assertThat(authCap.getValue().ipPermissions()).hasSize(2);
+        assertThat(authCap.getValue().ipPermissions())
+                .extracting(perm -> perm.ipRanges().get(0).cidrIp())
+                .containsExactly("10.0.1.0/24", "10.0.2.0/24");
     }
 
     @Test

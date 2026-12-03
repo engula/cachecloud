@@ -15,7 +15,7 @@
 - `SshProbe` — TCP 22 端口可达性探测（`mock` 厂商直接短路返回 `true`）。
 - `SshKeyPairService` — 按 `(credentialId, regionId, keyPairName, 公钥指纹)` 幂等导入并缓存 SSH 密钥对，日志仅输出指纹。
 - `CloudInitUserData` — 为真实云厂商生成 `#cloud-config`（`password` / `keypair` 模式、创建 `cachecloud-open` 用户与目录、内核参数）并 Base64 编码，绝不打印明文密码。
-- `VmBootstrapService` — 幂等确保默认安全组（自动放行主网 `home.privateIp/32`）、委托密钥对服务、为非 Docker 云厂商渲染 `CloudInitUserData`、按白名单字段构建无敏感信息的 `request_json`。
+- `VmBootstrapService` — 幂等确保默认安全组（自动放行主网 `home.privateIp/32`、放通本次部署的**全部**子网 CIDR）、委托密钥对服务、为非 Docker 云厂商渲染 `CloudInitUserData`、按白名单字段构建无敏感信息的 `request_json`。
 - `VmService` — 启动校验与估算、按 `(zoneId, subnetId, placementRole)` 分组创建（含 `cpa:zone`/`cpa:role`/`cpa:affinity-group` 标签与部分失败保留）、分页/详情/按 IP 查询、同步纳管、启停重启/销毁保护及主机池状态回写。
 - `VmController` — `/v1/vms/**` REST 接口（异步动作返回 202，查询与回写返回 200）。
 
@@ -44,5 +44,6 @@
 - **strict 模式自检**：`NetworkGuard.verifyStartupHomeNetwork` 在 strict 模式下若**探测不到**宿主机云元数据（IMDSv2 hop limit、容器无元数据路由、非云主机）会**拒绝启动**（`IllegalStateException`），不再静默降级为“只信任声明式配置”；`docker`/`mock` 无元数据概念，予以豁免。
 - **部分创建失败**：幸存实例会被回填为云上真实状态（查不到时为 `UNKNOWN`），不会永远停留在 `PENDING`。
 - **同步对账**：云端已消失的纳管行（`managed=0`）推进到终态 `TERMINATED`；创建崩溃残留的空 `instance_id` 行会与云上实例对账绑定，避免一台物理虚机两行记录。
+- **多子网安全组放通**：创建时安全组的组内互访规则按**规划中全部槽位所在子网的 CIDR** 逐个放通（去重且保持顺序），不再只放通第一个子网；否则副本所在子网无法连上主节点，CacheCloud 集群永远不会同步。安全组创建是「只增不改」，缺失的 CIDR 后续也不会被补上。
 - **操作引擎边界**：SSH 密钥对与安全组的准备在 `CREATE_VM` 操作的同步段内完成，失败会记录在该操作上（而不是只返回一个没有操作行的错误）。
 - **实例名**：创建时写入确定性的 `namePrefix + (slotIndex+1)` 作为占位，云厂商回报的真实名称在首次轮询后覆盖它（AWS 当前给同一批实例打相同的 Name 标签，属云厂商侧问题）。

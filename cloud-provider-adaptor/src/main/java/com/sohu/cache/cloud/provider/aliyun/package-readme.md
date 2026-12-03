@@ -18,6 +18,7 @@
 8. **分页与上限：** `DescribeImages` / `DescribeVpcs` / `DescribeVSwitches` / `DescribeInstances` 均有页数上限（镜像默认 20 页、其余 50 页，单页 50/100 条），达到上限时打印 WARN 而非静默截断；镜像页数上限可通过 `AliyunCloudProvider(clientFactory, maxImagePages)` 构造参数调整。
 9. **同名对象查找必须扫描全部页面：** 安全组（`DescribeSecurityGroups`）与密钥对（`DescribeKeyPairs`）按名称查找时逐页扫描（单页 50 条），避免「第 2 页才存在」时被误判为不存在而创建重复资源。
 10. **安全组必须限定 VPC：** `ensureSecurityGroup` 缺少 `vpcId` 时直接返回 `INVALID_PARAM`；有 `vpcId` 时按 `VpcId + SecurityGroupName` 精确查找，绝不复用其它 VPC 里的同名安全组。
+12. **组内互访按子网逐条放通：** `ensureSecurityGroup` 对 `SecurityGroupSpec.intraCidrs` 里的**每个**子网 CIDR 各授权一条 `all/-1/-1` 规则（按 `协议|端口|CIDR` 幂等去重），多可用区/多子网部署时不再只放通第一个子网，否则副本无法与主节点通信、CacheCloud 集群永远不会同步。
 11. **实例过滤分批：** `DescribeInstances` 的 `InstanceIds` / `PrivateIpAddresses` 单次上限均为 100，两个维度**各自独立分批**（每次请求只带一个维度）后按 instanceId 合并，避免把未分批的兄弟维度一起下发导致请求被拒。
 
 ## 依赖基线（Java 8 兼容，无 `log4j-api`、无 Kotlin）

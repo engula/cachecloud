@@ -295,10 +295,12 @@ public class GcpCloudProvider implements CloudProvider {
                         networkSelfLink, sgTag, "tcp", Collections.singletonList("6379-65535"), redisCidrs,
                         "CacheCloud Redis ingress");
             }
-            if (!isBlank(spec.getIntraCidr())) {
+            // 组内互访规则：sourceRanges 包含全部子网 CIDR（幂等合并，后续新增子网会补进同一条规则）
+            List<String> intraCidrs = cleanCidrs(spec.getIntraCidrs());
+            if (!intraCidrs.isEmpty()) {
                 ensureFirewallRule(client,
                         GcpModelMapper.buildFirewallRuleName(sgTag, vpcHash, "intra"),
-                        networkSelfLink, sgTag, "all", null, Collections.singletonList(spec.getIntraCidr().trim()),
+                        networkSelfLink, sgTag, "all", null, intraCidrs,
                         "CacheCloud Intra-Subnet ingress");
             }
         }

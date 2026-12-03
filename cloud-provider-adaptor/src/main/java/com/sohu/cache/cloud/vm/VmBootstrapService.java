@@ -57,7 +57,12 @@ public class VmBootstrapService {
         return CloudInitUserData.renderBase64(properties.getBootstrap());
     }
 
-    public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, String subnetCidr) {
+    /**
+     * 幂等确保默认安全组
+     *
+     * @param subnetCidrs 本次部署涉及的全部子网 CIDR（多可用区/多子网时逐个放通，缺一个副本就无法与主节点通信）
+     */
+    public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, List<String> subnetCidrs) {
         CpaProperties.Bootstrap bootstrap = properties.getBootstrap();
         List<String> sshCidrs = new ArrayList<String>();
         if (bootstrap.getAllowSshCidrs() != null) {
@@ -84,7 +89,8 @@ public class VmBootstrapService {
             }
         }
         SecurityGroupSpec spec = new SecurityGroupSpec(
-                bootstrap.getSecurityGroupName(), sshCidrs, redisCidrs, subnetCidr);
+                bootstrap.getSecurityGroupName(), sshCidrs, redisCidrs,
+                subnetCidrs == null ? Collections.<String>emptyList() : new ArrayList<String>(subnetCidrs));
         CloudProvider provider = providerRegistry.get(credential.getProviderCode());
         return provider.ensureSecurityGroup(credential, regionId, vpcId, spec);
     }

@@ -483,8 +483,11 @@ public class AliyunCloudProvider implements CloudProvider {
                         authorizeIfMissing(ecs, regionId, sgId, "tcp", "6379/65535", cidr, "CacheCloud Redis", existingRules);
                     }
                 }
-                if (!isBlank(spec.getIntraCidr())) {
-                    authorizeIfMissing(ecs, regionId, sgId, "all", "-1/-1", spec.getIntraCidr(), "CacheCloud Intra-Subnet", existingRules);
+                if (spec.getIntraCidrs() != null) {
+                    // 每个子网一条「放通全部」规则：多子网部署时缺一条副本就无法与主节点通信
+                    for (String cidr : spec.getIntraCidrs()) {
+                        authorizeIfMissing(ecs, regionId, sgId, "all", "-1/-1", cidr, "CacheCloud Intra-Subnet", existingRules);
+                    }
                 }
             }
             return sgId;

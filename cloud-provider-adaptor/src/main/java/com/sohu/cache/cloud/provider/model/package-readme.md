@@ -5,5 +5,5 @@
 ## 类清单
 - `CloudCredential` — 解密后的内存态凭证 DTO（`toString()` 隐藏全部密钥字段）。
 - `Region`、`Zone`、`InstanceSpec`、`Image` — 目录元数据模型；`Image.rootDeviceName` 承载 AMI 自带的根设备名（AWS `RootDeviceName`），为空表示厂商未上报。
-- `Vpc`、`Subnet`、`SecurityGroupSpec`、`SshKeyPairRef` — 网络与引导模型。
+- `Vpc`、`Subnet`、`SecurityGroupSpec`、`SshKeyPairRef` — 网络与引导模型；`SecurityGroupSpec.intraCidrs` 是**本次部署涉及的全部子网 CIDR 列表**（多可用区/多子网时每个子网各生成一条组内互访规则，单子网时只有一个元素）。
 - `VmStatus`、`VmInstance`、`RunVmRequest`（`toString()` 排除 `userData`）、`VmFilter` — 云主机模型；`RunVmRequest.rootDeviceName` 允许调用方透传镜像根设备名（为空时由云厂商实现自行解析）。

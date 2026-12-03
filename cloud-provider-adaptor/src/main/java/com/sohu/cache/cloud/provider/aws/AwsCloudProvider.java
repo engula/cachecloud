@@ -468,8 +468,11 @@ public class AwsCloudProvider implements CloudProvider {
                         addMissingPermission("tcp", 6379, 65535, cidr, "CacheCloud Redis", existingRules, toAuthorize);
                     }
                 }
-                if (!isBlank(spec.getIntraCidr())) {
-                    addMissingPermission("-1", null, null, spec.getIntraCidr(), "CacheCloud Intra-Subnet", existingRules, toAuthorize);
+                if (spec.getIntraCidrs() != null) {
+                    // 每个子网一条「放通全部」规则：多子网部署时缺一条副本就无法与主节点通信
+                    for (String cidr : spec.getIntraCidrs()) {
+                        addMissingPermission("-1", null, null, cidr, "CacheCloud Intra-Subnet", existingRules, toAuthorize);
+                    }
                 }
             }
             if (!toAuthorize.isEmpty()) {
