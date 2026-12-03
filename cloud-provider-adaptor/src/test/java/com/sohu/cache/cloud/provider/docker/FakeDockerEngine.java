@@ -1,5 +1,7 @@
 package com.sohu.cache.cloud.provider.docker;
 
+import com.sohu.cache.cloud.provider.ProviderException;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -39,6 +41,13 @@ public class FakeDockerEngine implements DockerEngine {
 
     @Override
     public String run(DockerRunSpec spec) {
+        for (DockerInspectInfo existing : containers.values()) {
+            if (spec.getName() != null && spec.getName().equals(existing.getName())) {
+                // 与真实 docker 一致：同名容器会导致启动失败
+                throw new ProviderException("docker", "DockerRunFailed",
+                        "Conflict. The container name \"" + spec.getName() + "\" is already in use");
+            }
+        }
         String id = String.format("fake-cid-%04d", seq.getAndIncrement());
         DockerInspectInfo info = new DockerInspectInfo();
         info.setId(id);
@@ -95,6 +104,16 @@ public class FakeDockerEngine implements DockerEngine {
     @Override
     public DockerInspectInfo inspect(String containerId, String networkName) {
         return containers.get(containerId);
+    }
+
+    @Override
+    public DockerInspectInfo inspectByName(String containerName, String networkName) {
+        for (DockerInspectInfo info : containers.values()) {
+            if (containerName.equals(info.getName())) {
+                return info;
+            }
+        }
+        return null;
     }
 
     @Override

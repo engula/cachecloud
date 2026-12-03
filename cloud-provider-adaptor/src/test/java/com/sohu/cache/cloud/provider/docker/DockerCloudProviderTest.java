@@ -15,6 +15,11 @@ import org.junit.Test;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -190,5 +195,165 @@ public class DockerCloudProviderTest {
         assertThatThrownBy(() -> rollbackProvider.runInstances(cred, req, "tok-partial"))
                 .isInstanceOf(ProviderException.class);
         assertThat(failingEngine.containerCount()).isEqualTo(0);
+    }
+
+    @Test
+    public void removesOrphanContainerWhenRunFailsAfterContainerWasCreated() {
+        FakeDockerEngine timingOutEngine = new FakeDockerEngine() {
+            @Override
+            public String run(DockerRunSpec spec) {
+                super.run(spec);
+                throw new ProviderException("docker", "DockerCliTimeout", "执行 docker 命令超时(30000ms)");
+            }
+        };
+        timingOutEngine.addImage("cpa-dev-vm:ubuntu-22.04");
+        DockerCloudProvider timeoutProvider = new DockerCloudProvider(timingOutEngine, properties);
+
+        RunVmRequest req = baseRequest(1);
+        req.setVmIds(Collections.singletonList(101L));
+
+        assertThatThrownBy(() -> timeoutProvider.runInstances(cred, req, "tok-timeout"))
+                .isInstanceOf(ProviderException.class);
+        // 容器已由 daemon 创建但 CLI 未回传 ID：必须按确定性名字回收，不能留下占名占 IP 的孤儿
+        assertThat(timingOutEngine.containerCount()).isEqualTo(0);
+    }
+
+    @Test
+    public void removesLeftoverContainerWithSameNameBeforeRetry() {
+        DockerRunSpec leftover = new DockerRunSpec();
+        leftover.setName("cpa-vm-101");
+        leftover.setImage("cpa-dev-vm:ubuntu-22.04");
+        leftover.setNetwork("cpa-devnet");
+        leftover.setCpus(2);
+        leftover.setMemoryMb(4096);
+        leftover.getLabels().put("cpa.managed", "true");
+        engine.run(leftover);
+
+        RunVmRequest req = baseRequest(1);
+        req.setVmIds(Collections.singletonList(101L));
+
+        List<String> ids = provider.runInstances(cred, req, "tok-retry");
+
+        assertThat(ids).hasSize(1);
+        assertThat(engine.getLastRunSpec(ids.get(0)).getLabels()).containsEntry("cpa.vmId", "101");
+    }
+
+    @Test
+    public void ignoresIdempotentContainersOfDifferentGroupIdentity() {
+        RunVmRequest first = baseRequest(1);
+        first.setInstanceType("dev-2vcpu-4gb");
+        provider.runInstances(cred, first, "tok-collide");
+
+        RunVmRequest second = baseRequest(1);
+        second.setInstanceType("dev-1vcpu-2gb");
+
+        List<String> ids = provider.runInstances(cred, second, "tok-collide");
+
+        assertThat(ids).hasSize(1);
+        assertThat(engine.getLastRunSpec(ids.get(0)).getLabels())
+                .containsEntry("cpa.instanceType", "dev-1vcpu-2gb");
+    }
+
+    @Test
+    public void rejectsPartialIdempotentGroupInsteadOfReturningFewerContainers() {
+        RunVmRequest req = baseRequest(2);
+        req.setVmIds(Arrays.asList(101L, 102L));
+
+        DockerRunSpec partial = new DockerRunSpec();
+        partial.setName("cpa-vm-101");
+        partial.setImage("cpa-dev-vm:ubuntu-22.04");
+        partial.setNetwork("cpa-devnet");
+        partial.setCpus(2);
+        partial.setMemoryMb(4096);
+        partial.getLabels().put("cpa.managed", "true");
+        partial.getLabels().put("cpa.operation", "tok-partial-group");
+        partial.getLabels().put("cpa.zone", "devnet-1");
+        partial.getLabels().put("cpa.role", "ANY");
+        partial.getLabels().put("cpa.subnetId", "subnet-devnet-1");
+        partial.getLabels().put("cpa.instanceType", "dev-2vcpu-4gb");
+        engine.run(partial);
+
+        assertThatThrownBy(() -> provider.runInstances(cred, req, "tok-partial-group"))
+                .isInstanceOf(ProviderException.class);
+    }
+
+    @Test
+    public void reportsPerZoneShareOfSharedDockerIpPool() {
+        List<Subnet> subnets = provider.listSubnets(cred, "local", "vpc-local", null);
+
+        assertThat(subnets).hasSize(2);
+        int capacity = IpAllocator.capacity("172.28.0.0/24");
+        // 所有逻辑可用区共用一个 docker bridge 网络，按可用区求和不得超出真实地址池
+        assertThat(subnets.get(0).getAvailableIpCount() + subnets.get(1).getAvailableIpCount())
+                .isLessThanOrEqualTo(capacity);
+        assertThat(subnets.get(0).getAvailableIpCount()).isEqualTo(subnets.get(1).getAvailableIpCount());
+    }
+
+    @Test
+    public void recordsRequestedSystemDiskSizeOnContainer() {
+        RunVmRequest req = baseRequest(1);
+        req.setSystemDiskGb(100);
+
+        List<String> ids = provider.runInstances(cred, req, "tok-disk");
+
+        assertThat(engine.getLastRunSpec(ids.get(0)).getLabels()).containsEntry("cpa.diskGb", "100");
+        assertThat(provider.getInstance(cred, "local", ids.get(0)).getDiskGb()).isEqualTo(100);
+    }
+
+    @Test
+    public void launchesWithDifferentClientTokensDoNotBlockEachOther() throws Exception {
+        final CountDownLatch firstRunEntered = new CountDownLatch(1);
+        final CountDownLatch releaseFirstRun = new CountDownLatch(1);
+        FakeDockerEngine blockingEngine = new FakeDockerEngine() {
+            @Override
+            public String run(DockerRunSpec spec) {
+                if ("tok-A".equals(spec.getLabels().get("cpa.operation"))) {
+                    firstRunEntered.countDown();
+                    try {
+                        releaseFirstRun.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.run(spec);
+            }
+        };
+        blockingEngine.addImage("cpa-dev-vm:ubuntu-22.04");
+        DockerCloudProvider concurrentProvider = new DockerCloudProvider(blockingEngine, properties);
+
+        CloudCredential otherCred = new CloudCredential();
+        otherCred.setId(2L);
+        otherCred.setProviderCode("docker");
+        otherCred.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<String>> first = executor.submit(() -> concurrentProvider.runInstances(cred, baseRequest(1), "tok-A"));
+            assertThat(firstRunEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 另一个凭证的启动不应被全局锁阻塞
+            Future<List<String>> second = executor.submit(() -> concurrentProvider.runInstances(otherCred, baseRequest(1), "tok-B"));
+            List<String> secondIds = second.get(5, TimeUnit.SECONDS);
+
+            assertThat(secondIds).hasSize(1);
+            releaseFirstRun.countDown();
+            assertThat(first.get(5, TimeUnit.SECONDS)).hasSize(1);
+        } finally {
+            releaseFirstRun.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private RunVmRequest baseRequest(int count) {
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setVpcId("vpc-local");
+        req.setSubnetId("subnet-devnet");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(count);
+        req.setNamePrefix("redis-dev-");
+        return req;
     }
 }

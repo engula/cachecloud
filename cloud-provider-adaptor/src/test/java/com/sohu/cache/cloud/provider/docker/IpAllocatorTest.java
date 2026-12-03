@@ -50,4 +50,16 @@ public class IpAllocatorTest {
         String ip = IpAllocator.allocate("10.228.0.0/24", "172.28.0.11", Collections.<String>emptySet());
         assertThat(ip).isEqualTo("10.228.0.11");
     }
+
+    @Test
+    public void fallsBackToFirstHostWhenConfiguredStartIsBeyondLastUsableHost() {
+        String ip = IpAllocator.allocate("10.228.0.0/24", "10.228.0.255", Collections.<String>emptySet());
+        assertThat(ip).isEqualTo("10.228.0.2");
+    }
+
+    @Test
+    public void fallsBackToFirstHostWhenConfiguredStartIsBroadcastOfSmallSubnet() {
+        String ip = IpAllocator.allocate("10.228.0.0/29", "10.228.0.7", Collections.<String>emptySet());
+        assertThat(ip).isEqualTo("10.228.0.2");
+    }
 }

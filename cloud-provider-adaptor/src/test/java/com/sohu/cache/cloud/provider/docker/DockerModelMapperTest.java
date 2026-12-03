@@ -9,7 +9,9 @@ import org.springframework.util.StreamUtils;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -70,5 +72,45 @@ public class DockerModelMapperTest {
         assertThat(images.get(0).getImageId()).isEqualTo("cpa-dev-vm:ubuntu-22.04");
         assertThat(images.get(0).getOsType()).isEqualTo("ubuntu");
         assertThat(images.get(1).getOsType()).isEqualTo("debian");
+    }
+
+    @Test
+    public void hidesInternalCpaLabelsFromUserVisibleTags() {
+        DockerInspectInfo inspect = new DockerInspectInfo();
+        inspect.setId("cid-1");
+        inspect.setName("cpa-vm-101");
+        inspect.setStateStatus("running");
+        Map<String, String> labels = new LinkedHashMap<String, String>();
+        labels.put("cpa.managed", "true");
+        labels.put("cpa.vmId", "101");
+        labels.put("cpa.operation", "cpa-op-1");
+        labels.put("cpa.zone", "devnet-1");
+        labels.put("cpa.role", "PRIMARY");
+        labels.put("cpa.subnetId", "subnet-devnet-1");
+        labels.put("cpa.instanceType", "dev-2vcpu-4gb");
+        labels.put("cpa.osType", "ubuntu");
+        labels.put("cpa.diskGb", "100");
+        labels.put("env", "dev");
+        inspect.setLabels(labels);
+
+        VmInstance vm = DockerModelMapper.toVmInstance(inspect, 40);
+
+        assertThat(vm.getTags()).containsOnlyKeys("env");
+        assertThat(vm.getTags()).containsEntry("env", "dev");
+    }
+
+    @Test
+    public void reportsRequestedDiskSizeRecordedOnContainer() {
+        DockerInspectInfo inspect = new DockerInspectInfo();
+        inspect.setId("cid-1");
+        inspect.setName("cpa-vm-101");
+        inspect.setStateStatus("running");
+        Map<String, String> labels = new LinkedHashMap<String, String>();
+        labels.put("cpa.diskGb", "100");
+        inspect.setLabels(labels);
+
+        VmInstance vm = DockerModelMapper.toVmInstance(inspect, 40);
+
+        assertThat(vm.getDiskGb()).isEqualTo(100);
     }
 }

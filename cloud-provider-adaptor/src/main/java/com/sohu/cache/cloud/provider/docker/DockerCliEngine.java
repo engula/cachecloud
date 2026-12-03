@@ -14,8 +14,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -54,12 +58,21 @@ public class DockerCliEngine implements DockerEngine {
 
     @Override
     public String run(DockerRunSpec spec) {
-        List<String> cmd = buildRunCommand(spec);
-        ExecResult res = exec(cmd);
-        if (res.exitCode != 0) {
-            throw new ProviderException("docker", "DockerRunFailed", "启动本地容器失败: " + res.stderr.trim());
+        Path envFile = null;
+        try {
+            if (spec.getSecretEnv() != null && !spec.getSecretEnv().isEmpty()) {
+                // 敏感变量只走 --env-file，避免出现在进程命令行与 ps 输出里
+                envFile = writeSecretEnvFile(spec.getSecretEnv());
+            }
+            List<String> cmd = buildRunCommand(spec, envFile);
+            ExecResult res = exec(cmd);
+            if (res.exitCode != 0) {
+                throw new ProviderException("docker", "DockerRunFailed", "启动本地容器失败: " + res.stderr.trim());
+            }
+            return res.stdout.trim();
+        } finally {
+            deleteEnvFile(envFile);
         }
-        return res.stdout.trim();
     }
 
     @Override
@@ -67,7 +80,7 @@ public class DockerCliEngine implements DockerEngine {
         requireSafeName("containerId", containerId);
         int grace = Math.max(0, timeoutSeconds);
         ExecResult res = exec(Arrays.asList("docker", "stop", "-t", String.valueOf(grace), containerId));
-        if (res.exitCode != 0 && !isNotFoundError(res.stderr)) {
+        if (res.exitCode != 0 && !isMissingObjectError(res.stderr)) {
             throw new ProviderException("docker", "DockerStopFailed", "停止本地容器失败: " + res.stderr.trim());
         }
     }
@@ -95,7 +108,7 @@ public class DockerCliEngine implements DockerEngine {
     public void rmForce(String containerId) {
         requireSafeName("containerId", containerId);
         ExecResult res = exec(Arrays.asList("docker", "rm", "-f", containerId));
-        if (res.exitCode != 0 && !isNotFoundError(res.stderr)) {
+        if (res.exitCode != 0 && !isMissingObjectError(res.stderr)) {
             throw new ProviderException("docker", "DockerRmFailed", "删除本地容器失败: " + res.stderr.trim());
         }
     }
@@ -105,7 +118,7 @@ public class DockerCliEngine implements DockerEngine {
         requireSafeName("containerId", containerId);
         ExecResult res = exec(Arrays.asList("docker", "inspect", "--format", "{{json .}}", containerId));
         if (res.exitCode != 0) {
-            if (isNotFoundError(res.stderr)) {
+            if (isMissingObjectError(res.stderr)) {
                 return null;
             }
             throw new ProviderException("docker", "DockerInspectFailed", "查询容器详情失败: " + res.stderr.trim());
@@ -140,7 +153,12 @@ public class DockerCliEngine implements DockerEngine {
                 result.add(parseInspectJson(trimmed, networkName));
             }
         }
-        if (res.exitCode != 0 && result.isEmpty() && !isNotFoundError(res.stderr)) {
+        if (res.exitCode != 0) {
+            if (isMissingObjectError(res.stderr)) {
+                // 批次里存在不存在的容器：保留已解析出的部分结果，但必须留下痕迹
+                log.warn("批量查询容器存在缺失对象: stderr={}", res.stderr.trim());
+                return result;
+            }
             throw new ProviderException("docker", "DockerInspectFailed", "批量查询容器失败: " + res.stderr.trim());
         }
         return result;
@@ -172,7 +190,7 @@ public class DockerCliEngine implements DockerEngine {
         requireSafeName("networkName", networkName);
         ExecResult res = exec(Arrays.asList("docker", "network", "inspect", "--format", "{{json .}}", networkName));
         if (res.exitCode != 0) {
-            if (isNotFoundError(res.stderr)) {
+            if (isMissingNetworkError(res.stderr)) {
                 return null;
             }
             throw new ProviderException("docker", "DockerNetworkInspectFailed", "查询 Docker 网络失败: " + res.stderr.trim());
@@ -206,7 +224,34 @@ public class DockerCliEngine implements DockerEngine {
     public boolean imageExists(String imageName) {
         requireSafeImage(imageName);
         ExecResult res = exec(Arrays.asList("docker", "image", "inspect", imageName));
-        return res.exitCode == 0;
+        if (res.exitCode == 0) {
+            return true;
+        }
+        if (isMissingImageError(res.stderr)) {
+            return false;
+        }
+        // 守护进程不可用、权限不足等故障不能伪装成“镜像不存在”
+        throw new ProviderException("docker", "DockerImageInspectFailed", "查询本地镜像失败: " + res.stderr.trim());
+    }
+
+    @Override
+    public DockerInspectInfo inspectByName(String containerName, String networkName) {
+        requireSafeName("containerName", containerName);
+        ExecResult res = exec(Arrays.asList("docker", "ps", "-a", "--filter", "name=" + containerName, "--format", "{{.ID}}"));
+        if (res.exitCode != 0) {
+            throw new ProviderException("docker", "DockerPsFailed", "按名称查询本地容器失败: " + res.stderr.trim());
+        }
+        for (String line : res.stdout.split("\\r?\\n")) {
+            String id = line.trim();
+            if (id.isEmpty()) {
+                continue;
+            }
+            DockerInspectInfo info = inspect(id, networkName);
+            if (info != null && containerName.equals(info.getName())) {
+                return info;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -222,8 +267,18 @@ public class DockerCliEngine implements DockerEngine {
      * 构造固定参数向量（禁止通过 shell 拼接命令）
      */
     public List<String> buildRunCommand(DockerRunSpec spec) {
+        return buildRunCommand(spec, null);
+    }
+
+    /**
+     * 构造固定参数向量（禁止通过 shell 拼接命令）；敏感环境变量只能通过 envFile 传入
+     */
+    public List<String> buildRunCommand(DockerRunSpec spec, Path envFile) {
         if (spec == null) {
             throw new IllegalArgumentException("DockerRunSpec 不能为空");
+        }
+        if (spec.getSecretEnv() != null && !spec.getSecretEnv().isEmpty() && envFile == null) {
+            throw new IllegalStateException("敏感环境变量必须通过 --env-file 传递，禁止出现在命令行");
         }
         requireSafeName("name", spec.getName());
         requireSafeImage(spec.getImage());
@@ -279,6 +334,10 @@ public class DockerCliEngine implements DockerEngine {
                 cmd.add("-e");
                 cmd.add(entry.getKey() + "=" + val);
             }
+        }
+        if (envFile != null) {
+            cmd.add("--env-file");
+            cmd.add(envFile.toString());
         }
         cmd.add(spec.getImage());
         return cmd;
@@ -415,7 +474,10 @@ public class DockerCliEngine implements DockerEngine {
         }
     }
 
-    private ExecResult exec(List<String> command) {
+    /**
+     * 执行 docker CLI；单测通过覆写本方法替换真实进程调用
+     */
+    protected ExecResult exec(List<String> command) {
         ProcessBuilder pb = new ProcessBuilder(command);
         Process process = null;
         try {
@@ -451,6 +513,48 @@ public class DockerCliEngine implements DockerEngine {
         }
     }
 
+    /**
+     * 把敏感环境变量写入仅所有者可读的临时文件（供 docker --env-file 使用）
+     */
+    static Path writeSecretEnvFile(Map<String, String> secretEnv) {
+        try {
+            Path path = Files.createTempFile("cpa-docker-env-", ".env");
+            try {
+                Files.setPosixFilePermissions(path,
+                        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+            } catch (UnsupportedOperationException ex) {
+                // 非 POSIX 文件系统：退回到仅所有者可读写
+                path.toFile().setReadable(false, false);
+                path.toFile().setWritable(false, false);
+                path.toFile().setReadable(true, true);
+                path.toFile().setWritable(true, true);
+            }
+            List<String> lines = new ArrayList<String>();
+            for (Map.Entry<String, String> entry : secretEnv.entrySet()) {
+                if (entry.getKey() == null || !SAFE_ENV_KEY.matcher(entry.getKey()).matches()) {
+                    throw new IllegalArgumentException("非法的环境变量名: " + entry.getKey());
+                }
+                lines.add(entry.getKey() + "=" + (entry.getValue() == null ? "" : entry.getValue()));
+            }
+            Files.write(path, lines, StandardCharsets.UTF_8);
+            return path;
+        } catch (IOException ex) {
+            throw new ProviderException("docker", "DockerEnvFileFailed",
+                    "写入容器环境变量文件失败: " + ex.getMessage(), null, false, ex);
+        }
+    }
+
+    private void deleteEnvFile(Path envFile) {
+        if (envFile == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(envFile);
+        } catch (IOException ex) {
+            log.warn("删除容器环境变量文件失败: {}", ex.getMessage());
+        }
+    }
+
     private static String extractIpFromNetworkNode(JsonNode netNode) {
         String ip = textOrNull(netNode, "IPAddress");
         if (ip != null && !ip.isEmpty()) {
@@ -466,12 +570,28 @@ public class DockerCliEngine implements DockerEngine {
         return node.get(field).asText();
     }
 
-    private static boolean isNotFoundError(String stderr) {
-        if (stderr == null) {
-            return false;
-        }
-        String lower = stderr.toLowerCase(java.util.Locale.ROOT);
-        return lower.contains("no such") || lower.contains("not found");
+    /**
+     * 只把 docker “对象/容器不存在”的固定措辞判为缺失对象，
+     * “network not found”“plugin not found” 之类不能被误判成容器不存在
+     */
+    private static boolean isMissingObjectError(String stderr) {
+        String lower = lower(stderr);
+        return lower.contains("no such object") || lower.contains("no such container");
+    }
+
+    private static boolean isMissingNetworkError(String stderr) {
+        String lower = lower(stderr);
+        return lower.contains("no such network")
+                || (lower.contains("network") && lower.contains("not found"));
+    }
+
+    private static boolean isMissingImageError(String stderr) {
+        String lower = lower(stderr);
+        return lower.contains("no such image");
+    }
+
+    private static String lower(String stderr) {
+        return stderr == null ? "" : stderr.toLowerCase(java.util.Locale.ROOT);
     }
 
     private static void requireSafeName(String field, String value) {
@@ -498,12 +618,12 @@ public class DockerCliEngine implements DockerEngine {
         }
     }
 
-    private static final class ExecResult {
+    protected static final class ExecResult {
         private final int exitCode;
         private final String stdout;
         private final String stderr;
 
-        private ExecResult(int exitCode, String stdout, String stderr) {
+        protected ExecResult(int exitCode, String stdout, String stderr) {
             this.exitCode = exitCode;
             this.stdout = stdout;
             this.stderr = stderr;

@@ -1,12 +1,20 @@
 package com.sohu.cache.cloud.provider.docker;
 
+import com.sohu.cache.cloud.provider.ProviderException;
 import org.junit.Before;
 import org.junit.Test;
 import org.springframework.util.StreamUtils;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -116,6 +124,110 @@ public class DockerCliEngineTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    public void throwsWhenBatchInspectFailsWithNonEmptyOutput() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1,
+                "{\"Id\":\"aaaa\",\"Name\":\"/cpa-vm-1\"}\n", "Error response from daemon: unexpected failure"));
+
+        assertThatThrownBy(() -> stub.inspectAll(Arrays.asList("aaaa", "bbbb"), "cpa-devnet"))
+                .isInstanceOf(ProviderException.class)
+                .hasMessageContaining("批量查询容器失败");
+    }
+
+    @Test
+    public void keepsPartialBatchResultWhenOneContainerIsMissing() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1,
+                "{\"Id\":\"aaaa\",\"Name\":\"/cpa-vm-1\"}\n", "Error: No such object: bbbb"));
+
+        List<DockerInspectInfo> infos = stub.inspectAll(Arrays.asList("aaaa", "bbbb"), "cpa-devnet");
+
+        assertThat(infos).hasSize(1);
+        assertThat(infos.get(0).getId()).isEqualTo("aaaa");
+    }
+
+    @Test
+    public void doesNotTreatNetworkNotFoundAsMissingContainer() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1, "",
+                "Error response from daemon: network cpa-devnet not found"));
+
+        assertThatThrownBy(() -> stub.inspect("aaaa", "cpa-devnet"))
+                .isInstanceOf(ProviderException.class);
+    }
+
+    @Test
+    public void returnsNullWhenContainerDoesNotExist() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1, "",
+                "Error response from daemon: No such container: aaaa"));
+
+        assertThat(stub.inspect("aaaa", "cpa-devnet")).isNull();
+    }
+
+    @Test
+    public void throwsWhenDockerDaemonIsUnreachableDuringImageCheck() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1, "",
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"));
+
+        assertThatThrownBy(() -> stub.imageExists("cpa-dev-vm:ubuntu-22.04"))
+                .isInstanceOf(ProviderException.class);
+    }
+
+    @Test
+    public void returnsFalseWhenImageDoesNotExist() {
+        DockerCliEngine stub = new StubCliEngine(cmd -> new DockerCliEngine.ExecResult(1, "",
+                "Error response from daemon: No such image: cpa-dev-vm:ubuntu-22.04"));
+
+        assertThat(stub.imageExists("cpa-dev-vm:ubuntu-22.04")).isFalse();
+    }
+
+    @Test
+    public void writesSecretEnvFileWithOwnerOnlyPermissions() throws Exception {
+        Path envFile = DockerCliEngine.writeSecretEnvFile(
+                Collections.singletonMap("CPA_SSH_PASSWORD", "unit-test-secret"));
+        try {
+            assertThat(Files.readAllLines(envFile)).containsExactly("CPA_SSH_PASSWORD=unit-test-secret");
+            assertThat(Files.getPosixFilePermissions(envFile))
+                    .containsExactlyInAnyOrder(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+        } finally {
+            Files.deleteIfExists(envFile);
+        }
+    }
+
+    @Test
+    public void passesSecretEnvThroughEnvFileInsteadOfCommandLine() throws Exception {
+        DockerRunSpec spec = new DockerRunSpec();
+        spec.setName("cpa-vm-101");
+        spec.setImage("cpa-dev-vm:ubuntu-22.04");
+        spec.setNetwork("cpa-devnet");
+        spec.setCpus(2);
+        spec.setMemoryMb(4096);
+        spec.getSecretEnv().put("CPA_SSH_PASSWORD", "unit-test-secret");
+
+        Path envFile = DockerCliEngine.writeSecretEnvFile(spec.getSecretEnv());
+        try {
+            List<String> cmd = engine.buildRunCommand(spec, envFile);
+
+            assertThat(cmd).contains("--env-file", envFile.toString());
+            assertThat(cmd).doesNotContain("unit-test-secret");
+            assertThat(cmd).noneMatch(arg -> arg.startsWith("CPA_SSH_PASSWORD"));
+        } finally {
+            Files.deleteIfExists(envFile);
+        }
+    }
+
+    @Test
+    public void refusesToBuildCommandLineWithSecretEnvAndNoEnvFile() {
+        DockerRunSpec spec = new DockerRunSpec();
+        spec.setName("cpa-vm-101");
+        spec.setImage("cpa-dev-vm:ubuntu-22.04");
+        spec.setNetwork("cpa-devnet");
+        spec.setCpus(2);
+        spec.setMemoryMb(4096);
+        spec.getSecretEnv().put("CPA_SSH_PASSWORD", "unit-test-secret");
+
+        assertThatThrownBy(() -> engine.buildRunCommand(spec))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     private String readResource(String path) throws Exception {
         InputStream in = getClass().getResourceAsStream(path);
         assertThat(in).as("fixture %s should exist", path).isNotNull();
@@ -123,6 +235,24 @@ public class DockerCliEngineTest {
             return StreamUtils.copyToString(in, StandardCharsets.UTF_8);
         } finally {
             in.close();
+        }
+    }
+
+    /**
+     * 用固定返回值替换真实进程调用，避免单测依赖本机 docker CLI
+     */
+    private static class StubCliEngine extends DockerCliEngine {
+
+        private final Function<List<String>, ExecResult> handler;
+
+        StubCliEngine(Function<List<String>, ExecResult> handler) {
+            super(30000L);
+            this.handler = handler;
+        }
+
+        @Override
+        protected ExecResult exec(List<String> command) {
+            return handler.apply(command);
         }
     }
 }
