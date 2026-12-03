@@ -1,8 +1,13 @@
 package com.sohu.cache.cloud.common;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sohu.cache.cloud.provider.ProviderException;
 import org.junit.Before;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
@@ -12,12 +17,14 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
+import org.springframework.web.servlet.NoHandlerFoundException;
 
 import javax.validation.Valid;
 import javax.validation.constraints.Min;
 import javax.validation.constraints.NotBlank;
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
@@ -118,6 +125,63 @@ public class GlobalExceptionHandlerTest {
     }
 
     @Test
+    public void returns405WhenRequestMethodNotSupported() throws Exception {
+        mockMvc.perform(post("/test/only-get"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("METHOD_NOT_ALLOWED"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
+    public void returns415WhenContentTypeNotSupported() throws Exception {
+        mockMvc.perform(post("/test/validate")
+                        .contentType(MediaType.APPLICATION_XML)
+                        .content("<name>x</name>"))
+                .andExpect(status().isUnsupportedMediaType())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("UNSUPPORTED_MEDIA_TYPE"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
+    public void returns406WhenAcceptHeaderNotAcceptable() throws Exception {
+        mockMvc.perform(get("/test/ok").accept(MediaType.APPLICATION_XML))
+                .andExpect(status().isNotAcceptable())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("NOT_ACCEPTABLE"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
+    public void doesNotLogErrorLevelForSpringClientError() throws Exception {
+        Logger logger = (Logger) LoggerFactory.getLogger(GlobalExceptionHandler.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<ILoggingEvent>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            mockMvc.perform(post("/test/only-get"));
+
+            for (ILoggingEvent event : appender.list) {
+                assertThat(event.getLevel().levelInt)
+                        .as("客户端错误不应记录为 ERROR: %s", event.getFormattedMessage())
+                        .isLessThan(Level.ERROR.levelInt);
+            }
+        } finally {
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    public void returns404EnvelopeWhenNoHandlerFound() throws Exception {
+        mockMvc.perform(get("/test/no-handler"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.code").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty());
+    }
+
+    @Test
     public void returnsOkEnvelopeWithRequestId() throws Exception {
         MDC.clear();
         mockMvc.perform(get("/test/ok"))
@@ -165,6 +229,16 @@ public class GlobalExceptionHandlerTest {
         @GetMapping("/test/ok")
         public ApiResponse<String> ok() {
             return ApiResponse.ok("pong");
+        }
+
+        @GetMapping("/test/only-get")
+        public ApiResponse<String> onlyGet() {
+            return ApiResponse.ok("only-get");
+        }
+
+        @GetMapping("/test/no-handler")
+        public ApiResponse<Void> noHandler() throws NoHandlerFoundException {
+            throw new NoHandlerFoundException("GET", "/test/unknown", null);
         }
     }
 
