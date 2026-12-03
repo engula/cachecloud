@@ -107,6 +107,9 @@ public class NetworkGuard {
             log.info("本地 provider({}) 无云元数据概念，跳过宿主机主网自检", providerCode);
             return;
         }
+        if (home == null) {
+            throw new IllegalStateException("strict 模式下必须完整配置 cpa.network.home (provider-code/region-id/vpc-id/private-ip)");
+        }
         Optional<InstanceMetadataDetector.DetectedMetadata> detectedOpt =
                 metadataDetector == null ? Optional.<InstanceMetadataDetector.DetectedMetadata>empty()
                         : metadataDetector.detect(providerCode);
