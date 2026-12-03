@@ -14,11 +14,26 @@ public class SecretMaskingConverter extends MessageConverter {
 
     private static final String REDACTED = "***REDACTED***";
 
+    /** 敏感字段名核心词：出现在键名中即视为敏感（覆盖驼峰、下划线与短横线三种写法） */
+    private static final String SENSITIVE_NAME_CORE =
+            "secret|token|password|passwd|passphrase|private[-_]?key|encrypt[-_]?key"
+                    + "|signature|authorization|user[-_]?data";
+
+    /**
+     * 通用敏感键名：形如 xxxSecret / xxx_secret / xxx-secret / x-amz-security-token 的字段名，
+     * 键名中只要包含核心词即整体脱敏，避免只列举固定名单造成遗漏。
+     * 单独的 token 键名除外：GCP SA JSON 的 token 字段交由 OAuth 令牌规则处理并保留其专用占位符。
+     */
+    private static final String GENERIC_SECRET_KEY_NAME =
+            "(?!(?:token)(?![A-Za-z0-9_-]))"
+                    + "(?:[A-Za-z0-9]+[-_])*[A-Za-z0-9]*(?:" + SENSITIVE_NAME_CORE + ")[A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*";
+
     private static final String SECRET_KEY_NAMES =
             "accessKeySecret|secretKey|securityToken|sessionToken|sshPassword|sshPrivateKey"
                     + "|private_key|encryptKey|userData|x-cpa-signature|authorization|signature"
                     + "|CPA_CREDENTIAL_ENCRYPT_KEY|CPA_CLIENT_CACHECLOUD_WEB_SECRET"
-                    + "|CPA_BOOTSTRAP_SSH_PASSWORD|CPA_DB_PASSWORD";
+                    + "|CPA_BOOTSTRAP_SSH_PASSWORD|CPA_DB_PASSWORD"
+                    + "|(?:" + GENERIC_SECRET_KEY_NAME + ")";
 
     /** JSON 字符串形式："accessKeySecret": "..." 或 GCP SA JSON "private_key": "..." */
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
