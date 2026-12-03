@@ -60,8 +60,16 @@ public class OperationWaitRegistry {
         addEntry(entry);
 
         // 2. 立即复查（消除注册前操作已终态的竞态窗口）
-        if (entry.tryComplete()) {
+        try {
+            if (entry.tryComplete()) {
+                removeEntry(entry);
+            }
+        } catch (Exception ex) {
+            // 复查失败（如操作行已被清理）必须清理等待者并把异常交回容器，
+            // 否则 DeferredResult 永远不会完成，等待者会永久留在注册表里
             removeEntry(entry);
+            log.warn("长轮询注册后复查失败: opId={}, reason={}", operationId, ex.getMessage());
+            deferred.setErrorResult(ex);
         }
         return deferred;
     }
@@ -98,8 +106,15 @@ public class OperationWaitRegistry {
         deferred.onCompletion(() -> removeEntry(entry));
 
         addEntry(entry);
-        if (entry.tryComplete()) {
+        try {
+            if (entry.tryComplete()) {
+                removeEntry(entry);
+            }
+        } catch (Exception ex) {
+            // 同单条路径：复查异常必须清理等待者，避免注册表无界增长
             removeEntry(entry);
+            log.warn("批量长轮询注册后复查失败: opIds={}, reason={}", operationIds, ex.getMessage());
+            deferred.setErrorResult(ex);
         }
         return deferred;
     }

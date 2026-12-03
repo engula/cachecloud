@@ -4,6 +4,7 @@ import com.sohu.cache.cloud.common.CpaException;
 import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 import com.sohu.cache.cloud.credential.CredentialService;
+import com.sohu.cache.cloud.network.NetworkResourceStatus;
 import com.sohu.cache.cloud.network.dao.CloudSubnetDao;
 import com.sohu.cache.cloud.network.dao.CloudVpcDao;
 import com.sohu.cache.cloud.network.entity.CloudSubnet;
@@ -34,6 +35,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -51,6 +53,7 @@ public class OperationPoller {
 
     private static final Logger log = LoggerFactory.getLogger(OperationPoller.class);
     private static final int BATCH_LIMIT = 50;
+    private static final int REAP_LIMIT = 200;
     private static final int SSH_PORT = 22;
     private static final int SSH_CONNECT_TIMEOUT_MS = 3000;
 
@@ -124,7 +127,16 @@ public class OperationPoller {
     }
 
     public void pollOnce() {
+        Instant now = clock.instant();
+        // 1. 回收滞留的 PENDING 操作（提交后进程中断等异常导致永远 PENDING，会永久占用资源互斥）
+        reapStalePendingOperations(now);
+        // 2. 兜底判超时：未进入本轮批次的 RUNNING 操作也要按 create_time 判超时
+        Set<Long> timedOutIds = failTimedOutRunningOperations(now);
+
         List<CloudOperation> runningOps = operationDao.selectRunning(BATCH_LIMIT);
+        if (runningOps != null && !timedOutIds.isEmpty()) {
+            runningOps = excludeIds(runningOps, timedOutIds);
+        }
         if (runningOps == null || runningOps.isEmpty()) {
             sshProbeStartedAt.clear();
             return;
@@ -155,7 +167,6 @@ public class OperationPoller {
             }
         }
 
-        Instant now = clock.instant();
         for (Map.Entry<GroupKey, List<CloudOperation>> entry : vmGroups.entrySet()) {
             try {
                 pollVmGroup(entry.getKey(), entry.getValue(), now);
@@ -191,6 +202,139 @@ public class OperationPoller {
         group.add(op);
     }
 
+    /**
+     * 回收滞留的 PENDING 操作：submit() 先以 PENDING 落库、调用厂商后才转 RUNNING，
+     * 若进程在两者之间被中断（重启/OOM/kill），该行会永远停留在 PENDING：
+     * 轮询器捞不到它（只捞 RUNNING）而互斥检查却会计数（PENDING+RUNNING），
+     * 导致该 resource_id 上的后续操作永久 409。此处按 create_time 超时判定并置为 FAILED(TIMEOUT)，
+     * 由 OperationService.markFailed 唤醒等待中的长轮询。
+     */
+    private void reapStalePendingOperations(Instant now) {
+        Date olderThan = Date.from(now.minusSeconds(timeoutSeconds()));
+        List<CloudOperation> stale = operationDao.selectStalePending(olderThan, REAP_LIMIT);
+        if (stale == null || stale.isEmpty()) {
+            return;
+        }
+        for (CloudOperation op : stale) {
+            if (op == null || op.getId() == null) {
+                continue;
+            }
+            if (!OperationService.STATUS_PENDING.equalsIgnoreCase(op.getStatus())) {
+                continue;
+            }
+            if (!isCreateTimeTimedOut(op, now)) {
+                continue;
+            }
+            operationService.markFailed(op.getId(), OperationErrorCode.TIMEOUT,
+                    "操作提交后长时间未进入执行状态，已回收为超时", null);
+            log.warn("回收滞留的 PENDING 操作: opId={}, action={}, provider={}",
+                    op.getId(), op.getAction(), op.getProviderCode());
+        }
+    }
+
+    /**
+     * 兜底判超时：整体超时只依赖 create_time，不需要轮询厂商，因此本轮未进入批次的
+     * RUNNING 操作同样必须被判超时，否则批次之外的运行中操作会永远 RUNNING 并持续占用资源互斥
+     */
+    private Set<Long> failTimedOutRunningOperations(Instant now) {
+        Set<Long> timedOutIds = new LinkedHashSet<Long>();
+        Date olderThan = Date.from(now.minusSeconds(timeoutSeconds()));
+        List<CloudOperation> timedOut = operationDao.selectTimedOutRunning(olderThan, REAP_LIMIT);
+        if (timedOut == null || timedOut.isEmpty()) {
+            return timedOutIds;
+        }
+        for (CloudOperation op : timedOut) {
+            if (op == null || op.getId() == null) {
+                continue;
+            }
+            if (!OperationService.STATUS_RUNNING.equalsIgnoreCase(op.getStatus())) {
+                continue;
+            }
+            if (!isCreateTimeTimedOut(op, now)) {
+                continue;
+            }
+            timedOutIds.add(op.getId());
+            failOperationByResourceType(op, OperationErrorCode.TIMEOUT, "异步操作超时（未在本轮轮询窗口内推进）");
+        }
+        return timedOutIds;
+    }
+
+    private static List<CloudOperation> excludeIds(List<CloudOperation> ops, Set<Long> excluded) {
+        List<CloudOperation> result = new ArrayList<CloudOperation>(ops.size());
+        for (CloudOperation op : ops) {
+            if (op == null || op.getId() == null || !excluded.contains(op.getId())) {
+                result.add(op);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 按资源类型选择失败处理方式：虚机需要清理 target_status 与 SSH 探测状态，网络资源需要标记创建行失败
+     */
+    private void failOperationByResourceType(CloudOperation op, String errorCode, String message) {
+        if ("VM".equals(op.getResourceType())) {
+            failOperation(op, loadTargetVms(op), errorCode, message);
+            return;
+        }
+        failNetworkOperation(op, errorCode, message);
+    }
+
+    /**
+     * 网络类操作失败：若失败的是创建操作，把对应资源行标记为 Failed，避免对外报告一个可能并不存在的可用资源
+     */
+    private void failNetworkOperation(CloudOperation op, String errorCode, String message) {
+        markCreateRowFailed(op);
+        operationService.markFailed(op.getId(), errorCode, message, null);
+    }
+
+    private void markCreateRowFailed(CloudOperation op) {
+        if (op.getResourceId() == null) {
+            return;
+        }
+        if (OperationAction.CREATE_VPC.name().equals(op.getAction())) {
+            if (vpcDao == null) {
+                return;
+            }
+            CloudVpc row = vpcDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+            if (row != null) {
+                vpcDao.updateStatus(row.getId(), NetworkResourceStatus.FAILED);
+            }
+        } else if (OperationAction.CREATE_SUBNET.name().equals(op.getAction())) {
+            if (subnetDao == null) {
+                return;
+            }
+            CloudSubnet row = subnetDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+            if (row != null) {
+                subnetDao.updateStatus(row.getId(), NetworkResourceStatus.FAILED);
+            }
+        }
+    }
+
+    /**
+     * 限流跳过的分组必须刷新 update_time，否则它会一直排在批次头部被反复选中，
+     * 导致批次之外的操作永远得不到轮询与超时判定
+     */
+    private void touchGroup(List<CloudOperation> ops) {
+        for (CloudOperation op : ops) {
+            if (op != null && op.getId() != null) {
+                operationService.touch(op.getId());
+            }
+        }
+    }
+
+    private long timeoutSeconds() {
+        return Math.max(1, properties.getOperation().getTimeoutMinutes()) * 60L;
+    }
+
+    private boolean isCreateTimeTimedOut(CloudOperation op, Instant now) {
+        if (op.getCreateTime() == null) {
+            return false;
+        }
+        long elapsedSeconds = Duration.between(op.getCreateTime().toInstant(), now).getSeconds();
+        return elapsedSeconds >= timeoutSeconds();
+    }
+
     private void pollVpcGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
         CloudCredential credential;
         CloudProvider provider;
@@ -218,6 +362,7 @@ public class OperationPoller {
         } catch (ProviderException ex) {
             if (ex.isThrottling()) {
                 log.warn("云厂商限流，跳过本轮 VPC 轮询: provider={}, region={}", groupKey.providerCode, groupKey.regionId);
+                touchGroup(ops);
                 return;
             }
             handleNetworkPollError(ops, ex, now);
@@ -249,7 +394,7 @@ public class OperationPoller {
                 }
             }
             if (isOverallTimedOut(op, now)) {
-                operationService.markFailed(op.getId(), "TIMEOUT", "VPC 异步操作超时", null);
+                failNetworkOperation(op, OperationErrorCode.TIMEOUT, "VPC 异步操作超时");
             } else {
                 operationService.touch(op.getId());
             }
@@ -283,6 +428,7 @@ public class OperationPoller {
         } catch (ProviderException ex) {
             if (ex.isThrottling()) {
                 log.warn("云厂商限流，跳过本轮子网轮询: provider={}, region={}", groupKey.providerCode, groupKey.regionId);
+                touchGroup(ops);
                 return;
             }
             handleNetworkPollError(ops, ex, now);
@@ -314,7 +460,7 @@ public class OperationPoller {
                 }
             }
             if (isOverallTimedOut(op, now)) {
-                operationService.markFailed(op.getId(), "TIMEOUT", "子网异步操作超时", null);
+                failNetworkOperation(op, OperationErrorCode.TIMEOUT, "子网异步操作超时");
             } else {
                 operationService.touch(op.getId());
             }
@@ -323,14 +469,14 @@ public class OperationPoller {
 
     private void failNetworkGroup(List<CloudOperation> ops, String errorCode, String message) {
         for (CloudOperation op : ops) {
-            operationService.markFailed(op.getId(), errorCode, message, null);
+            failNetworkOperation(op, errorCode, message);
         }
     }
 
     private void handleNetworkPollError(List<CloudOperation> ops, ProviderException ex, Instant now) {
         for (CloudOperation op : ops) {
             if (isOverallTimedOut(op, now)) {
-                operationService.markFailed(op.getId(), "TIMEOUT", "操作超时，最近错误: " + ex.getProviderMessage(), null);
+                failNetworkOperation(op, OperationErrorCode.TIMEOUT, "操作超时，最近错误: " + ex.getProviderMessage());
             } else {
                 operationService.touch(op.getId());
             }
@@ -338,7 +484,7 @@ public class OperationPoller {
     }
 
     private static boolean isAvailableStatus(String status) {
-        return status == null || "Available".equalsIgnoreCase(status) || "AVAILABLE".equalsIgnoreCase(status);
+        return status != null && "Available".equalsIgnoreCase(status);
     }
 
     private void pollVmGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {
@@ -387,6 +533,7 @@ public class OperationPoller {
                 if (ex.isThrottling()) {
                     log.warn("云厂商限流，跳过本轮轮询: provider={}, region={}, message={}",
                             groupKey.providerCode, groupKey.regionId, ex.getProviderMessage());
+                    touchGroup(ops);
                     return;
                 }
                 log.warn("云厂商查询实例状态失败，待下轮重试: provider={}, region={}, error={}",
@@ -394,7 +541,7 @@ public class OperationPoller {
                 for (CloudOperation op : ops) {
                     List<CloudVm> vms = opVmsMap.get(op.getId());
                     if (isOverallTimedOut(op, now)) {
-                        failOperation(op, vms, "TIMEOUT", "操作超时，最近错误: " + ex.getProviderMessage());
+                        failOperation(op, vms, OperationErrorCode.TIMEOUT, "操作超时，最近错误: " + ex.getProviderMessage());
                     } else {
                         operationService.touch(op.getId());
                     }
@@ -477,13 +624,13 @@ public class OperationPoller {
             long probeElapsedSeconds = Duration.between(probeStart, now).getSeconds();
             long probeLimitSeconds = Math.max(1, properties.getOperation().getSshProbeTimeoutMinutes()) * 60L;
             if (probeElapsedSeconds >= probeLimitSeconds) {
-                failOperation(op, vms, "TIMEOUT", "云主机已运行但 SSH 22 端口探测超时");
+                failOperation(op, vms, OperationErrorCode.TIMEOUT, "云主机已运行但 SSH 22 端口探测超时");
                 return;
             }
         }
 
         if (isOverallTimedOut(op, now)) {
-            failOperation(op, vms, "TIMEOUT", "创建云主机操作超时");
+            failOperation(op, vms, OperationErrorCode.TIMEOUT, "创建云主机操作超时");
         } else {
             operationService.touch(op.getId());
         }
@@ -505,7 +652,7 @@ public class OperationPoller {
             return;
         }
         if (isOverallTimedOut(op, now)) {
-            failOperation(op, vms, "TIMEOUT", "云主机操作超时，未达到目标状态: " + target);
+            failOperation(op, vms, OperationErrorCode.TIMEOUT, "云主机操作超时，未达到目标状态: " + target);
         } else {
             operationService.touch(op.getId());
         }
@@ -532,7 +679,7 @@ public class OperationPoller {
             }
         }
         if (isOverallTimedOut(op, now)) {
-            failOperation(op, vms, "TIMEOUT", "销毁云主机操作超时");
+            failOperation(op, vms, OperationErrorCode.TIMEOUT, "销毁云主机操作超时");
         } else {
             operationService.touch(op.getId());
         }
@@ -623,12 +770,7 @@ public class OperationPoller {
     }
 
     private boolean isOverallTimedOut(CloudOperation op, Instant now) {
-        if (op.getCreateTime() == null) {
-            return false;
-        }
-        long elapsedSeconds = Duration.between(op.getCreateTime().toInstant(), now).getSeconds();
-        long limitSeconds = Math.max(1, properties.getOperation().getTimeoutMinutes()) * 60L;
-        return elapsedSeconds >= limitSeconds;
+        return isCreateTimeTimedOut(op, now);
     }
 
     private boolean isStsExpired(CloudCredential cred, Instant now) {

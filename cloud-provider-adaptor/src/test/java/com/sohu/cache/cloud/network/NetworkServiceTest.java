@@ -36,6 +36,7 @@ import java.util.Collections;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -228,6 +229,183 @@ public class NetworkServiceTest {
                 .hasMessageContaining("活跃云主机");
         verify(provider, never()).deleteVpc(any(), any(), any());
         verify(provider, never()).deleteSubnet(any(), any(), any());
+    }
+
+    @Test
+    public void syncVpcsKeepsOriginalOwnerWhenRowBelongsToAnotherCredential() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listVpcs(credB, "mock-region-1", null)).thenReturn(
+                Collections.singletonList(new Vpc("vpc-mock-1", "default-vpc", "192.0.2.0/24", true, "Available")));
+
+        CloudVpc existing = new CloudVpc();
+        existing.setId(10L);
+        existing.setCredentialId(1L);
+        existing.setManaged(1);
+        existing.setStatus(NetworkResourceStatus.AVAILABLE);
+        when(vpcDao.selectByCloudId("mock", "mock-region-1", "vpc-mock-1")).thenReturn(existing);
+
+        SyncNetworkResponse res = service.syncVpcs(2L, "mock-region-1");
+
+        assertThat(res.getSynced()).isEqualTo(1);
+        assertThat(res.getAdopted()).isEqualTo(0);
+        // 归属不可被另一个凭证抢走（唯一键不含 credential_id，一行只能有一个归属）
+        assertThat(existing.getCredentialId()).isEqualTo(1L);
+        verify(vpcDao).updateById(existing);
+        verify(vpcDao, never()).insert(any());
+    }
+
+    @Test
+    public void syncVpcsUpdatesRowOwnedBySameCredential() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listVpcs(credB, "mock-region-1", null)).thenReturn(
+                Collections.singletonList(new Vpc("vpc-mock-1", "renamed-vpc", "192.0.2.0/24", true, "Available")));
+
+        CloudVpc existing = new CloudVpc();
+        existing.setId(10L);
+        existing.setCredentialId(2L);
+        existing.setManaged(1);
+        existing.setVpcName("old-name");
+        existing.setStatus(NetworkResourceStatus.AVAILABLE);
+        when(vpcDao.selectByCloudId("mock", "mock-region-1", "vpc-mock-1")).thenReturn(existing);
+
+        service.syncVpcs(2L, "mock-region-1");
+
+        assertThat(existing.getCredentialId()).isEqualTo(2L);
+        assertThat(existing.getVpcName()).isEqualTo("renamed-vpc");
+        verify(vpcDao).updateById(existing);
+    }
+
+    @Test
+    public void syncSubnetsKeepsOriginalOwnerWhenRowBelongsToAnotherCredential() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listSubnets(credB, "mock-region-1", null, null)).thenReturn(
+                Collections.singletonList(new Subnet("subnet-mock-a", "vpc-mock-1", "mock-zone-a", "a", "10.10.2.0/24", 200)));
+
+        CloudSubnet existing = new CloudSubnet();
+        existing.setId(20L);
+        existing.setCredentialId(1L);
+        existing.setManaged(1);
+        existing.setStatus(NetworkResourceStatus.AVAILABLE);
+        when(subnetDao.selectByCloudId("mock", "mock-region-1", "subnet-mock-a")).thenReturn(existing);
+
+        SyncNetworkResponse res = service.syncSubnets(2L, "mock-region-1", null);
+
+        assertThat(res.getSynced()).isEqualTo(1);
+        assertThat(res.getAdopted()).isEqualTo(0);
+        assertThat(existing.getCredentialId()).isEqualTo(1L);
+        verify(subnetDao).updateById(existing);
+        verify(subnetDao, never()).insert(any());
+    }
+
+    @Test
+    public void syncVpcsDoesNotReportInFlightResourceAsAvailable() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listVpcs(credB, "mock-region-1", null)).thenReturn(
+                Collections.singletonList(new Vpc("vpc-mock-1", "default-vpc", "192.0.2.0/24", true, "Available")));
+
+        CloudVpc deleting = new CloudVpc();
+        deleting.setId(30L);
+        deleting.setCredentialId(2L);
+        deleting.setManaged(1);
+        deleting.setStatus(NetworkResourceStatus.DELETING);
+        when(vpcDao.selectByCloudId("mock", "mock-region-1", "vpc-mock-1")).thenReturn(deleting);
+
+        service.syncVpcs(2L, "mock-region-1");
+
+        assertThat(deleting.getStatus()).isEqualTo(NetworkResourceStatus.DELETING);
+    }
+
+    @Test
+    public void syncVpcsKeepsPendingCreationStatus() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listVpcs(credB, "mock-region-1", null)).thenReturn(
+                Collections.singletonList(new Vpc("vpc-mock-1", "default-vpc", "192.0.2.0/24", true, "Available")));
+
+        CloudVpc pending = new CloudVpc();
+        pending.setId(31L);
+        pending.setCredentialId(2L);
+        pending.setManaged(1);
+        pending.setStatus(NetworkResourceStatus.PENDING);
+        when(vpcDao.selectByCloudId("mock", "mock-region-1", "vpc-mock-1")).thenReturn(pending);
+
+        service.syncVpcs(2L, "mock-region-1");
+
+        assertThat(pending.getStatus()).isEqualTo(NetworkResourceStatus.PENDING);
+    }
+
+    @Test
+    public void syncSubnetsDoesNotReportInFlightResourceAsAvailable() {
+        CloudCredential credB = cred(2L, "mock");
+        when(credentialService.loadDto(2L)).thenReturn(credB);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.listSubnets(credB, "mock-region-1", null, null)).thenReturn(
+                Collections.singletonList(new Subnet("subnet-mock-a", "vpc-mock-1", "mock-zone-a", "a", "10.10.2.0/24", 200)));
+
+        CloudSubnet deleting = new CloudSubnet();
+        deleting.setId(21L);
+        deleting.setCredentialId(2L);
+        deleting.setManaged(1);
+        deleting.setStatus(NetworkResourceStatus.DELETING);
+        when(subnetDao.selectByCloudId("mock", "mock-region-1", "subnet-mock-a")).thenReturn(deleting);
+
+        service.syncSubnets(2L, "mock-region-1", null);
+
+        assertThat(deleting.getStatus()).isEqualTo(NetworkResourceStatus.DELETING);
+    }
+
+    @Test
+    public void rejectsVpcPageWhoseOffsetOverflowsInt() {
+        assertThatThrownBy(() -> service.listVpcs(1L, "local", null, Integer.MAX_VALUE, 200))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+        verify(vpcDao, never()).selectPage(any(), any(), any(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void rejectsSubnetPageWhoseOffsetOverflowsInt() {
+        assertThatThrownBy(() -> service.listSubnets(1L, "local", null, null, Integer.MAX_VALUE, 200))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+        verify(subnetDao, never()).selectPage(any(), any(), any(), any(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void marksVpcRowFailedWhenCreateOperationEndsFailed() {
+        CloudCredential mockCred = cred(2L, "mock");
+        when(credentialService.loadDtoForWrite(2L)).thenReturn(mockCred);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.createVpc(mockCred, "mock-region-1", "my-vpc", "10.10.0.0/16", null)).thenReturn("vpc-mock-10");
+        when(vpcDao.insert(any(CloudVpc.class))).thenAnswer(inv -> {
+            ((CloudVpc) inv.getArgument(0)).setId(77L);
+            return 1;
+        });
+        // 行已落库，但操作在回填阶段失败
+        when(operationDao.updateAfterSubmit(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("回填失败"));
+        CloudVpc row = new CloudVpc();
+        row.setId(77L);
+        when(vpcDao.selectByCloudId("mock", "mock-region-1", "vpc-mock-10")).thenReturn(row);
+
+        CreateVpcRequest req = new CreateVpcRequest();
+        req.setCredentialId(2L);
+        req.setRegionId("mock-region-1");
+        req.setName("my-vpc");
+        req.setCidrBlock("10.10.0.0/16");
+
+        assertThatThrownBy(() -> service.createVpc(req, "cachecloud-web"))
+                .isInstanceOf(IllegalStateException.class);
+
+        verify(vpcDao).updateStatus(77L, NetworkResourceStatus.FAILED);
     }
 
     private CloudCredential cred(Long id, String providerCode) {

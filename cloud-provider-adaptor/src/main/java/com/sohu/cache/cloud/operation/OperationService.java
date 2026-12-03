@@ -111,7 +111,10 @@ public class OperationService {
 
         try {
             SyncOutcome outcome = syncPart.apply(op);
-            String finalResourceId = outcome != null ? outcome.getResourceId() : resourceId;
+            String outcomeResourceId = outcome != null ? outcome.getResourceId() : null;
+            // 结局未携带 resource_id 时必须保留提交时的值，否则会抹掉互斥键
+            String finalResourceId = (outcomeResourceId == null || outcomeResourceId.isEmpty())
+                    ? resourceId : outcomeResourceId;
             String providerReqId = outcome != null ? outcome.getProviderRequestId() : null;
             String providerTaskId = outcome != null ? outcome.getProviderTaskId() : null;
             String resultJson = outcome != null ? truncate(outcome.getResultJson(), 4096) : null;
@@ -203,19 +206,17 @@ public class OperationService {
     }
 
     public PageResult<OperationVO> page(String status, String resourceType, String resourceId, int page, int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(200, Math.max(1, size));
-        int offset = (safePage - 1) * safeSize;
+        PageOffset pageOffset = PageOffset.of(page, size);
 
         long total = operationDao.countPage(status, resourceType, resourceId);
         List<CloudOperation> rows = total == 0
                 ? Collections.<CloudOperation>emptyList()
-                : operationDao.selectPage(status, resourceType, resourceId, offset, safeSize);
+                : operationDao.selectPage(status, resourceType, resourceId, pageOffset.getOffset(), pageOffset.getSize());
         List<OperationVO> items = new ArrayList<OperationVO>(rows.size());
         for (CloudOperation row : rows) {
             items.add(toVo(row));
         }
-        return PageResult.of(total, safePage, safeSize, items);
+        return PageResult.of(total, pageOffset.getPage(), pageOffset.getSize(), items);
     }
 
     public void markSuccess(Long operationId, String resultJson) {
