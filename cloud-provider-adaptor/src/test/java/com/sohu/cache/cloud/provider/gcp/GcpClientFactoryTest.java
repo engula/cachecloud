@@ -100,14 +100,39 @@ public class GcpClientFactoryTest {
         impStored.setRoleArn("target-sa@target-byoc-proj.iam.gserviceaccount.com");
         assertThat(factory.buildGoogleCredentials(impStored)).isInstanceOf(ImpersonatedCredentials.class);
 
-        // 5. RUNTIME_IDENTITY
+        // 5. RUNTIME_IDENTITY（含 GCE Metadata Server projectId 回退）
+        GcpClientFactory metaFactory = new GcpClientFactory(registry, properties,
+                () -> GoogleCredentials.create(new AccessToken("unit-test-adc-token", new Date(System.currentTimeMillis() + 3600_000L))),
+                () -> "meta-detected-gcp-proj");
         CloudCredential rt = new CloudCredential();
         rt.setId(5L);
         rt.setProviderCode("gcp");
         rt.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
-        rt.setExtra(Collections.<String, Object>singletonMap("projectId", "host-gcp-proj"));
-        GoogleCredentials gc5 = factory.buildGoogleCredentials(rt);
-        assertThat(factory.resolveProjectId(rt, gc5)).isEqualTo("host-gcp-proj");
+        GoogleCredentials gc5 = metaFactory.buildGoogleCredentials(rt);
+        assertThat(metaFactory.resolveProjectId(rt, gc5)).isEqualTo("meta-detected-gcp-proj");
+
+        // 6. 距过期不足 5 分钟的静态 OAuth2 Token 不触发 IllegalStateException（刷新余量为 0）
+        CloudCredential soonExp = new CloudCredential();
+        soonExp.setProviderCode("gcp");
+        soonExp.setAuthType(CredentialAuthType.STS_TOKEN);
+        soonExp.setSecurityToken("short-lived-oauth2-token");
+        soonExp.setTokenExpiration(new Date(System.currentTimeMillis() + 120_000L)); // 仅剩 2 分钟
+        soonExp.setExtra(Collections.<String, Object>singletonMap("projectId", "oauth-proj"));
+        GoogleCredentials soonCreds = factory.buildGoogleCredentials(soonExp);
+        try {
+            assertThat(soonCreds.getRequestMetadata()).containsKey("Authorization");
+        } catch (Exception ex) {
+            throw new AssertionError("2分钟后过期的静态 OAuth2 Token 不应触发刷新异常", ex);
+        }
+
+        // 7. 无效 SA JSON 错误消息不回显敏感内容
+        CloudCredential badSa = new CloudCredential();
+        badSa.setProviderCode("gcp");
+        badSa.setAuthType(CredentialAuthType.AK_SK);
+        badSa.setAccessKeySecret("{\"bad\":\"SENSITIVE_RAW_SNIPPET_999\"}");
+        assertThatThrownBy(() -> factory.buildGoogleCredentials(badSa))
+                .isInstanceOf(CpaException.class)
+                .hasMessageNotContaining("SENSITIVE_RAW_SNIPPET_999");
     }
 
     @Test

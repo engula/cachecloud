@@ -83,6 +83,9 @@ public class LaunchRequestValidator {
                     problems.add("子网 " + sub.getSubnetId() + " 属于 VPC " + sub.getVpcId() + "，与目标 VPC " + req.getVpcId() + " 不一致");
                 }
                 String effectiveZone = isBlank(slot.getZoneId()) ? sub.getZoneId() : slot.getZoneId();
+                if (isBlank(effectiveZone)) {
+                    problems.add("槽位 #" + slot.getSlotIndex() + " 缺少可用区 zoneId（区域级子网需显式指定可用区）");
+                }
                 if (!isBlank(slot.getZoneId()) && !isBlank(sub.getZoneId()) && !slot.getZoneId().equals(sub.getZoneId())) {
                     problems.add("槽位 #" + slot.getSlotIndex() + " 子网 " + sub.getSubnetId()
                             + " 所在可用区(" + sub.getZoneId() + ")与指定可用区(" + slot.getZoneId() + ")不一致");

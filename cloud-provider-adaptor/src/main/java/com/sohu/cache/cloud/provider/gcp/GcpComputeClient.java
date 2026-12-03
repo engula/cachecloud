@@ -210,7 +210,7 @@ public class GcpComputeClient {
         try {
             Map<String, List<String>> meta = credentials.getRequestMetadata(uri);
             return meta == null ? Collections.<String, List<String>>emptyMap() : meta;
-        } catch (IOException ex) {
+        } catch (IOException | IllegalStateException ex) {
             throw new ProviderException(CODE, "AuthError",
                     "GCP OAuth2 令牌获取或刷新失败: " + ex.getMessage(), null, false, ex);
         }

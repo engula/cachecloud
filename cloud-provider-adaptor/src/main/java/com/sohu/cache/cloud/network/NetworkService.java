@@ -295,7 +295,9 @@ public class NetworkService {
                 adopted++;
             } else {
                 existing.setCredentialId(credentialId);
-                if (!isBlank(live.getZoneId())) {
+                if ("gcp".equalsIgnoreCase(cred.getProviderCode())) {
+                    existing.setZoneId("");
+                } else if (!isBlank(live.getZoneId())) {
                     existing.setZoneId(live.getZoneId());
                 }
                 if (!isBlank(live.getVpcId())) {
@@ -317,7 +319,7 @@ public class NetworkService {
     public OperationVO createSubnet(CreateSubnetRequest req, String clientKey) {
         validateCidr(req.getCidrBlock());
         String region = req.getRegionId().trim();
-        String zone = req.getZoneId().trim();
+        String rawZone = req.getZoneId() == null ? "" : req.getZoneId().trim();
         String vpcId = req.getVpcId().trim();
         if (networkGuard != null) {
             networkGuard.checkTargetVpc(region, vpcId);
@@ -326,6 +328,12 @@ public class NetworkService {
         if (DockerCloudProvider.CODE.equalsIgnoreCase(cred.getProviderCode())) {
             throw new CpaException(ErrorCode.CONFLICT, "本地 Docker 模式不支持创建新子网，请调用 /v1/subnets/sync 纳管预设子网");
         }
+        boolean isGcp = "gcp".equalsIgnoreCase(cred.getProviderCode());
+        if (!isGcp && isBlank(rawZone)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "zoneId 不能为空");
+        }
+        // GCP 子网为区域级（跨可用区共享），持久化 zone_id 为空串以允许该区域任意可用区调度
+        String persistedZone = isGcp ? "" : rawZone;
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
         String requestJson = toSafeJson(subnetCreateSummary(req));
 
@@ -339,13 +347,13 @@ public class NetworkService {
                 requestJson,
                 clientKey,
                 op -> {
-                    String cloudSubnetId = provider.createSubnet(cred, region, zone, vpcId,
+                    String cloudSubnetId = provider.createSubnet(cred, region, persistedZone, vpcId,
                             req.getName().trim(), req.getCidrBlock().trim());
                     CloudSubnet entity = new CloudSubnet();
                     entity.setCredentialId(cred.getId());
                     entity.setProviderCode(cred.getProviderCode());
                     entity.setRegionId(region);
-                    entity.setZoneId(zone);
+                    entity.setZoneId(persistedZone);
                     entity.setVpcId(vpcId);
                     entity.setSubnetId(cloudSubnetId);
                     entity.setSubnetName(req.getName().trim());

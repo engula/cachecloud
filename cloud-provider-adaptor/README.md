@@ -170,7 +170,7 @@ CPA_AK=cachecloud-web CPA_SK="$CPA_SK" bash cloud-provider-adaptor/script/cpa-cu
 |---|---|
 | 应用端口 | `8081`（`online` 仅绑定 `127.0.0.1`，`local` 绑定 `0.0.0.0`） |
 | Actuator 端口 | `8889`（仅暴露 `health,info,metrics,prometheus`） |
-| 数据库 Schema | `cloud_provider_adaptor`（见 `sql/1.0.sql`） |
+| 数据库 Schema | `cloud_provider_adaptor`（见 `sql/1.0.sql` 及 `sql/1.1.sql`） |
 | API 文档 | `/swagger-ui.html`、`/v2/api-docs` |
 
 ## 统一响应与错误码

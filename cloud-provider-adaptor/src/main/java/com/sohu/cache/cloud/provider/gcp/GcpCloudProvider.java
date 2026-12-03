@@ -267,11 +267,15 @@ public class GcpCloudProvider implements CloudProvider {
      */
     @Override
     public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, SecurityGroupSpec spec) {
+        if (isBlank(vpcId)) {
+            throw new CpaException(ErrorCode.INVALID_PARAM, "GCP 配置防火墙规则必须指定 vpcId");
+        }
         GcpComputeClient client = clientFactory.computeClient(credential);
         String rawName = (spec == null || isBlank(spec.getName())) ? "cachecloud-redis-sg" : spec.getName().trim();
         String sgTag = GcpModelMapper.sanitizeRfc1035Name(rawName, "cachecloud-redis-sg");
-        String vpcHash = HmacSigner.sha256Hex((vpcId == null ? "" : vpcId.trim()).getBytes(StandardCharsets.UTF_8)).substring(0, 6);
-        String networkSelfLink = "projects/" + client.getProjectId() + "/global/networks/" + vpcId.trim();
+        String trimmedVpc = vpcId.trim();
+        String vpcHash = HmacSigner.sha256Hex(trimmedVpc.getBytes(StandardCharsets.UTF_8)).substring(0, 6);
+        String networkSelfLink = "projects/" + client.getProjectId() + "/global/networks/" + trimmedVpc;
 
         if (spec != null) {
             List<String> sshCidrs = cleanCidrs(spec.getSshCidrs());
@@ -401,17 +405,29 @@ public class GcpCloudProvider implements CloudProvider {
         String tokenHash = HmacSigner.sha256Hex(tokenSeed.getBytes(StandardCharsets.UTF_8)).substring(0, 8);
 
         List<String> createdIds = new ArrayList<String>(count);
-        for (int i = 0; i < count; i++) {
-            String instanceName = buildInstanceName(request.getNamePrefix(), tokenHash, i + 1);
-            String requestUuid = UUID.nameUUIDFromBytes((tokenSeed + "-" + i).getBytes(StandardCharsets.UTF_8)).toString();
-            Map<String, Object> body = buildInsertInstanceBody(projectId, regionId, zoneId.trim(), instanceName, request);
+        try {
+            for (int i = 0; i < count; i++) {
+                String instanceName = buildInstanceName(request.getNamePrefix(), tokenHash, i + 1);
+                String requestUuid = UUID.nameUUIDFromBytes((tokenSeed + "-" + i).getBytes(StandardCharsets.UTF_8)).toString();
+                Map<String, Object> body = buildInsertInstanceBody(projectId, regionId, zoneId.trim(), instanceName, request);
 
-            client.post("/projects/" + GcpComputeClient.urlEncode(projectId)
-                    + "/zones/" + GcpComputeClient.urlEncode(zoneId.trim())
-                    + "/instances?requestId=" + GcpComputeClient.urlEncode(requestUuid), body);
-            createdIds.add(zoneId.trim() + "/" + instanceName);
+                client.post("/projects/" + GcpComputeClient.urlEncode(projectId)
+                        + "/zones/" + GcpComputeClient.urlEncode(zoneId.trim())
+                        + "/instances?requestId=" + GcpComputeClient.urlEncode(requestUuid), body);
+                createdIds.add(zoneId.trim() + "/" + instanceName);
+            }
+            return createdIds;
+        } catch (RuntimeException ex) {
+            // 批内中途失败时尽力清理已创建的同批 GCE 实例，防止产生孤儿计费实例
+            for (String createdId : createdIds) {
+                try {
+                    deleteInstance(credential, regionId, createdId);
+                } catch (Exception ignored) {
+                    // best-effort rollback
+                }
+            }
+            throw ex;
         }
-        return createdIds;
     }
 
     @Override
@@ -524,9 +540,11 @@ public class GcpCloudProvider implements CloudProvider {
             metaItems.add(metaEntry("user-data", rawCloudInit));
         }
         CpaProperties.Bootstrap bs = properties.getBootstrap();
-        if ("keypair".equalsIgnoreCase(bs.getSshMode()) && !isBlank(bs.getSshPublicKey())) {
+        boolean keypairRequested = !isBlank(request.getSshKeyPairName()) || "keypair".equalsIgnoreCase(bs.getSshMode());
+        if (keypairRequested && !isBlank(bs.getSshPublicKey())) {
             String sshUser = isBlank(bs.getSshUser()) ? "cachecloud-open" : bs.getSshUser().trim();
-            metaItems.add(metaEntry("ssh-keys", sshUser + ":" + bs.getSshPublicKey().trim()));
+            String singleLinePubKey = bs.getSshPublicKey().replace("\r", "").replace("\n", "").trim();
+            metaItems.add(metaEntry("ssh-keys", sshUser + ":" + singleLinePubKey));
         }
         if (!metaItems.isEmpty()) {
             body.put("metadata", Collections.singletonMap("items", metaItems));
@@ -597,11 +615,21 @@ public class GcpCloudProvider implements CloudProvider {
             client.post("/projects/" + proj + "/global/firewalls", body);
         } catch (ProviderException ex) {
             if ("alreadyExists".equalsIgnoreCase(ex.getProviderErrorCode()) || "HTTP_409".equalsIgnoreCase(ex.getProviderErrorCode())) {
-                // 并发创建竞态 -> 幂等回退为补齐 sourceRanges
-                Map<String, Object> patchBody = new LinkedHashMap<String, Object>();
-                patchBody.put("sourceRanges", sourceRanges);
-                patchBody.put("allowed", Collections.singletonList(allowedEntry));
-                client.patch(fwPath, patchBody);
+                // 并发创建竞态 -> 先拉取既有规则并合并 sourceRanges，避免覆盖其他子网 CIDR
+                JsonNode raced = client.getOrNull(fwPath);
+                Set<String> mergedRanges = new LinkedHashSet<String>();
+                if (raced != null && raced.has("sourceRanges") && raced.get("sourceRanges").isArray()) {
+                    for (JsonNode r : raced.get("sourceRanges")) {
+                        mergedRanges.add(r.asText(""));
+                    }
+                }
+                if (!mergedRanges.containsAll(sourceRanges)) {
+                    mergedRanges.addAll(sourceRanges);
+                    Map<String, Object> patchBody = new LinkedHashMap<String, Object>();
+                    patchBody.put("sourceRanges", new ArrayList<String>(mergedRanges));
+                    patchBody.put("allowed", Collections.singletonList(allowedEntry));
+                    client.patch(fwPath, patchBody);
+                }
                 return;
             }
             throw ex;

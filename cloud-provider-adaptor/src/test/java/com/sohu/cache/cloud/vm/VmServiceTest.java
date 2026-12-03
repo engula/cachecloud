@@ -16,6 +16,7 @@ import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.MetadataService;
 import com.sohu.cache.cloud.provider.ProviderException;
 import com.sohu.cache.cloud.provider.model.CloudCredential;
+import com.sohu.cache.cloud.provider.model.Image;
 import com.sohu.cache.cloud.provider.model.InstanceSpec;
 import com.sohu.cache.cloud.provider.model.RunVmRequest;
 import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
@@ -24,6 +25,7 @@ import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
+import com.sohu.cache.cloud.provider.model.Zone;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
 import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
@@ -578,6 +580,69 @@ public class VmServiceTest {
         assertEquals("dev-2vcpu-4gb", est.getSpec().getInstanceType());
         assertFalse("warn 模式下 estimate 应返回跨 VPC 告警", est.getWarnings().isEmpty());
         assertTrue(est.getWarnings().get(0).contains("vpc-home"));
+    }
+
+    @Test
+    public void estimateAndCreatePreserveSlotZoneIdForRegionalGcpSubnetAcrossMultipleZones() {
+        CloudCredential gcpCred = new CloudCredential();
+        gcpCred.setId(9L);
+        gcpCred.setProviderCode("gcp");
+        gcpCred.setAuthType(CredentialAuthType.AK_SK);
+        when(credentialService.loadDto(9L)).thenReturn(gcpCred);
+        when(credentialService.loadDtoForWrite(9L)).thenReturn(gcpCred);
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(provider.code()).thenReturn("gcp");
+        when(metadataService.listZones(eq(9L), eq("us-central1"))).thenReturn(Arrays.asList(
+                new Zone("us-central1-a", "us-central1-a", "us-central1"),
+                new Zone("us-central1-b", "us-central1-b", "us-central1")));
+        when(metadataService.listImages(eq(9L), eq("us-central1"), any())).thenReturn(Collections.singletonList(
+                new Image("projects/ubuntu-os-cloud/global/images/u22", "u22", "ubuntu", "22.04", "x86_64")));
+        InstanceSpec gcpSpec = spec("e2-standard-2", 2, 8192, "x86_64", true, null);
+        when(metadataService.listInstanceSpecs(eq(9L), eq("us-central1"), any())).thenReturn(Collections.singletonList(gcpSpec));
+        // 区域级子网：zoneId 为空串（模拟 synced cloud_subnet）
+        when(provider.listSubnets(any(CloudCredential.class), eq("us-central1"), eq("prod-vpc"), isNull()))
+                .thenReturn(Collections.singletonList(new Subnet("sub-central", "prod-vpc", "", "sub-central", "10.128.0.0/20", 4092)));
+
+        CreateVmRequest req = new CreateVmRequest();
+        req.setCredentialId(9L);
+        req.setRegionId("us-central1");
+        req.setVpcId("prod-vpc");
+        req.setInstanceType("e2-standard-2");
+        req.setImageId("projects/ubuntu-os-cloud/global/images/u22");
+        req.setCount(2);
+        req.setNamePrefix("gcp-ha-");
+        CreateVmRequest.ZonePlan zp = new CreateVmRequest.ZonePlan();
+        zp.setPrimaryZoneId("us-central1-a");
+        zp.setPrimarySubnetId("sub-central");
+        zp.setReplicaZoneIds(Collections.singletonList("us-central1-b"));
+        zp.setReplicaSubnetIds(Collections.singletonList("sub-central"));
+        zp.setAffinityMode("STRICT_ROLE_ZONE");
+        req.setZonePlan(zp);
+
+        com.sohu.cache.cloud.vm.dto.EstimateVmResponse est = vmService.estimate(req);
+        assertEquals(2, est.getZoneAssignments().size());
+        assertEquals("us-central1-a", est.getZoneAssignments().get(0).getZoneId());
+        assertEquals("us-central1-b", est.getZoneAssignments().get(1).getZoneId());
+
+        properties.getBootstrap().setSshPassword("unit-test-gcp-ssh-pass");
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("us-central1-a/gcp-ha-1"))
+                .thenReturn(Collections.singletonList("us-central1-b/gcp-ha-2"));
+
+        vmService.create(req, "cachecloud-web");
+
+        ArgumentCaptor<CloudVm> vmCap = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao, times(2)).insert(vmCap.capture());
+        assertEquals("us-central1-a", vmCap.getAllValues().get(0).getZoneId());
+        assertEquals("us-central1-b", vmCap.getAllValues().get(1).getZoneId());
+
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        assertEquals("us-central1-a", runCap.getAllValues().get(0).getZoneId());
+        assertEquals("us-central1-b", runCap.getAllValues().get(1).getZoneId());
+        assertEquals("us-central1-a", runCap.getAllValues().get(0).getTags().get("cpa:zone"));
+        assertEquals("us-central1-b", runCap.getAllValues().get(1).getTags().get("cpa:zone"));
+        assertNotNull(runCap.getAllValues().get(0).getUserData());
     }
 
     private CloudVm existingVm(Long id, String instanceId, String status, String hostPoolStatus, int managed) {

@@ -3,7 +3,8 @@
 **Design References:** `docs/design/2026-12-01-cloud-provider-adaptor-detailed-design.md` §3.9b, §3.10, §3.16, §3.17, §10
 
 ## Functional Requirements
-- **FR-1 (Credentials & Auth — Zero DDL):**
+- **FR-1 (Credentials, Auth & Schema Migration `sql/1.1.sql`):**
+  - `cloud-provider-adaptor/sql/1.1.sql` widens `cloud_credential.access_key_secret` to `TEXT` (for AES-256-GCM encrypted GCP Service Account JSON), `cloud_vm.instance_id` to `VARCHAR(128)`, and `cloud_operation.resource_id` to `VARCHAR(128)` (for `<zone>/<instanceName>` canonical IDs) without adding new tables or columns.
   - `CredentialService` deserializes `extra_json` into `provider.model.CloudCredential.extra` in both `validateAndBuild` (pre-save verify) and `loadDtoInternal`.
   - `CredentialClientRegistry.cacheKeyOf` incorporates `extra` (sorted entries) so changing `extra.projectId` invalidates cached clients.
   - For `providerCode = "gcp"`:

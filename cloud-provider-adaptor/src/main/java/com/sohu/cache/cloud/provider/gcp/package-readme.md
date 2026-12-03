@@ -4,7 +4,7 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
 
 ## 类清单
 - `GcpClientFactory` — GCP 认证与 REST 客户端工厂（基于官方 `google-auth-library-oauth2-http:1.24.1`）：
-  - 复用现有 4 类 `CredentialAuthType`（零 DDL 变更），`projectId` 从 `extraJson.projectId` 读取（缺省时自动从 SA JSON `project_id`、目标 SA 邮箱或 `GOOGLE_CLOUD_PROJECT` 推断）：
+  - 复用现有 4 类 `CredentialAuthType`（升级脚本见 `sql/1.1.sql`：扩容 `access_key_secret` 至 `TEXT`、`instance_id`/`resource_id` 至 `VARCHAR(128)`），`projectId` 从 `extraJson.projectId` 读取（缺省时依次从目标 SA 邮箱、SA JSON `project_id`、`quotaProjectId`、环境变量或 GCE Metadata Server 推断）：
     - `AK_SK` → `ServiceAccountCredentials`（`accessKeySecret` 存放完整 Service Account JSON；`accessKeyId` 省略时自动提取 `client_email`）
     - `STS_TOKEN` → OAuth2 短期 Access Token（`securityToken` 为 `ya29.*`，`extraJson.projectId` 必填，无需 AK/SK）
     - `ASSUME_ROLE` → 跨项目 Service Account Impersonation（`ImpersonatedCredentials`，`roleArn` 为目标 SA 邮箱 `<sa>@<project>.iam.gserviceaccount.com`，支持 `baseSource=STORED` 与 `baseSource=RUNTIME`）
@@ -28,7 +28,7 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
 - `com.google.auth:google-auth-library-oauth2-http:1.24.1`（字节码 major 52）
 - `com.google.auth:google-auth-library-credentials:1.24.1`（字节码 major 52）
 - `com.google.http-client:google-http-client:1.44.2` / `google-http-client-gson:1.44.2`（字节码 major 51）
-- 经 `mvn dependency:tree` 验证：零 `log4j-api`、零 `io.netty`、零 gRPC。
+- 经 `mvn dependency:tree` 验证：零 `log4j-api`、零 `io.netty`、零 gRPC 运行时（无 `grpc-netty`/`grpc-core`）。
 
 ## 真实 GCP 项目冒烟测试手册（Staging / BYOC）
 

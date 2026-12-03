@@ -138,7 +138,7 @@ public class VmService {
         for (ResolvedSlot slot : launch.slots) {
             assignments.add(new EstimateVmResponse.ZoneAssignment(
                     slot.slotIndex, slot.placementRole, slot.shardIndex,
-                    slot.subnet.getZoneId(), slot.subnet.getSubnetId()));
+                    slot.zoneId, slot.subnet.getSubnetId()));
         }
         Double monthly = computeProjectedMonthlyCost(launch);
         return new EstimateVmResponse(launch.spec, assignments, monthly, launch.warnings);
@@ -147,13 +147,14 @@ public class VmService {
     public OperationVO create(CreateVmRequest req, String createdBy) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, true);
         SshKeyPairRef keyPair = bootstrapService.ensureSshKeyPair(launch.credential, launch.regionId);
-        Subnet firstSubnet = launch.slots.get(0).subnet;
+        ResolvedSlot firstSlot = launch.slots.get(0);
+        Subnet firstSubnet = firstSlot.subnet;
         String sgId = isBlank(req.getSecurityGroupId())
                 ? bootstrapService.ensureSecurityGroup(launch.credential, launch.regionId,
                 launch.vpcId, firstSubnet.getCidrBlock())
                 : req.getSecurityGroupId().trim();
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
-                req, launch.spec, launch.regionId, launch.vpcId, firstSubnet.getZoneId(), firstSubnet.getSubnetId());
+                req, launch.spec, launch.regionId, launch.vpcId, firstSlot.zoneId, firstSubnet.getSubnetId());
         String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
         String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode(), req.getSshMode());
 
@@ -178,7 +179,7 @@ public class VmService {
                         vm.setCredentialId(launch.credential.getId());
                         vm.setProviderCode(launch.credential.getProviderCode());
                         vm.setRegionId(launch.regionId);
-                        vm.setZoneId(slot.subnet.getZoneId());
+                        vm.setZoneId(slot.zoneId);
                         vm.setInstanceId(null);
                         vm.setCreateOperationId(op.getId());
                         vm.setInstanceName(namePrefix + (slot.slotIndex + 1));
@@ -200,10 +201,10 @@ public class VmService {
                         vmDao.insert(vm);
                         allVmIds.add(vm.getId());
 
-                        String gKey = slot.subnet.getZoneId() + "|" + slot.subnet.getSubnetId() + "|" + slot.placementRole;
+                        String gKey = slot.zoneId + "|" + slot.subnet.getSubnetId() + "|" + slot.placementRole;
                         LaunchGroup group = groups.get(gKey);
                         if (group == null) {
-                            group = new LaunchGroup(slot.subnet.getZoneId(), slot.subnet.getSubnetId(), slot.placementRole);
+                            group = new LaunchGroup(slot.zoneId, slot.subnet.getSubnetId(), slot.placementRole);
                             groups.put(gKey, group);
                         }
                         group.vmIds.add(vm.getId());
@@ -730,7 +731,8 @@ public class VmService {
         List<ResolvedSlot> resolvedSlots = new ArrayList<ResolvedSlot>(plannedSlots.size());
         for (ZonePlanner.VmPlacementSlot slot : plannedSlots) {
             Subnet sub = LaunchRequestValidator.resolveSubnet(subnetsById, slot.getSubnetId());
-            resolvedSlots.add(new ResolvedSlot(slot.getSlotIndex(), slot.getPlacementRole(), slot.getShardIndex(), sub));
+            String effectiveZone = !isBlank(slot.getZoneId()) ? slot.getZoneId().trim() : sub.getZoneId();
+            resolvedSlots.add(new ResolvedSlot(slot.getSlotIndex(), slot.getPlacementRole(), slot.getShardIndex(), effectiveZone, sub));
         }
 
         return new ResolvedLaunch(cred, provider, regionId, vpcId, resolvedSlots, spec,
@@ -950,12 +952,14 @@ public class VmService {
         final int slotIndex;
         final String placementRole;
         final int shardIndex;
+        final String zoneId;
         final Subnet subnet;
 
-        ResolvedSlot(int slotIndex, String placementRole, int shardIndex, Subnet subnet) {
+        ResolvedSlot(int slotIndex, String placementRole, int shardIndex, String zoneId, Subnet subnet) {
             this.slotIndex = slotIndex;
             this.placementRole = placementRole;
             this.shardIndex = shardIndex;
+            this.zoneId = zoneId;
             this.subnet = subnet;
         }
     }

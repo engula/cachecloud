@@ -126,6 +126,44 @@ public class LaunchRequestValidatorTest {
         assertThat(problems).anyMatch(p -> p.contains("replicaSubnetIds[1]") && p.contains("不一致"));
     }
 
+    @Test
+    public void validatesRegionalGcpSubnetRequiresExplicitZoneAndAllowsMultiZoneLaunch() {
+        InstanceSpec ok = new InstanceSpec();
+        ok.setInstanceType("e2-standard-2");
+        ok.setCpu(2);
+        ok.setMemoryMb(8192);
+        ok.setArch("x86_64");
+        ok.setEligible(true);
+        Map<String, List<InstanceSpec>> catalog = new HashMap<String, List<InstanceSpec>>();
+        catalog.put("us-central1-a", Collections.singletonList(ok));
+        catalog.put("us-central1-b", Collections.singletonList(ok));
+        List<Image> images = Collections.singletonList(new Image("projects/ubuntu-os-cloud/global/images/u22", "u22", "ubuntu", "22.04", "x86_64"));
+        // GCP 区域级子网：zoneId 为 null / ""
+        Map<String, Subnet> subnets = Collections.singletonMap("sub-central",
+                new Subnet("sub-central", "prod-vpc", null, "sub-central", "10.128.0.0/20", 4092));
+        Set<String> validZones = new HashSet<String>(Arrays.asList("us-central1-a", "us-central1-b"));
+
+        // 1. 区域级子网未显式指定 zoneId -> 400 校验报错
+        CreateVmRequest missingZone = new CreateVmRequest();
+        missingZone.setRegionId("us-central1");
+        missingZone.setVpcId("prod-vpc");
+        missingZone.setSubnetId("sub-central");
+        missingZone.setInstanceType("e2-standard-2");
+        missingZone.setImageId("projects/ubuntu-os-cloud/global/images/u22");
+        missingZone.setCount(1);
+        List<ZonePlanner.VmPlacementSlot> badSlots = Collections.singletonList(
+                new ZonePlanner.VmPlacementSlot(0, "ANY", 0, null, "sub-central"));
+        List<String> badProblems = validator.validate(missingZone, badSlots, catalog, images, subnets, validZones, rules);
+        assertThat(badProblems).anyMatch(p -> p.contains("缺少可用区 zoneId"));
+
+        // 2. 同一区域级子网跨 us-central1-a 与 us-central1-b 显式调度 -> 0 错误
+        List<ZonePlanner.VmPlacementSlot> okSlots = Arrays.asList(
+                new ZonePlanner.VmPlacementSlot(0, "PRIMARY", 0, "us-central1-a", "sub-central"),
+                new ZonePlanner.VmPlacementSlot(1, "REPLICA", 0, "us-central1-b", "sub-central"));
+        List<String> okProblems = validator.validate(missingZone, okSlots, catalog, images, subnets, validZones, rules);
+        assertThat(okProblems).isEmpty();
+    }
+
     private static InstanceSpec ineligibleSpec(String type, int cpu, String reason) {
         InstanceSpec s = new InstanceSpec();
         s.setInstanceType(type);

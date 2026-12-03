@@ -110,10 +110,12 @@ public class GcpCloudProviderTest {
 
     @Test
     public void ensuresFirewallRulesIdempotentlyWith409FallbackAndReturnsSshKeyRef() throws Exception {
-        // SSH 规则已存在且包含目标 CIDR -> 跳过；Redis 规则新建遇到 409 -> 自动 patch；Intra 规则新建成功
+        // SSH 规则已存在且包含目标 CIDR -> 跳过；Redis 规则新建遇到 409 -> 先读再合并 patch；Intra 规则新建成功
         when(computeClient.getOrNull(endsWith("-ssh")))
                 .thenReturn(mapper.readTree("{\"name\":\"fw-ssh\",\"sourceRanges\":[\"10.0.0.1/32\"]}"));
-        when(computeClient.getOrNull(endsWith("-redis"))).thenReturn(null);
+        when(computeClient.getOrNull(endsWith("-redis")))
+                .thenReturn(null)
+                .thenReturn(mapper.readTree("{\"name\":\"fw-redis\",\"sourceRanges\":[\"10.99.0.0/16\"]}"));
         when(computeClient.getOrNull(endsWith("-intra"))).thenReturn(null);
 
         when(computeClient.post(eq("/projects/my-gcp-proj/global/firewalls"), any()))
@@ -127,7 +129,13 @@ public class GcpCloudProviderTest {
         String sgTag = provider.ensureSecurityGroup(cred, "us-central1", "prod-vpc", spec);
         assertThat(sgTag).isEqualTo("cachecloud-redis-sg");
         verify(computeClient, times(2)).post(eq("/projects/my-gcp-proj/global/firewalls"), any());
-        verify(computeClient, times(1)).patch(endsWith("-redis"), any());
+        ArgumentCaptor<Object> patchCap = ArgumentCaptor.forClass(Object.class);
+        verify(computeClient, times(1)).patch(endsWith("-redis"), patchCap.capture());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> mergedPatch = (Map<String, Object>) patchCap.getValue();
+        @SuppressWarnings("unchecked")
+        List<String> mergedRanges = (List<String>) mergedPatch.get("sourceRanges");
+        assertThat(mergedRanges).containsExactlyInAnyOrder("10.99.0.0/16", "10.0.0.0/16");
 
         SshKeyPairRef ref = provider.ensureSshKeyPair(cred, "us-central1", "cachecloud-web", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQtest ops@cc");
         assertThat(ref.getName()).isEqualTo("cachecloud-web");
@@ -215,5 +223,61 @@ public class GcpCloudProviderTest {
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/start", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/stop", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/reset", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void coversPrivateOnlyRunDeterministicRequestIdMidBatchRollbackRegionSpecsAndGetInstance() throws Exception {
+        // 1. assignPublicIp=false -> 不含 accessConfigs，重复相同 clientToken 生成相同 requestId UUID
+        RunVmRequest privReq = new RunVmRequest();
+        privReq.setRegionId("us-central1");
+        privReq.setZoneId("us-central1-a");
+        privReq.setVpcId("prod-vpc");
+        privReq.setSubnetId("sub-central");
+        privReq.setInstanceType("e2-standard-2");
+        privReq.setImageId("projects/ubuntu-os-cloud/global/images/u22");
+        privReq.setCount(1);
+        privReq.setAssignPublicIp(false);
+
+        provider.runInstances(cred, privReq, "same-token-1");
+        provider.runInstances(cred, privReq, "same-token-1");
+        ArgumentCaptor<String> pCap = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Object> bCap = ArgumentCaptor.forClass(Object.class);
+        verify(computeClient, times(2)).post(pCap.capture(), bCap.capture());
+        assertThat(pCap.getAllValues().get(0)).isEqualTo(pCap.getAllValues().get(1));
+        Map<String, Object> body = (Map<String, Object>) bCap.getAllValues().get(0);
+        List<Map<String, Object>> nics = (List<Map<String, Object>>) body.get("networkInterfaces");
+        assertThat(nics.get(0)).doesNotContainKey("accessConfigs");
+
+        // 2. 批内第 2 台失败 -> 回滚删除第 1 台已建实例，避免孤儿计费
+        RunVmRequest batchReq = new RunVmRequest();
+        batchReq.setRegionId("us-central1");
+        batchReq.setZoneId("us-central1-a");
+        batchReq.setInstanceType("e2-standard-2");
+        batchReq.setImageId("projects/ubuntu-os-cloud/global/images/u22");
+        batchReq.setCount(2);
+        batchReq.setNamePrefix("rb-");
+        when(computeClient.post(contains("/zones/us-central1-a/instances?requestId="), any()))
+                .thenReturn(mapper.createObjectNode())
+                .thenThrow(new ProviderException("gcp", "quotaExceeded", "Quota exceeded"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> provider.runInstances(cred, batchReq, "batch-rb"))
+                .isInstanceOf(ProviderException.class);
+        verify(computeClient, times(1)).delete(contains("/zones/us-central1-a/instances/rb-"));
+
+        // 3. listInstanceSpecs(zoneId=null) 区域聚合去重 + getInstance 404/裸名回退
+        Map<String, List<JsonNode>> specAgg = new LinkedHashMap<String, List<JsonNode>>();
+        specAgg.put("zones/us-central1-a", Collections.singletonList(
+                mapper.readTree("{\"name\":\"e2-standard-2\",\"guestCpus\":2,\"memoryMb\":8192}")));
+        specAgg.put("zones/us-central1-b", Collections.singletonList(
+                mapper.readTree("{\"name\":\"e2-standard-2\",\"guestCpus\":2,\"memoryMb\":8192}")));
+        specAgg.put("zones/us-west1-a", Collections.singletonList(
+                mapper.readTree("{\"name\":\"n2-standard-4\",\"guestCpus\":4,\"memoryMb\":16384}")));
+        when(computeClient.getAggregatedItems(eq("/projects/my-gcp-proj/aggregated/machineTypes"), eq("machineTypes"), anyInt()))
+                .thenReturn(specAgg);
+        List<InstanceSpec> regionSpecs = provider.listInstanceSpecs(cred, "us-central1", null);
+        assertThat(regionSpecs).extracting(InstanceSpec::getInstanceType).containsExactly("e2-standard-2");
+
+        when(computeClient.getOrNull("/projects/my-gcp-proj/zones/us-central1-a/instances/gone")).thenReturn(null);
+        assertThat(provider.getInstance(cred, "us-central1", "us-central1-a/gone")).isNull();
     }
 }

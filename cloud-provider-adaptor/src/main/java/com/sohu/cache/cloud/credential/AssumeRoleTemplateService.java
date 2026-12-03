@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 生成 AWS IAM / 阿里云 RAM 跨账号 ASSUME_ROLE 信任策略、最小权限策略与 CLI 配置命令
+ * 生成 AWS IAM / 阿里云 RAM / GCP Service Account 跨账号 ASSUME_ROLE 信任策略、最小权限策略与 CLI 配置命令
  */
 @Service
 public class AssumeRoleTemplateService {

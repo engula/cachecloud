@@ -20,7 +20,7 @@ import java.util.Optional;
 
 /**
  * 宿主机云元数据探测器（§3.16）：
- * 支持阿里云 (100.100.100.200) 与 AWS IMDSv2 (169.254.169.254)，默认 1s 超时，任何异常永不向外抛出。
+ * 支持阿里云 (100.100.100.200)、AWS IMDSv2 (169.254.169.254) 与 GCP Metadata Server (metadata.google.internal)，默认 1s 超时，任何异常永不向外抛出。
  */
 @Component
 public class InstanceMetadataDetector {

@@ -36,9 +36,9 @@ public class SecretMaskingConverter extends MessageConverter {
     private static final Pattern CLOUD_AK_PATTERN = Pattern.compile(
             "\\b((?:AKIA|ASIA)[0-9A-Z]{16}|(?:LTAI|STS\\.)[0-9A-Za-z]{12,32})\\b");
 
-    /** GCP OAuth2 Access Token 特征串 (ya29.*) */
+    /** GCP OAuth2 Access Token 特征串 (ya29.*，不加尾部 \b 避免以 '-' 或 '.' 结尾时漏脱敏) */
     private static final Pattern GCP_OAUTH_TOKEN_PATTERN = Pattern.compile(
-            "\\bya29\\.[0-9A-Za-z._-]{20,}\\b");
+            "\\bya29\\.[0-9A-Za-z._-]{20,}");
 
     /** PEM 私钥块 */
     private static final Pattern PEM_PRIVATE_KEY_PATTERN = Pattern.compile(

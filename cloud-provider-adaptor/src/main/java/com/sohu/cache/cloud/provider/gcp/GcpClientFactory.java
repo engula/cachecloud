@@ -16,11 +16,16 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * GCP 客户端工厂（§3.9b）：
@@ -36,26 +41,37 @@ public class GcpClientFactory {
 
     public static final String COMPUTE_SCOPE = "https://www.googleapis.com/auth/compute";
     public static final String CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+    public static final String GCP_METADATA_PROJECT_URL = "http://metadata.google.internal/computeMetadata/v1/project/project-id";
     private static final String DEFAULT_REGION = "us-central1";
     private static final int MIN_IMPERSONATION_LIFETIME_SECONDS = 300;
     private static final int MAX_IMPERSONATION_LIFETIME_SECONDS = 3600;
+    private static final int METADATA_TIMEOUT_MS = 1000;
 
     private final CredentialClientRegistry clientRegistry;
     private final CpaProperties properties;
     private final DefaultCredentialsLoader defaultCredentialsLoader;
+    private final Supplier<String> metadataProjectIdLoader;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
     public GcpClientFactory(CredentialClientRegistry clientRegistry, CpaProperties properties) {
-        this(clientRegistry, properties, GoogleCredentials::getApplicationDefault);
+        this(clientRegistry, properties, GoogleCredentials::getApplicationDefault, GcpClientFactory::fetchProjectIdFromMetadata);
     }
 
     GcpClientFactory(CredentialClientRegistry clientRegistry,
                      CpaProperties properties,
                      DefaultCredentialsLoader defaultCredentialsLoader) {
+        this(clientRegistry, properties, defaultCredentialsLoader, () -> null);
+    }
+
+    GcpClientFactory(CredentialClientRegistry clientRegistry,
+                     CpaProperties properties,
+                     DefaultCredentialsLoader defaultCredentialsLoader,
+                     Supplier<String> metadataProjectIdLoader) {
         this.clientRegistry = clientRegistry;
         this.properties = properties == null ? new CpaProperties() : properties;
         this.defaultCredentialsLoader = defaultCredentialsLoader;
+        this.metadataProjectIdLoader = metadataProjectIdLoader == null ? () -> null : metadataProjectIdLoader;
     }
 
     public GcpComputeClient computeClient(CloudCredential credential) {
@@ -100,7 +116,8 @@ public class GcpClientFactory {
             if (isBlank(credential.getSecurityToken())) {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "GCP STS_TOKEN 凭证缺少 OAuth2 securityToken");
             }
-            return GoogleCredentials.create(new AccessToken(credential.getSecurityToken().trim(), credential.getTokenExpiration()));
+            // 静态 OAuth2 Token 不可刷新：expiration 传 null 禁止内部提前 5 分钟触发 refreshAccessToken() 抛 IllegalStateException（由 CredentialService 统一执行过期守卫）
+            return GoogleCredentials.create(new AccessToken(credential.getSecurityToken().trim(), null));
         }
         if (authType == CredentialAuthType.ASSUME_ROLE) {
             if (isBlank(credential.getRoleArn())) {
@@ -165,13 +182,23 @@ public class GcpClientFactory {
                 // ignore non-json
             }
         }
-        // 5. RUNTIME_IDENTITY 环境变量回退
+        // 5. quotaProjectId 回退（ADC / UserCredentials）
+        if (googleCredentials != null && !isBlank(googleCredentials.getQuotaProjectId())) {
+            return googleCredentials.getQuotaProjectId().trim();
+        }
+        // 6. RUNTIME_IDENTITY 环境变量及 GCE Metadata Server 回退
         String envProj = System.getenv("GOOGLE_CLOUD_PROJECT");
         if (isBlank(envProj)) {
             envProj = System.getenv("GCLOUD_PROJECT");
         }
         if (!isBlank(envProj)) {
             return envProj.trim();
+        }
+        if (credential.getAuthType() == CredentialAuthType.RUNTIME_IDENTITY) {
+            String metaProj = metadataProjectIdLoader.get();
+            if (!isBlank(metaProj)) {
+                return metaProj.trim();
+            }
         }
         throw new CpaException(ErrorCode.INVALID_PARAM,
                 "GCP 凭证缺少 projectId（请在 extraJson 中配置 {\"projectId\":\"...\"} 或使用含 project_id 的 Service Account JSON）");
@@ -201,7 +228,41 @@ public class GcpClientFactory {
             return ServiceAccountCredentials.fromStream(
                     new ByteArrayInputStream(saJson.trim().getBytes(StandardCharsets.UTF_8)));
         } catch (IOException ex) {
-            throw new CpaException(ErrorCode.INVALID_PARAM, "GCP Service Account JSON 无效: " + ex.getMessage());
+            throw new CpaException(ErrorCode.INVALID_PARAM, "GCP Service Account JSON 无效，请检查 JSON 结构与私钥格式");
+        }
+    }
+
+    static String fetchProjectIdFromMetadata() {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(GCP_METADATA_PROJECT_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(METADATA_TIMEOUT_MS);
+            conn.setReadTimeout(METADATA_TIMEOUT_MS);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Metadata-Flavor", "Google");
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                return null;
+            }
+            try (InputStream in = conn.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[512];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                String value = new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+                return value.isEmpty() ? null : value;
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 

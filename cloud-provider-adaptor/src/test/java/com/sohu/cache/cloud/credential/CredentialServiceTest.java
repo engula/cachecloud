@@ -568,5 +568,43 @@ public class CredentialServiceTest {
         okRole.setBaseSource("RUNTIME");
         okRole.setRoleArn("target-sa@byoc-proj.iam.gserviceaccount.com");
         service.create(okRole, false, "cachecloud-web", "127.0.0.1");
+
+        // 4. 非法 GCP SA JSON 与缺少 projectId 的 GCP STS_TOKEN 均被 400 拦截
+        CreateCredentialRequest invalidSa = new CreateCredentialRequest();
+        invalidSa.setName("gcp-bad-sa");
+        invalidSa.setProviderCode("gcp");
+        invalidSa.setAuthType(CredentialAuthType.AK_SK);
+        invalidSa.setAccessKeySecret("{\"type\":\"authorized_user\"}");
+        assertThatThrownBy(() -> service.create(invalidSa, false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        CreateCredentialRequest noProjOauth = new CreateCredentialRequest();
+        noProjOauth.setName("gcp-oauth-noproj");
+        noProjOauth.setProviderCode("gcp");
+        noProjOauth.setAuthType(CredentialAuthType.STS_TOKEN);
+        noProjOauth.setSecurityToken("unit-test-oauth-tok-2");
+        noProjOauth.setTokenExpiration(Date.from(Instant.ofEpochSecond(1730419200L + 3600L)));
+        assertThatThrownBy(() -> service.create(noProjOauth, false, "cachecloud-web", "127.0.0.1"))
+                .isInstanceOf(CpaException.class)
+                .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
+
+        // 5. GCP ASSUME_ROLE (baseSource=STORED) 与 RUNTIME_IDENTITY（带 projectId 区分指纹）
+        CreateCredentialRequest storedRole = new CreateCredentialRequest();
+        storedRole.setName("gcp-imp-stored");
+        storedRole.setProviderCode("gcp");
+        storedRole.setAuthType(CredentialAuthType.ASSUME_ROLE);
+        storedRole.setBaseSource("STORED");
+        storedRole.setAccessKeySecret("{\"type\":\"service_account\",\"project_id\":\"base-proj\","
+                + "\"client_email\":\"base@base-proj.iam.gserviceaccount.com\",\"private_key\":\"unit-test-pem\"}");
+        storedRole.setRoleArn("target2@byoc-proj.iam.gserviceaccount.com");
+        service.create(storedRole, false, "cachecloud-web", "127.0.0.1");
+
+        CreateCredentialRequest gcpRuntime = new CreateCredentialRequest();
+        gcpRuntime.setName("gcp-rt");
+        gcpRuntime.setProviderCode("gcp");
+        gcpRuntime.setAuthType(CredentialAuthType.RUNTIME_IDENTITY);
+        gcpRuntime.setExtraJson("{\"projectId\":\"host-proj\"}");
+        service.create(gcpRuntime, false, "cachecloud-web", "127.0.0.1");
     }
 }

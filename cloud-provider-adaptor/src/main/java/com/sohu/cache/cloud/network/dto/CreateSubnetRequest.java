@@ -19,7 +19,6 @@ public class CreateSubnetRequest {
     @Size(max = 64, message = "regionId 长度不能超过 64")
     private String regionId;
 
-    @NotBlank(message = "zoneId 不能为空")
     @Size(max = 64, message = "zoneId 长度不能超过 64")
     private String zoneId;
 
