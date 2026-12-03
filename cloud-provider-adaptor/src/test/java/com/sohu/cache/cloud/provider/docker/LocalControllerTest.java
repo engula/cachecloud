@@ -5,9 +5,14 @@ import com.sohu.cache.cloud.common.RequestIdFilter;
 import com.sohu.cache.cloud.config.CpaProperties;
 import org.junit.Before;
 import org.junit.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -36,7 +41,7 @@ public class LocalControllerTest {
 
         CpaProperties props = new CpaProperties();
         props.getDocker().setEnabled(true);
-        LocalController controller = new LocalController(engine, props, null);
+        LocalController controller = new LocalController(engine, props);
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .addFilters(new RequestIdFilter())
@@ -86,7 +91,9 @@ public class LocalControllerTest {
         when(jdbc.update(anyString(), eq("docker"))).thenReturn(3);
         CpaProperties props = new CpaProperties();
         props.getDocker().setEnabled(true);
-        MockMvc mvcWithDb = MockMvcBuilders.standaloneSetup(new LocalController(engine, props, jdbc))
+        LocalController controller = new LocalController(engine, props);
+        controller.setJdbcTemplate(jdbc);
+        MockMvc mvcWithDb = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
 
@@ -95,5 +102,33 @@ public class LocalControllerTest {
                 .andExpect(jsonPath("$.data.terminatedVmRows").value(3));
 
         verify(jdbc).update(anyString(), eq("docker"));
+    }
+
+    @Test
+    public void resetWorksWithoutJdbcTemplateBean() throws Exception {
+        mockMvc.perform(post("/v1/local/reset"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.terminatedVmRows").value(0));
+    }
+
+    @Test
+    public void injectsOptionalJdbcTemplateThroughAutowiredSetter() throws Exception {
+        Method setter = LocalController.class.getMethod("setJdbcTemplate", JdbcTemplate.class);
+        Autowired autowired = setter.getAnnotation(Autowired.class);
+
+        assertThat(autowired).isNotNull();
+        assertThat(autowired.required()).isFalse();
+    }
+
+    @Test
+    public void doesNotPutAutowiredOnConstructorParameter() {
+        for (Constructor<?> ctor : LocalController.class.getConstructors()) {
+            for (Annotation[] paramAnnotations : ctor.getParameterAnnotations()) {
+                for (Annotation annotation : paramAnnotations) {
+                    // 构造器参数上的 @Autowired(required=false) 不被 Spring 支持
+                    assertThat(annotation).isNotInstanceOf(Autowired.class);
+                }
+            }
+        }
     }
 }

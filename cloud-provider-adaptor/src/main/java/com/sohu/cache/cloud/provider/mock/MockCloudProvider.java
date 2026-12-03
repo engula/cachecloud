@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -44,8 +45,18 @@ public class MockCloudProvider implements CloudProvider {
     private final Map<String, Subnet> subnets = new ConcurrentHashMap<String, Subnet>();
     private final Map<String, VmInstance> instances = new ConcurrentHashMap<String, VmInstance>();
     private final Map<String, List<String>> clientTokens = new ConcurrentHashMap<String, List<String>>();
+    /** 实例 ID -> 已分配的私网 IP（实例被删除后仍保留，重建时复用同一个地址） */
+    private final Map<String, String> instanceIps = new ConcurrentHashMap<String, String>();
+    /** 已发放的私网 IP，任何地址都不会发放两次 */
+    private final Set<String> usedIps = ConcurrentHashMap.newKeySet();
+    /** 重启倒计时：重启后先报告 REBOOTING，下一次轮询才回到运行态 */
+    private final Map<String, Integer> rebootCountdowns = new ConcurrentHashMap<String, Integer>();
     private final AtomicInteger seq = new AtomicInteger(10);
-    private final AtomicInteger ipOctet = new AtomicInteger(11);
+
+    /** 未指定/未知子网时使用的默认子网网段 */
+    private static final String DEFAULT_SUBNET_CIDR = "192.0.2.0/25";
+    /** 重启后处于 REBOOTING 的可观测轮询次数 */
+    private static final int REBOOT_OBSERVABLE_POLLS = 2;
 
     public MockCloudProvider() {
         Vpc defaultVpc = new Vpc("vpc-mock-1", "mock-default-vpc", "192.0.2.0/24", true, "Available");
@@ -214,39 +225,117 @@ public class MockCloudProvider implements CloudProvider {
 
     @Override
     public synchronized List<String> runInstances(CloudCredential credential, RunVmRequest request, String clientToken) {
-        if (clientToken != null && clientTokens.containsKey(clientToken)) {
-            return new ArrayList<String>(clientTokens.get(clientToken));
-        }
         int count = Math.max(1, request.getCount());
+        if (clientToken != null) {
+            List<String> recorded = clientTokens.get(clientToken);
+            if (recorded != null) {
+                // 幂等重试：必须返回同一批实例 ID；若实例记录已被清理则按原 ID 重建，
+                // 否则重试会拿到已不存在的实例 ID
+                for (String id : recorded) {
+                    if (!instances.containsKey(id)) {
+                        instances.put(id, newInstance(id, request));
+                    }
+                }
+                return new ArrayList<String>(recorded);
+            }
+        }
         List<String> ids = new ArrayList<String>(count);
         for (int i = 0; i < count; i++) {
             int n = seq.getAndIncrement();
             String id = String.format("i-mock-%04d", n);
-            VmInstance vm = new VmInstance();
-            vm.setInstanceId(id);
-            vm.setName((request.getNamePrefix() == null ? "mock-vm-" : request.getNamePrefix()) + n);
-            vm.setInstanceType(request.getInstanceType() == null ? "mock-2vcpu-4gb" : request.getInstanceType());
-            vm.setImageId(request.getImageId());
-            vm.setVpcId(request.getVpcId());
-            vm.setSubnetId(request.getSubnetId());
-            vm.setZoneId(request.getZoneId());
-            vm.setPrivateIp("192.0.2." + (ipOctet.getAndIncrement() % 240 + 10));
-            vm.setStatus(VmStatus.PENDING);
-            vm.setCpu(2);
-            vm.setMemoryGb(4);
-            vm.setDiskGb((request.getSystemDiskGb() == null ? 40 : request.getSystemDiskGb())
-                    + (request.getDataDiskGb() == null ? 0 : request.getDataDiskGb()));
-            vm.setOsType(request.getOsType() == null ? "ubuntu" : request.getOsType());
-            vm.setChargeType(request.getChargeType() == null ? "PostPaid" : request.getChargeType());
-            vm.setPlacementRole(request.getPlacementRole() == null ? "ANY" : request.getPlacementRole());
-            vm.setTags(request.getTags() == null ? new HashMap<String, String>() : new LinkedHashMap<String, String>(request.getTags()));
-            instances.put(id, vm);
+            instances.put(id, newInstance(id, request));
             ids.add(id);
         }
         if (clientToken != null) {
             clientTokens.put(clientToken, new ArrayList<String>(ids));
         }
         return ids;
+    }
+
+    private VmInstance newInstance(String id, RunVmRequest request) {
+        VmInstance vm = new VmInstance();
+        vm.setInstanceId(id);
+        vm.setName((request.getNamePrefix() == null ? "mock-vm-" : request.getNamePrefix()) + id);
+        vm.setInstanceType(request.getInstanceType() == null ? "mock-2vcpu-4gb" : request.getInstanceType());
+        vm.setImageId(request.getImageId());
+        vm.setVpcId(request.getVpcId());
+        vm.setSubnetId(request.getSubnetId());
+        vm.setZoneId(request.getZoneId());
+        vm.setPrivateIp(allocatePrivateIp(request.getSubnetId(), id));
+        vm.setStatus(VmStatus.PENDING);
+        vm.setCpu(2);
+        vm.setMemoryGb(4);
+        vm.setDiskGb((request.getSystemDiskGb() == null ? 40 : request.getSystemDiskGb())
+                + (request.getDataDiskGb() == null ? 0 : request.getDataDiskGb()));
+        vm.setOsType(request.getOsType() == null ? "ubuntu" : request.getOsType());
+        vm.setChargeType(request.getChargeType() == null ? "PostPaid" : request.getChargeType());
+        vm.setPlacementRole(request.getPlacementRole() == null ? "ANY" : request.getPlacementRole());
+        vm.setTags(request.getTags() == null ? new HashMap<String, String>() : new LinkedHashMap<String, String>(request.getTags()));
+        return vm;
+    }
+
+    /**
+     * 按请求子网的 CIDR 分配私网 IP：地址必须落在该子网内，且同一个地址不会发放两次
+     */
+    private String allocatePrivateIp(String subnetId, String instanceId) {
+        String existing = instanceIps.get(instanceId);
+        if (existing != null) {
+            return existing;
+        }
+        Subnet subnet = subnetId == null ? null : subnets.get(subnetId);
+        String cidr = (subnet != null && subnet.getCidrBlock() != null && !subnet.getCidrBlock().trim().isEmpty())
+                ? subnet.getCidrBlock().trim() : DEFAULT_SUBNET_CIDR;
+        long[] range = usableHostRange(cidr);
+        for (long candidate = range[0]; candidate <= range[1]; candidate++) {
+            String ip = longToIpv4(candidate);
+            if (usedIps.add(ip)) {
+                instanceIps.put(instanceId, ip);
+                return ip;
+            }
+        }
+        throw new ProviderException(CODE, "IpExhausted", "模拟云子网 " + cidr + " 可用 IP 已耗尽");
+    }
+
+    /**
+     * 计算子网内可用主机地址区间（不含网络号与广播地址）
+     */
+    private static long[] usableHostRange(String cidr) {
+        if (cidr == null || !cidr.contains("/")) {
+            throw new ProviderException(CODE, "InvalidSubnetCidr", "非法的子网 CIDR: " + cidr);
+        }
+        String[] parts = cidr.trim().split("/");
+        long networkIp = ipv4ToLong(parts[0]);
+        int prefix = Integer.parseInt(parts[1]);
+        if (prefix < 8 || prefix > 30) {
+            throw new ProviderException(CODE, "InvalidSubnetCidr", "不支持的子网掩码位数: " + prefix);
+        }
+        long mask = (0xFFFFFFFFL << (32 - prefix)) & 0xFFFFFFFFL;
+        long network = networkIp & mask;
+        long broadcast = network | (~mask & 0xFFFFFFFFL);
+        return new long[]{network + 1L, broadcast - 1L};
+    }
+
+    private static long ipv4ToLong(String ip) {
+        String[] octets = ip.split("\\.");
+        if (octets.length != 4) {
+            throw new ProviderException(CODE, "InvalidSubnetCidr", "非法的 IPv4 地址: " + ip);
+        }
+        long value = 0L;
+        for (int i = 0; i < 4; i++) {
+            int o = Integer.parseInt(octets[i]);
+            if (o < 0 || o > 255) {
+                throw new ProviderException(CODE, "InvalidSubnetCidr", "非法的 IPv4 地址: " + ip);
+            }
+            value = (value << 8) | (o & 0xFFL);
+        }
+        return value;
+    }
+
+    private static String longToIpv4(long value) {
+        return ((value >> 24) & 0xFF) + "."
+                + ((value >> 16) & 0xFF) + "."
+                + ((value >> 8) & 0xFF) + "."
+                + (value & 0xFF);
     }
 
     @Override
@@ -263,7 +352,10 @@ public class MockCloudProvider implements CloudProvider {
 
     @Override
     public synchronized void rebootInstance(CloudCredential credential, String regionId, String instanceId, boolean force) {
-        requireInstance(instanceId);
+        VmInstance vm = requireInstance(instanceId);
+        // 与真实 provider 一致：重启先进入 REBOOTING，下一次轮询才回到运行态
+        rebootCountdowns.put(instanceId, REBOOT_OBSERVABLE_POLLS);
+        vm.setStatus(VmStatus.REBOOTING);
     }
 
     @Override
@@ -289,6 +381,14 @@ public class MockCloudProvider implements CloudProvider {
             vm.setStatus(VmStatus.STOPPED);
         } else if (vm.getStatus() == VmStatus.TERMINATING) {
             vm.setStatus(VmStatus.TERMINATED);
+        } else if (vm.getStatus() == VmStatus.REBOOTING) {
+            Integer countdown = rebootCountdowns.get(vm.getInstanceId());
+            if (countdown != null && countdown > 1) {
+                rebootCountdowns.put(vm.getInstanceId(), countdown - 1);
+            } else {
+                rebootCountdowns.remove(vm.getInstanceId());
+                vm.setStatus(VmStatus.RUNNING);
+            }
         }
     }
 

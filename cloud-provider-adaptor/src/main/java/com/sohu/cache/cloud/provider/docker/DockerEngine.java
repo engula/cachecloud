@@ -19,6 +19,11 @@ public interface DockerEngine {
 
     DockerInspectInfo inspect(String containerId, String networkName);
 
+    /**
+     * 按容器名查找容器（用于回收名字确定但 ID 未知的孤儿容器）；不存在时返回 null
+     */
+    DockerInspectInfo inspectByName(String containerName, String networkName);
+
     List<DockerInspectInfo> inspectAll(List<String> containerIds, String networkName);
 
     List<DockerPsEntry> ps(String labelFilter);

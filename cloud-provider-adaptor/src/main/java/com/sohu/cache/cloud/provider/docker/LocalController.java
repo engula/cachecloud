@@ -27,14 +27,19 @@ public class LocalController {
 
     private final DockerEngine dockerEngine;
     private final CpaProperties properties;
-    private final JdbcTemplate jdbcTemplate;
+    private JdbcTemplate jdbcTemplate;
 
-    @Autowired
-    public LocalController(DockerEngine dockerEngine,
-                           CpaProperties properties,
-                           @Autowired(required = false) JdbcTemplate jdbcTemplate) {
+    public LocalController(DockerEngine dockerEngine, CpaProperties properties) {
         this.dockerEngine = dockerEngine;
         this.properties = properties;
+    }
+
+    /**
+     * JdbcTemplate 为可选依赖：构造器参数上的 required=false 不被 Spring 支持，
+     * 可选依赖必须用字段/Setter 注入
+     */
+    @Autowired(required = false)
+    public void setJdbcTemplate(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
     }
 

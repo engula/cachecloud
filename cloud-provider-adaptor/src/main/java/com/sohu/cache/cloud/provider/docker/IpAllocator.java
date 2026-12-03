@@ -1,6 +1,8 @@
 package com.sohu.cache.cloud.provider.docker;
 
 import com.sohu.cache.cloud.provider.ProviderException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Set;
 
@@ -8,6 +10,8 @@ import java.util.Set;
  * 本地 Docker 桥接网络静态 IPv4 分配器：从 ip-start 向上寻找最低未占用地址，永不分配网络号、网关(.1)或广播地址
  */
 public final class IpAllocator {
+
+    private static final Logger log = LoggerFactory.getLogger(IpAllocator.class);
 
     private IpAllocator() {
     }
@@ -36,7 +40,14 @@ public final class IpAllocator {
         if (ipStart != null && !ipStart.trim().isEmpty()) {
             long parsedStart = ipv4ToLong(ipStart.trim());
             if ((parsedStart & mask) == network) {
-                start = Math.max(firstHost, parsedStart);
+                if (parsedStart > lastHost) {
+                    // ip-start 落在子网内但已越过最后一个可用主机：不能因此误报 IP 耗尽
+                    log.warn("配置的 ip-start={} 超出子网 {} 的可用主机范围(最后一个可用地址={})，回退到第一个可用地址",
+                            ipStart.trim(), subnetCidr.trim(), longToIpv4(lastHost));
+                    start = firstHost;
+                } else {
+                    start = Math.max(firstHost, parsedStart);
+                }
             } else {
                 // 当宿主机覆盖了实际子网时，保留原 ipStart 的主机偏移量（如 .11）
                 long hostOffset = parsedStart & (~mask & 0xFFFFFFFFL);

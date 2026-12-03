@@ -27,6 +27,10 @@ public final class DockerModelMapper {
     public static final String LABEL_SUBNET_ID = "cpa.subnetId";
     public static final String LABEL_INSTANCE_TYPE = "cpa.instanceType";
     public static final String LABEL_OS_TYPE = "cpa.osType";
+    public static final String LABEL_DISK_GB = "cpa.diskGb";
+
+    /** 内部标签前缀：不暴露给用户的实例 tag */
+    private static final String INTERNAL_LABEL_PREFIX = "cpa.";
 
     private static final Pattern SPEC_PATTERN = Pattern.compile("^([^(\\s]+)\\((\\d+),(\\d+),([^)\\s]+)\\)$");
     private static final Pattern IMAGE_PATTERN = Pattern.compile("^([^(\\s]+)\\(([^)\\s]+)\\)$");
@@ -83,12 +87,45 @@ public final class DockerModelMapper {
         if (info.getMemoryBytes() > 0) {
             vm.setMemoryGb((int) Math.max(1L, Math.ceil(info.getMemoryBytes() / (1024.0 * 1024.0 * 1024.0))));
         }
-        vm.setDiskGb(defaultDiskGb);
+        vm.setDiskGb(resolveDiskGb(labels, defaultDiskGb));
         vm.setOsType(labels.getOrDefault(LABEL_OS_TYPE, "ubuntu"));
         vm.setChargeType("PostPaid");
         vm.setPlacementRole(labels.getOrDefault(LABEL_ROLE, "ANY"));
-        vm.setTags(labels);
+        vm.setTags(userVisibleTags(labels));
         return vm;
+    }
+
+    /**
+     * 内部 cpa.* 标签不下发给用户，避免与用户 tag 冲突并泄漏内部标识
+     */
+    public static Map<String, String> userVisibleTags(Map<String, String> labels) {
+        Map<String, String> tags = new LinkedHashMap<String, String>();
+        if (labels == null) {
+            return tags;
+        }
+        for (Map.Entry<String, String> entry : labels.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().startsWith(INTERNAL_LABEL_PREFIX)) {
+                continue;
+            }
+            tags.put(entry.getKey(), entry.getValue());
+        }
+        return tags;
+    }
+
+    /**
+     * 磁盘容量优先取启动请求记录的 cpa.diskGb，其次才是配置里的默认值
+     */
+    private static int resolveDiskGb(Map<String, String> labels, int defaultDiskGb) {
+        String raw = labels.get(LABEL_DISK_GB);
+        if (raw == null || raw.trim().isEmpty()) {
+            return defaultDiskGb;
+        }
+        try {
+            int value = Integer.parseInt(raw.trim());
+            return value > 0 ? value : defaultDiskGb;
+        } catch (NumberFormatException ex) {
+            return defaultDiskGb;
+        }
     }
 
     /**

@@ -20,6 +20,7 @@ import java.util.Map;
 
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -81,5 +82,18 @@ public class MetadataControllerTest {
         mockMvc.perform(get("/v1/credentials/1/regions/local/images").param("osType", "ubuntu"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].imageId").value("cpa-dev-vm:ubuntu-22.04"));
+    }
+
+    @Test
+    public void exposesPriceTableCurrencyOnReload() throws Exception {
+        PriceTable priceTable = new PriceTable();
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(new MetadataController(metadataService, null, priceTable))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+
+        mvc.perform(post("/v1/prices/reload"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.currency").value("USD"))
+                .andExpect(jsonPath("$.data.entries").isNumber());
     }
 }

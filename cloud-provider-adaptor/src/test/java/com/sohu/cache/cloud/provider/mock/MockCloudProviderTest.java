@@ -11,7 +11,9 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -93,7 +95,7 @@ public class MockCloudProviderTest {
         assertThat(provider.getInstance(cred, "mock-region-1", vmId)).isNull();
     }
 
-    @Test
+@Test
     public void createsListsAndDeletesVpcsAndSubnets() {
         String vpcId = provider.createVpc(cred, "mock-region-1", "test-vpc", "10.99.0.0/16", "desc");
         assertThat(provider.listVpcs(cred, "mock-region-1", Collections.singletonList(vpcId))).hasSize(1);
@@ -106,5 +108,79 @@ public class MockCloudProviderTest {
 
         provider.deleteVpc(cred, "mock-region-1", vpcId);
         assertThat(provider.listVpcs(cred, "mock-region-1", Collections.singletonList(vpcId))).isEmpty();
+    }
+
+    @Test
+    public void returnsSameInstanceIdsForSameTokenAfterInstanceWasDeleted() {
+        RunVmRequest req = baseRequest(1);
+        List<String> ids = provider.runInstances(cred, req, "tok-retry");
+
+        provider.deleteInstance(cred, "mock-region-1", ids.get(0));
+        // 轮询一次让实例进入 TERMINATED 并从实例表移除
+        assertThat(provider.getInstance(cred, "mock-region-1", ids.get(0)).getStatus()).isEqualTo(VmStatus.TERMINATED);
+        assertThat(provider.getInstance(cred, "mock-region-1", ids.get(0))).isNull();
+
+        List<String> retryIds = provider.runInstances(cred, req, "tok-retry");
+
+        assertThat(retryIds).isEqualTo(ids);
+        assertThat(provider.getInstance(cred, "mock-region-1", ids.get(0))).isNotNull();
+    }
+
+    @Test
+    public void allocatesPrivateIpInsideRequestedSubnet() {
+        RunVmRequest req = baseRequest(1);
+        req.setSubnetId("subnet-mock-b");
+
+        List<String> ids = provider.runInstances(cred, req, "tok-subnet-b");
+
+        String ip = provider.getInstance(cred, "mock-region-1", ids.get(0)).getPrivateIp();
+        assertThat(ip).startsWith("192.0.2.");
+        // subnet-mock-b 是 192.0.2.128/25，可用主机地址为 .129 - .254
+        assertThat(lastOctet(ip)).isBetween(129, 254);
+    }
+
+    @Test
+    public void neverAllocatesDuplicatePrivateIp() {
+        Set<String> ips = new HashSet<String>();
+        for (int i = 0; i < 248; i++) {
+            RunVmRequest req = baseRequest(1);
+            req.setSubnetId(i % 2 == 0 ? "subnet-mock-a" : "subnet-mock-b");
+            List<String> ids = provider.runInstances(cred, req, "tok-ips-" + i);
+            String ip = provider.getInstance(cred, "mock-region-1", ids.get(0)).getPrivateIp();
+            assertThat(ips.add(ip)).as("私网 IP 不得重复: %s", ip).isTrue();
+        }
+    }
+
+    private static int lastOctet(String ip) {
+        return Integer.parseInt(ip.substring(ip.lastIndexOf('.') + 1));
+    }
+
+    @Test
+    public void rebootsInstanceThroughRebootingState() {
+        RunVmRequest req = baseRequest(1);
+        List<String> ids = provider.runInstances(cred, req, "tok-reboot");
+        String vmId = ids.get(0);
+        provider.listInstances(cred, "mock-region-1", null);
+        provider.listInstances(cred, "mock-region-1", null);
+        assertThat(provider.getInstance(cred, "mock-region-1", vmId).getStatus()).isEqualTo(VmStatus.RUNNING);
+
+        provider.rebootInstance(cred, "mock-region-1", vmId, false);
+
+        assertThat(provider.getInstance(cred, "mock-region-1", vmId).getStatus()).isEqualTo(VmStatus.REBOOTING);
+        assertThat(provider.getInstance(cred, "mock-region-1", vmId).getStatus()).isEqualTo(VmStatus.RUNNING);
+    }
+
+    private RunVmRequest baseRequest(int count) {
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("mock-region-1");
+        req.setZoneId("mock-zone-a");
+        req.setVpcId("vpc-mock-1");
+        req.setSubnetId("subnet-mock-a");
+        req.setInstanceType("mock-2vcpu-4gb");
+        req.setImageId("img-ubuntu-22");
+        req.setCount(count);
+        req.setNamePrefix("redis-mock-");
+        req.setPlacementRole("PRIMARY");
+        return req;
     }
 }
