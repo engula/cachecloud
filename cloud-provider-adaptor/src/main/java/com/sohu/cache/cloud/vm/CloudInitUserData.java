@@ -5,7 +5,9 @@ import com.sohu.cache.cloud.common.ErrorCode;
 import com.sohu.cache.cloud.config.CpaProperties;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 
 /**
  * 通用 cloud-init user-data 生成器（§3.17）：
@@ -17,26 +19,27 @@ public final class CloudInitUserData {
     private CloudInitUserData() {
     }
 
-    public static String renderBase64(CpaProperties.Bootstrap bootstrap, String sshModeOverride) {
-        String yaml = renderYaml(bootstrap, sshModeOverride);
+    public static String renderBase64(CpaProperties.Bootstrap bootstrap) {
+        String yaml = renderYaml(bootstrap);
         return Base64.getEncoder().encodeToString(yaml.getBytes(StandardCharsets.UTF_8));
     }
 
-    public static String renderYaml(CpaProperties.Bootstrap bootstrap, String sshModeOverride) {
+    public static String renderYaml(CpaProperties.Bootstrap bootstrap) {
         if (bootstrap == null) {
             throw new CpaException(ErrorCode.INVALID_PARAM, "缺少 bootstrap 配置，无法生成 cloud-init user-data");
         }
         String user = isBlank(bootstrap.getSshUser()) ? "cachecloud-open" : bootstrap.getSshUser().trim();
         validateSafeIdentifier(user, "sshUser");
         int uid = bootstrap.getSshUid() > 0 ? bootstrap.getSshUid() : 400;
-        String mode = isBlank(sshModeOverride) ? bootstrap.getSshMode() : sshModeOverride.trim();
-        boolean passwordMode = "password".equalsIgnoreCase(mode);
-        boolean keypairMode = "keypair".equalsIgnoreCase(mode);
+        // SSH 模式只由运维配置 cpa.bootstrap.ssh-mode 决定，请求不可覆盖
+        String mode = bootstrap.getSshMode();
+        boolean passwordMode = "password".equalsIgnoreCase(mode == null ? null : mode.trim());
+        boolean keypairMode = "keypair".equalsIgnoreCase(mode == null ? null : mode.trim());
         if (!passwordMode && !keypairMode) {
             throw new CpaException(ErrorCode.INVALID_PARAM, "不支持的 sshMode: " + mode + "（仅支持 password 或 keypair）");
         }
 
-        String publicKey = isBlank(bootstrap.getSshPublicKey()) ? null : singleLine(bootstrap.getSshPublicKey());
+        List<String> publicKeys = splitPublicKeys(bootstrap.getSshPublicKey());
         String password = bootstrap.getSshPassword();
         if (passwordMode) {
             if (isBlank(password)) {
@@ -46,7 +49,7 @@ public final class CloudInitUserData {
                 throw new CpaException(ErrorCode.INVALID_PARAM, "cpa.bootstrap.ssh-password 不能包含换行符");
             }
         }
-        if (keypairMode && isBlank(publicKey)) {
+        if (keypairMode && publicKeys.isEmpty()) {
             throw new CpaException(ErrorCode.INVALID_PARAM, "keypair 模式下缺少 cpa.bootstrap.ssh-public-key");
         }
 
@@ -64,9 +67,11 @@ public final class CloudInitUserData {
         if (passwordMode) {
             sb.append("    lock_passwd: false\n");
         }
-        if (publicKey != null) {
+        if (!publicKeys.isEmpty()) {
             sb.append("    ssh_authorized_keys:\n");
-            sb.append("      - ").append(yamlQuote(publicKey)).append("\n");
+            for (String key : publicKeys) {
+                sb.append("      - ").append(yamlQuote(key)).append("\n");
+            }
         }
 
         if (passwordMode) {
@@ -100,8 +105,22 @@ public final class CloudInitUserData {
         }
     }
 
-    private static String singleLine(String raw) {
-        return raw.replace("\r", "").replace("\n", "").trim();
+    /**
+     * 拆分 authorized_keys 内容：每个非空、非注释行都是一条独立公钥
+     */
+    private static List<String> splitPublicKeys(String raw) {
+        List<String> keys = new ArrayList<String>();
+        if (isBlank(raw)) {
+            return keys;
+        }
+        for (String line : raw.split("\\r\\n|\\r|\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            keys.add(trimmed);
+        }
+        return keys;
     }
 
     private static String yamlQuote(String value) {

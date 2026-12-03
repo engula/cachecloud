@@ -881,6 +881,68 @@ public class VmServiceTest {
                 eq("SecurityGroupDenied"), anyString(), isNull(), any());
     }
 
+    @Test
+    public void createIgnoresRequestSshModeAndUsesConfiguredBootstrapMode() {
+        CloudCredential gcpCred = new CloudCredential();
+        gcpCred.setId(9L);
+        gcpCred.setProviderCode("gcp");
+        gcpCred.setAuthType(CredentialAuthType.AK_SK);
+        when(credentialService.loadDto(9L)).thenReturn(gcpCred);
+        when(credentialService.loadDtoForWrite(9L)).thenReturn(gcpCred);
+        when(providerRegistry.get("gcp")).thenReturn(provider);
+        when(metadataService.listZones(eq(9L), eq("us-central1"))).thenReturn(Collections.singletonList(
+                new Zone("us-central1-a", "us-central1-a", "us-central1")));
+        when(metadataService.listImages(eq(9L), eq("us-central1"), any())).thenReturn(Collections.singletonList(
+                new Image("projects/ubuntu-os-cloud/global/images/u22", "u22", "ubuntu", "22.04", "x86_64")));
+        when(metadataService.listInstanceSpecs(eq(9L), eq("us-central1"), any())).thenReturn(
+                Collections.singletonList(spec("e2-standard-2", 2, 8192, "x86_64", true, null)));
+        when(provider.listSubnets(any(CloudCredential.class), eq("us-central1"), eq("prod-vpc"), isNull()))
+                .thenReturn(Collections.singletonList(new Subnet("sub-central", "prod-vpc", "", "sub-central", "10.128.0.0/20", 4092)));
+
+        properties.getBootstrap().setSshMode("keypair");
+        properties.getBootstrap().setSshPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ops@host");
+
+        CreateVmRequest req = new CreateVmRequest();
+        req.setCredentialId(9L);
+        req.setRegionId("us-central1");
+        req.setVpcId("prod-vpc");
+        req.setZoneId("us-central1-a");
+        req.setSubnetId("sub-central");
+        req.setInstanceType("e2-standard-2");
+        req.setImageId("projects/ubuntu-os-cloud/global/images/u22");
+        req.setCount(1);
+        req.setNamePrefix("gcp-ssh-");
+        req.setSshMode("password"); // 请求试图覆盖运维配置的 keypair 模式
+
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("gcp-us-central1-a-1"));
+
+        vmService.create(req, "cachecloud-web");
+
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        String userData = new String(java.util.Base64.getDecoder().decode(runCap.getValue().getUserData()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("user-data 必须遵循运维配置的 keypair 模式: " + userData, userData.contains("ssh_authorized_keys:"));
+        assertFalse("请求不得把共享密码写入 user-data: " + userData, userData.contains("ssh_pwauth: true"));
+        assertFalse(userData.contains("chpasswd:"));
+    }
+
+    @Test
+    public void createStoresDeterministicPerSlotInstanceNameUntilProviderReportsItsOwn() {
+        CreateVmRequest req = validCreateRequest();
+        req.setCount(2);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Arrays.asList("cid-name-1", "cid-name-2"));
+
+        vmService.create(req, "cachecloud-web");
+
+        ArgumentCaptor<CloudVm> cap = ArgumentCaptor.forClass(CloudVm.class);
+        verify(vmDao, times(2)).insert(cap.capture());
+        assertEquals("redis-node-1", cap.getAllValues().get(0).getInstanceName());
+        assertEquals("redis-node-2", cap.getAllValues().get(1).getInstanceName());
+    }
+
     private VmService serviceWithLaunchSettings(LaunchSettingService ls) {
         return new VmService(
                 vmDao, credentialService, providerRegistry, metadataService,

@@ -83,6 +83,42 @@ public class NetworkGuardTest {
         assertThatCode(guard::verifyStartupHomeNetwork).doesNotThrowAnyException();
     }
 
+    @Test
+    public void strictModeRefusesToStartWhenHostMetadataCannotBeDetected() {
+        CpaProperties props = strictProps("aliyun", "cn-hangzhou", "vpc-declared");
+        InstanceMetadataDetector detector = mock(InstanceMetadataDetector.class);
+        when(detector.detect("aliyun")).thenReturn(Optional.<InstanceMetadataDetector.DetectedMetadata>empty());
+
+        NetworkGuard guard = new NetworkGuard(props, detector);
+
+        assertThatThrownBy(guard::verifyStartupHomeNetwork)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("元数据");
+    }
+
+    @Test
+    public void strictModeSkipsMetadataCheckForLocalProvidersWithoutMetadata() {
+        CpaProperties props = strictProps("docker", "local", "vpc-local");
+        InstanceMetadataDetector detector = mock(InstanceMetadataDetector.class);
+        when(detector.detect("docker")).thenReturn(Optional.<InstanceMetadataDetector.DetectedMetadata>empty());
+
+        NetworkGuard guard = new NetworkGuard(props, detector);
+
+        assertThatCode(guard::verifyStartupHomeNetwork).doesNotThrowAnyException();
+    }
+
+    @Test
+    public void warnModeSkipsHomeNetworkVerification() {
+        CpaProperties props = strictProps("aliyun", "cn-hangzhou", "vpc-declared");
+        props.getNetwork().setEnforceMode("warn");
+        InstanceMetadataDetector detector = mock(InstanceMetadataDetector.class);
+        when(detector.detect("aliyun")).thenReturn(Optional.<InstanceMetadataDetector.DetectedMetadata>empty());
+
+        NetworkGuard guard = new NetworkGuard(props, detector);
+
+        assertThatCode(guard::verifyStartupHomeNetwork).doesNotThrowAnyException();
+    }
+
     private static CpaProperties strictProps(String provider, String region, String vpc) {
         CpaProperties p = new CpaProperties();
         p.getNetwork().setEnforceMode("strict");

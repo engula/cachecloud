@@ -146,6 +146,7 @@ public class VmService {
 
     public OperationVO create(CreateVmRequest req, String createdBy) {
         ResolvedLaunch launch = validateAndResolveLaunch(req, true);
+        warnSshModeOverrideIgnored(req);
         ResolvedSlot firstSlot = launch.slots.get(0);
         Subnet firstSubnet = firstSlot.subnet;
         String safeRequestJson = bootstrapService.buildSafeRequestJson(
@@ -172,8 +173,7 @@ public class VmService {
                             launch.vpcId, firstSubnet.getCidrBlock())
                             : req.getSecurityGroupId().trim();
                     String extraJson = bootstrapService.buildVmExtraJson(keyPair, sgId);
-                    String userDataBase64 = bootstrapService.renderUserDataBase64(
-                            launch.credential.getProviderCode(), req.getSshMode());
+                    String userDataBase64 = bootstrapService.renderUserDataBase64(launch.credential.getProviderCode());
 
                     // 1. 按规划槽位预插全部 PENDING cloud_vm 行并按 (zoneId, subnetId, placementRole) 分组
                     List<Long> allVmIds = new ArrayList<Long>(launch.slots.size());
@@ -295,6 +295,21 @@ public class VmService {
                     return OperationService.SyncOutcome.batch(singleResourceId, createdVmIds, resultJson);
                 }
         );
+    }
+
+    /**
+     * SSH 模式由运维配置 cpa.bootstrap.ssh-mode 决定，请求中的 sshMode 会被忽略并记录
+     */
+    private void warnSshModeOverrideIgnored(CreateVmRequest req) {
+        if (req == null || isBlank(req.getSshMode())) {
+            return;
+        }
+        String requested = req.getSshMode().trim();
+        String configured = bootstrapService.effectiveSshMode();
+        if (!requested.equalsIgnoreCase(configured)) {
+            log.warn("请求中的 sshMode={} 已被忽略，实际生效模式为运维配置的 cpa.bootstrap.ssh-mode={}",
+                    requested, configured);
+        }
     }
 
     private void cleanupUnbackedAndHandlePartial(ResolvedLaunch launch,

@@ -93,20 +93,26 @@ public class NetworkGuard {
     }
 
     /**
-     * 启动期元数据自检（仅 strict 模式执行）：若探测到的宿主机 VPC/区域与配置不一致，拒绝启动
+     * 启动期元数据自检（仅 strict 模式执行）：若探测到的宿主机 VPC/区域与配置不一致，拒绝启动；
+     * 若元数据无法探测（IMDSv2 hop limit、容器无元数据路由、非云主机），同样拒绝启动，
+     * 避免 strict 模式静默降级为“只信任声明式配置”。
      */
     public void verifyStartupHomeNetwork() {
         if (!"strict".equals(normalizedMode())) {
             return;
         }
         CpaProperties.Home home = properties.getNetwork().getHome();
+        String providerCode = home == null ? null : home.getProviderCode();
+        if (isLocalProvider(providerCode)) {
+            log.info("本地 provider({}) 无云元数据概念，跳过宿主机主网自检", providerCode);
+            return;
+        }
         Optional<InstanceMetadataDetector.DetectedMetadata> detectedOpt =
                 metadataDetector == null ? Optional.<InstanceMetadataDetector.DetectedMetadata>empty()
-                        : metadataDetector.detect(home.getProviderCode());
+                        : metadataDetector.detect(providerCode);
         if (!detectedOpt.isPresent()) {
-            log.warn("未探测到宿主机云元数据，strict 模式同 VPC 守卫将以声明式配置生效: homeVpcId={}, homeRegionId={}",
-                    home.getVpcId(), home.getRegionId());
-            return;
+            throw new IllegalStateException("strict 模式下无法探测宿主机云元数据，无法确认 cpa.network.home.vpc-id/region-id "
+                    + "与宿主机实际所在网络一致，拒绝启动；如确认配置无误请将 cpa.network.enforce-mode 调整为 warn 或 off");
         }
         InstanceMetadataDetector.DetectedMetadata detected = detectedOpt.get();
         boolean vpcOk = trimToEmpty(home.getVpcId()).equals(trimToEmpty(detected.getVpcId()));
@@ -117,6 +123,10 @@ public class NetworkGuard {
         }
         log.info("宿主机云元数据自检一致: provider={}, vpcId={}, regionId={}",
                 detected.getProviderCode(), detected.getVpcId(), detected.getRegionId());
+    }
+
+    private static boolean isLocalProvider(String providerCode) {
+        return "docker".equalsIgnoreCase(providerCode) || "mock".equalsIgnoreCase(providerCode);
     }
 
     private boolean isAllowedPeeredVpc(String targetVpc) {

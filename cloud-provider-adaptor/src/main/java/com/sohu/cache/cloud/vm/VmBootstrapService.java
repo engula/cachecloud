@@ -47,12 +47,14 @@ public class VmBootstrapService {
 
     /**
      * 为真实云厂商生成 Base64 编码的 cloud-init user-data（本地 Docker 模式返回 null，改由容器环境变量注入）
+     *
+     * <p>SSH 模式始终取运维配置 cpa.bootstrap.ssh-mode，请求方无法覆盖。</p>
      */
-    public String renderUserDataBase64(String providerCode, String sshModeOverride) {
+    public String renderUserDataBase64(String providerCode) {
         if (DockerCloudProvider.CODE.equalsIgnoreCase(providerCode)) {
             return null;
         }
-        return CloudInitUserData.renderBase64(properties.getBootstrap(), sshModeOverride);
+        return CloudInitUserData.renderBase64(properties.getBootstrap());
     }
 
     public String ensureSecurityGroup(CloudCredential credential, String regionId, String vpcId, String subnetCidr) {

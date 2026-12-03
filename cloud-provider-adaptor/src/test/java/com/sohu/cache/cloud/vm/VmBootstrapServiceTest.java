@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -124,12 +125,26 @@ public class VmBootstrapServiceTest {
 
     @Test
     public void renderUserDataBase64ReturnsNullForDockerAndCloudConfigForAliyun() {
-        org.junit.Assert.assertNull(service.renderUserDataBase64("docker", null));
+        org.junit.Assert.assertNull(service.renderUserDataBase64("docker"));
 
-        String b64 = service.renderUserDataBase64("aliyun", "password");
+        String b64 = service.renderUserDataBase64("aliyun");
         org.junit.Assert.assertNotNull(b64);
         String decoded = new String(java.util.Base64.getDecoder().decode(b64), java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(decoded.startsWith("#cloud-config\n"));
         assertTrue(decoded.contains("PasswordAuthentication yes"));
+    }
+
+    @Test
+    public void renderUserDataBase64AlwaysFollowsConfiguredBootstrapSshMode() {
+        properties.getBootstrap().setSshMode("keypair");
+        properties.getBootstrap().setSshPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ops@host");
+
+        String decoded = new String(java.util.Base64.getDecoder().decode(service.renderUserDataBase64("aliyun")),
+                java.nio.charset.StandardCharsets.UTF_8);
+
+        assertTrue(decoded.contains("ssh_authorized_keys:"));
+        assertFalse(decoded.contains("ssh_pwauth: true"));
+        assertFalse(decoded.contains("chpasswd:"));
+        assertEquals("keypair", service.effectiveSshMode());
     }
 }
