@@ -37,6 +37,7 @@ import static org.mockito.ArgumentMatchers.endsWith;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -241,11 +242,38 @@ public class GcpCloudProviderTest {
         provider.rebootInstance(cred, "us-central1", "us-central1-a/redis-ha-1", false);
         when(computeClient.delete("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1"))
                 .thenThrow(new ProviderException("gcp", "notFound", "Already deleted"));
-        provider.deleteInstance(cred, "us-central1", "us-central1-a/redis-ha-1");
+        provider.deleteInstance(cred, "us-central1", "us-central1-a/redis-ha-1", true, true);
 
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/start", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/stop", null);
         verify(computeClient).post("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1/reset", null);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void deleteInstanceKeepsDisksWhenReleaseDisksDisabled() throws Exception {
+        when(computeClient.getOrNull("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1"))
+                .thenReturn(mapper.readTree("{\"name\":\"redis-ha-1\",\"disks\":["
+                        + "{\"source\":\"https://www.googleapis.com/compute/v1/projects/my-gcp-proj/zones/us-central1-a/disks/disk-1\",\"autoDelete\":true}]}"));
+
+        provider.deleteInstance(cred, "us-central1", "us-central1-a/redis-ha-1", false, true);
+
+        // releaseDisks=false：先把实例磁盘的 autoDelete 置为 false，磁盘才能在实例销毁后存活
+        ArgumentCaptor<Object> patchCap = ArgumentCaptor.forClass(Object.class);
+        verify(computeClient).patch(eq("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1"), patchCap.capture());
+        Map<String, Object> body = (Map<String, Object>) patchCap.getValue();
+        List<Map<String, Object>> disks = (List<Map<String, Object>>) body.get("disks");
+        assertThat(disks).hasSize(1);
+        assertThat(disks.get(0).get("autoDelete")).isEqualTo(Boolean.FALSE);
+        verify(computeClient).delete("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1");
+    }
+
+    @Test
+    public void deleteInstanceDeletesDisksWhenReleaseDisksEnabled() throws Exception {
+        provider.deleteInstance(cred, "us-central1", "us-central1-a/redis-ha-1", true, true);
+
+        verify(computeClient, never()).patch(anyString(), any());
+        verify(computeClient).delete("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1");
     }
 
     @Test

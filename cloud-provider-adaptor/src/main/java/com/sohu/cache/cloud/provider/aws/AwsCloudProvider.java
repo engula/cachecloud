@@ -59,13 +59,17 @@ import software.amazon.awssdk.services.ec2.model.DescribeSubnetsResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsResponse;
 import software.amazon.awssdk.services.ec2.model.EbsBlockDevice;
+import software.amazon.awssdk.services.ec2.model.EbsInstanceBlockDeviceSpecification;
 import software.amazon.awssdk.services.ec2.model.Ec2Exception;
 import software.amazon.awssdk.services.ec2.model.Filter;
 import software.amazon.awssdk.services.ec2.model.ImportKeyPairRequest;
 import software.amazon.awssdk.services.ec2.model.ImportKeyPairResponse;
 import software.amazon.awssdk.services.ec2.model.Instance;
+import software.amazon.awssdk.services.ec2.model.InstanceBlockDeviceMapping;
+import software.amazon.awssdk.services.ec2.model.InstanceBlockDeviceMappingSpecification;
 import software.amazon.awssdk.services.ec2.model.InstanceNetworkInterfaceSpecification;
 import software.amazon.awssdk.services.ec2.model.InstanceTypeInfo;
+import software.amazon.awssdk.services.ec2.model.ModifyInstanceAttributeRequest;
 import software.amazon.awssdk.services.ec2.model.InstanceTypeOffering;
 import software.amazon.awssdk.services.ec2.model.IpPermission;
 import software.amazon.awssdk.services.ec2.model.IpRange;
@@ -616,12 +620,70 @@ public class AwsCloudProvider implements CloudProvider {
     }
 
     @Override
-    public void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+    public void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                               boolean releaseDisks, boolean force) {
         invoke(() -> {
-            clientFactory.ec2Client(credential, regionId)
-                    .terminateInstances(TerminateInstancesRequest.builder().instanceIds(instanceId).build());
+            Ec2Client ec2 = clientFactory.ec2Client(credential, regionId);
+            if (!releaseDisks) {
+                // 保留磁盘：先把块设备映射的 deleteOnTermination 清掉，否则实例终止时 EBS 卷会被一并删除
+                clearDeleteOnTermination(ec2, instanceId);
+            }
+            // AWS 的终止实例没有 force 等价语义（没有对应的 DeleteInstance 强制选项）
+            ec2.terminateInstances(TerminateInstancesRequest.builder().instanceIds(instanceId).build());
             return null;
         });
+    }
+
+    /**
+     * 清除实例块设备映射上的 deleteOnTermination 标记，使 EBS 卷在实例终止后保留
+     */
+    private void clearDeleteOnTermination(Ec2Client ec2, String instanceId) {
+        List<InstanceBlockDeviceMappingSpecification> mappings =
+                new ArrayList<InstanceBlockDeviceMappingSpecification>();
+        try {
+            DescribeInstancesResponse resp = ec2.describeInstances(DescribeInstancesRequest.builder()
+                    .filters(Filter.builder().name("instance-id").values(instanceId).build())
+                    .build());
+            if (resp != null && resp.reservations() != null) {
+                for (Reservation res : resp.reservations()) {
+                    if (res == null || res.instances() == null) {
+                        continue;
+                    }
+                    for (Instance inst : res.instances()) {
+                        if (inst == null || inst.blockDeviceMappings() == null) {
+                            continue;
+                        }
+                        for (InstanceBlockDeviceMapping bdm : inst.blockDeviceMappings()) {
+                            if (bdm == null || bdm.ebs() == null) {
+                                continue;
+                            }
+                            EbsInstanceBlockDeviceSpecification.Builder ebs =
+                                    EbsInstanceBlockDeviceSpecification.builder().deleteOnTermination(false);
+                            if (!isBlank(bdm.ebs().volumeId())) {
+                                ebs.volumeId(bdm.ebs().volumeId());
+                            }
+                            mappings.add(InstanceBlockDeviceMappingSpecification.builder()
+                                    .deviceName(bdm.deviceName())
+                                    .ebs(ebs.build())
+                                    .build());
+                        }
+                    }
+                }
+            }
+        } catch (AwsServiceException ex) {
+            String errCode = (ex.awsErrorDetails() != null && !isBlank(ex.awsErrorDetails().errorCode()))
+                    ? ex.awsErrorDetails().errorCode() : "AwsServiceError";
+            log.warn("AWS 查询实例 {} 的块设备映射失败({})，无法保留 EBS 卷，实例终止后磁盘将被删除",
+                    instanceId, errCode);
+            throw ex;
+        }
+        if (mappings.isEmpty()) {
+            return;
+        }
+        ec2.modifyInstanceAttribute(ModifyInstanceAttributeRequest.builder()
+                .instanceId(instanceId)
+                .blockDeviceMappings(mappings)
+                .build());
     }
 
     // ---- 内部构造与工具方法 ----

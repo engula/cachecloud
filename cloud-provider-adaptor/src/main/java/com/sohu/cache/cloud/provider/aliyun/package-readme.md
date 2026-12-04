@@ -11,7 +11,8 @@
 1. **RunInstances 显式凭据规则（§3.17）：** 阿里云 ECS 创建实例要求提供显式登录凭据。当 `RunVmRequest.sshKeyPairName` 已绑定时传入 `KeyPairName`；当未配置公钥（如纯密码模式）时，自动生成一次性 24 位随机复杂密码（含大写、小写、数字、特殊字符）传入 `Password` 并在调用后即刻丢弃（绝不落库或打印日志），CacheCloud 统一通过 `CloudInitUserData` 创建的 `cachecloud-open` 账户登录。
 2. **`ASSUME_ROLE` + `baseSource=RUNTIME` 限制（plan §16 #6）：** `credentials-java` 的 `ram_role_arn` 需基础 AK/SK，v1 明确拒绝阿里云 `baseSource=RUNTIME`（返回 `400 INVALID_PARAM`），跨账号请使用 `baseSource=STORED` 并配合 `GET /v1/credentials/{id}/assume-role-template` 获取 RAM 最小权限与 `sts:ExternalId` 信任策略模板。
 3. **状态机与 `Starting` 状态：** `Pending→PENDING`、`Starting→STARTING`、`Running→RUNNING`、`Stopping→STOPPING`（销毁动作下映射 `TERMINATING`）、`Stopped→STOPPED`；实测销毁后实例从 `DescribeInstances` 消失即视为 `TERMINATED`。
-4. **停机不收费与强制销毁：** `stopInstance` 显式传 `StoppedMode=StopCharging`；`deleteInstance` 传 `Force=true`。
+4. **停机不收费与强制销毁：** `stopInstance` 显式传 `StoppedMode=StopCharging`；`deleteInstance(releaseDisks, force)` 把 `force` 原样映射为 `DeleteInstanceRequest.Force`。
+   - `releaseDisks=false`（保留云盘）：当前 `ecs20140526` SDK 的 `DeleteInstanceRequest` 模型**没有**暴露 `DeleteWithDisks` 参数，因此这里复用 SDK 生成代码的调用方式（`callApi(Params, OpenApiRequest, RuntimeOptions)`，`Action=DeleteInstance`、`Version=2014-05-26`），只在查询参数里额外带上 `DeleteWithDisks=false`；`releaseDisks=true` 时走 SDK 生成方法（API 默认即释放磁盘）。
 5. **限流错误码：** `Throttling`、`Throttling.User`、`Throttling.API`、`Throttling.System`、`RequestLimitExceeded`、`FlowControl`、`ServiceUnavailable` 均映射 `throttling=true`，驱动 `OperationPoller` 跳过本轮 tick 而非误判操作失败。
 6. **SSH 密钥对防覆盖：** `ensureSshKeyPair` 比对 OpenSSH 公钥 MD5 指纹；同名同指纹直接复用，同名异指纹自动派生 `<keyPairName>-<sha256前8位>` 导入，绝不覆盖或删除既有密钥对；名称或公钥为空时直接返回 `INVALID_PARAM`（不再抛 NPE）。
 7. **镜像目录的 OS 过滤：** `DescribeImages` 的 `OSType` 只接受 `linux` / `windows`，因此请求的 `osType` 归一化后只有 `windows` 直传，其余（`ubuntu`/`centos`/`rocky`/`debian`/`alinux`/空）统一按 `linux` 下推；客户端侧仍按归一化词表二次过滤。

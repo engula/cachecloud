@@ -30,6 +30,8 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
     - `runInstances` 为每台实例生成基于 `clientToken` 的确定性 UUID `requestId`；将 Base64 编码的 `userData` 解码为原始 UTF-8 `#cloud-config` 写入 GCE `metadata.user-data`（`keypair` 模式同时写入 `ssh-keys`）；仅在 `assignPublicIp=true` 时挂载 `ONE_TO_ONE_NAT`；配置 `pd-balanced` 系统盘/数据盘（`autoDelete=true`）、网络标签与规范化 labels。
     - `listInstances` 通过 `aggregated/instances` 拉取，并把**可下推的条件放进服务端 `filter=`**（实例 `name` 与 `labels.cpa-role`），避免轮询每 10 秒就全量下载整个项目；region/zone/vpc/subnet/IP 等条件仍保留客户端过滤。服务端过滤被 API 拒绝（`INVALID_ARGUMENT`/`HTTP_400`）时自动回退为全量拉取 + 客户端过滤。
     - `start`/`stop`/`reset`/`delete`（`404` 幂等成功）。
+      - `deleteInstance(releaseDisks, force)`：`releaseDisks=false` 时**先** PATCH 实例把每块磁盘的 `autoDelete` 置为 `false`（磁盘因此在实例销毁后保留），**再** 删除实例；`releaseDisks=true` 时保持原行为（磁盘随实例一起销毁）。
+      - `force`：GCE 的实例删除接口本身就是强制删除，**没有**等价选项，该参数被忽略。
 
 ## 依赖基线（Java 8 兼容）
 - `com.google.auth:google-auth-library-oauth2-http:1.24.1`（字节码 major 52）

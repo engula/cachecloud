@@ -495,7 +495,9 @@ public class DockerCloudProvider implements CloudProvider {
     }
 
     @Override
-    public void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+    public void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                               boolean releaseDisks, boolean force) {
+        // Docker 容器没有独立磁盘，releaseDisks 被忽略；force 语义与 stopInstance 一致（无优雅停止等待）
         DockerInspectInfo info = dockerEngine.inspect(instanceId, properties.getDocker().getNetwork());
         if (info == null) {
             return;

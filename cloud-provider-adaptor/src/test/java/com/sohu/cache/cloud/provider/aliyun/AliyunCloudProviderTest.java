@@ -1,6 +1,9 @@
 package com.sohu.cache.cloud.provider.aliyun;
 
 import com.aliyun.ecs20140526.models.AuthorizeSecurityGroupRequest;
+import com.aliyun.teaopenapi.models.OpenApiRequest;
+import com.aliyun.teaopenapi.models.Params;
+import com.aliyun.teautil.models.RuntimeOptions;
 import com.aliyun.ecs20140526.models.CreateSecurityGroupRequest;
 import com.aliyun.ecs20140526.models.CreateSecurityGroupResponse;
 import com.aliyun.ecs20140526.models.CreateSecurityGroupResponseBody;
@@ -381,7 +384,7 @@ public class AliyunCloudProviderTest {
         provider.rebootInstance(cred, "cn-hangzhou", "i-bp1", false);
         verify(ecsClient).rebootInstance(any(RebootInstanceRequest.class));
 
-        provider.deleteInstance(cred, "cn-hangzhou", "i-bp1");
+        provider.deleteInstance(cred, "cn-hangzhou", "i-bp1", true, true);
         ArgumentCaptor<DeleteInstanceRequest> delCap = ArgumentCaptor.forClass(DeleteInstanceRequest.class);
         verify(ecsClient).deleteInstance(delCap.capture());
         assertThat(delCap.getValue().getForce()).isTrue();
@@ -393,6 +396,25 @@ public class AliyunCloudProviderTest {
         assertThat(provider.createVpc(cred, "cn-hangzhou", "my-vpc", "10.0.0.0/16", "desc")).isEqualTo("vpc-new");
         assertThat(provider.createSubnet(cred, "cn-hangzhou", "cn-hangzhou-h", "vpc-new", "sub-h", "10.0.1.0/24"))
                 .isEqualTo("vsw-new");
+    }
+
+    @Test
+    public void deleteInstanceForwardsReleaseDisksAndForceFlags() throws Exception {
+        // releaseDisks=true：走 SDK 生成方法，Force 原样透传
+        provider.deleteInstance(cred, "cn-hangzhou", "i-bp1", true, false);
+
+        ArgumentCaptor<DeleteInstanceRequest> delCap = ArgumentCaptor.forClass(DeleteInstanceRequest.class);
+        verify(ecsClient).deleteInstance(delCap.capture());
+        assertThat(delCap.getValue().getForce()).isFalse();
+
+        // releaseDisks=false：SDK 模型没有 DeleteWithDisks，必须以 OpenAPI RPC 参数下发
+        provider.deleteInstance(cred, "cn-hangzhou", "i-bp2", false, true);
+
+        ArgumentCaptor<OpenApiRequest> reqCap = ArgumentCaptor.forClass(OpenApiRequest.class);
+        verify(ecsClient).callApi(any(Params.class), reqCap.capture(), any(RuntimeOptions.class));
+        assertThat(reqCap.getValue().getQuery()).containsEntry("InstanceId", "i-bp2");
+        assertThat(reqCap.getValue().getQuery()).containsEntry("DeleteWithDisks", "false");
+        assertThat(reqCap.getValue().getQuery()).containsEntry("Force", "true");
     }
 
     @Test

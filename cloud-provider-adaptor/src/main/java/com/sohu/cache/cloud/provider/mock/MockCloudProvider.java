@@ -359,7 +359,9 @@ public class MockCloudProvider implements CloudProvider {
     }
 
     @Override
-    public synchronized void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+    public synchronized void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                                            boolean releaseDisks, boolean force) {
+        // 模拟云没有独立磁盘，releaseDisks / force 均被忽略
         VmInstance vm = requireInstance(instanceId);
         vm.setStatus(VmStatus.TERMINATING);
     }

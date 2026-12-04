@@ -511,7 +511,8 @@ public class GcpCloudProvider implements CloudProvider {
             // 批内中途失败时尽力清理已创建的同批 GCE 实例，防止产生孤儿计费实例
             for (String createdId : createdIds) {
                 try {
-                    deleteInstance(credential, regionId, createdId);
+                    // 回滚清理：同批刚创建的实例连同磁盘一起删除
+                    deleteInstance(credential, regionId, createdId, true, true);
                 } catch (Exception ignored) {
                     // best-effort rollback
                 }
@@ -548,19 +549,63 @@ public class GcpCloudProvider implements CloudProvider {
     }
 
     @Override
-    public void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+    public void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                               boolean releaseDisks, boolean force) {
         ZoneAndName zn = resolveZoneAndName(credential, regionId, instanceId);
         GcpComputeClient client = clientFactory.computeClient(credential);
+        String instancePath = "/projects/" + GcpComputeClient.urlEncode(client.getProjectId())
+                + "/zones/" + GcpComputeClient.urlEncode(zn.zone)
+                + "/instances/" + GcpComputeClient.urlEncode(zn.name);
+        if (!releaseDisks) {
+            // 保留磁盘：先把实例磁盘的 autoDelete 置为 false，否则实例销毁时持久盘会被一并删除
+            disableAutoDelete(client, instancePath);
+        }
+        // GCE 没有强制销毁的等价语义（删除接口本身即为强制）
         try {
-            client.delete("/projects/" + GcpComputeClient.urlEncode(client.getProjectId())
-                    + "/zones/" + GcpComputeClient.urlEncode(zn.zone)
-                    + "/instances/" + GcpComputeClient.urlEncode(zn.name));
+            client.delete(instancePath);
         } catch (ProviderException ex) {
             if (GcpComputeClient.matchesErrorCode(ex.getProviderErrorCode(), "notFound", "HTTP_404")) {
                 return;
             }
             throw ex;
         }
+    }
+
+    /**
+     * 把实例上所有磁盘的 autoDelete 置为 false，使磁盘在实例销毁后保留
+     */
+    private void disableAutoDelete(GcpComputeClient client, String instancePath) {
+        JsonNode row = client.getOrNull(instancePath);
+        if (row == null) {
+            return;
+        }
+        JsonNode disks = row.get("disks");
+        if (disks == null || !disks.isArray() || disks.size() == 0) {
+            return;
+        }
+        List<Map<String, Object>> patched = new ArrayList<Map<String, Object>>();
+        for (JsonNode disk : disks) {
+            if (disk == null) {
+                continue;
+            }
+            String source = disk.path("source").asText("");
+            if (source.isEmpty()) {
+                source = disk.path("selfLink").asText("");
+            }
+            if (source.isEmpty()) {
+                continue;
+            }
+            Map<String, Object> entry = new LinkedHashMap<String, Object>();
+            entry.put("source", source);
+            entry.put("autoDelete", Boolean.FALSE);
+            patched.add(entry);
+        }
+        if (patched.isEmpty()) {
+            return;
+        }
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("disks", patched);
+        client.patch(instancePath, body);
     }
 
     // ---- 内部构造与辅助方法 ----

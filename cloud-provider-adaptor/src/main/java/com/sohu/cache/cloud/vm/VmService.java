@@ -635,7 +635,7 @@ public class VmService {
                 "{\"vmId\":" + vm.getId() + ",\"force\":" + force + ",\"releaseDisks\":" + releaseDisks + "}",
                 createdBy,
                 op -> {
-                    provider.deleteInstance(cred, vm.getRegionId(), vm.getInstanceId());
+                    provider.deleteInstance(cred, vm.getRegionId(), vm.getInstanceId(), releaseDisks, force);
                     vmDao.updateStatusByIds(Collections.singletonList(vm.getId()),
                             VmStatus.TERMINATING.name(), VmStatus.TERMINATED.name());
                     if ("REGISTERED".equals(vm.getHostPoolStatus()) && force) {

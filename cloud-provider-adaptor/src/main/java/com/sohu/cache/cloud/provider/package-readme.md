@@ -4,6 +4,7 @@
 
 ## 类清单
 - `CloudProvider` — 统一云厂商 SPI（元数据、网络、云主机生命周期），屏蔽具体云 SDK 及 Docker 细节。
+  - `deleteInstance(credential, regionId, instanceId, releaseDisks, force)`：`releaseDisks=false` 表示销毁实例但**保留磁盘**，`force` 表示强制销毁。实现方若没有等价语义（AWS/GCE 无 force 等价项，Docker/mock 无独立磁盘）必须显式忽略并在包说明中写明，绝不静默假装支持。
 - `CredentialAuthType` — 凭证认证类型枚举（`AK_SK`、`STS_TOKEN`、`ASSUME_ROLE`、`RUNTIME_IDENTITY`）。
 - `CallerIdentity` — `verifyCredential` 返回的调用者身份 `{accountId, userId, arn}`。
 - `ProviderException` — 云端或后端调用失败异常，携带错误码、消息、请求 ID 与限流标记 `throttling`，映射为 HTTP 422。

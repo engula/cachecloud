@@ -4,6 +4,7 @@ import com.aliyun.ecs20140526.models.AuthorizeSecurityGroupRequest;
 import com.aliyun.ecs20140526.models.CreateSecurityGroupRequest;
 import com.aliyun.ecs20140526.models.CreateSecurityGroupResponse;
 import com.aliyun.ecs20140526.models.DeleteInstanceRequest;
+import com.aliyun.ecs20140526.models.DeleteInstanceResponse;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceRequest;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponse;
 import com.aliyun.ecs20140526.models.DescribeAvailableResourceResponseBody;
@@ -40,6 +41,12 @@ import com.aliyun.ecs20140526.models.StartInstanceRequest;
 import com.aliyun.ecs20140526.models.StopInstanceRequest;
 import com.aliyun.sts20150401.models.GetCallerIdentityResponse;
 import com.aliyun.tea.TeaException;
+import com.aliyun.tea.TeaModel;
+import com.aliyun.tea.TeaPair;
+import com.aliyun.tea.TeaConverter;
+import com.aliyun.teaopenapi.models.OpenApiRequest;
+import com.aliyun.teaopenapi.models.Params;
+import com.aliyun.teautil.models.RuntimeOptions;
 import com.aliyun.tea.TeaUnretryableException;
 import com.aliyun.vpc20160428.models.CreateVSwitchRequest;
 import com.aliyun.vpc20160428.models.CreateVSwitchResponse;
@@ -677,14 +684,55 @@ public class AliyunCloudProvider implements CloudProvider {
     }
 
     @Override
-    public void deleteInstance(CloudCredential credential, String regionId, String instanceId) {
+    public void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                               boolean releaseDisks, boolean force) {
         invoke(() -> {
-            clientFactory.ecsClient(credential, regionId)
-                    .deleteInstance(new DeleteInstanceRequest()
-                            .setInstanceId(instanceId)
-                            .setForce(true));
+            com.aliyun.ecs20140526.Client ecs = clientFactory.ecsClient(credential, regionId);
+            if (releaseDisks) {
+                // 常规路径：删除实例并释放系统盘与数据盘（DeleteWithDisks 默认即 true）
+                ecs.deleteInstance(new DeleteInstanceRequest()
+                        .setInstanceId(instanceId)
+                        .setForce(force));
+                return null;
+            }
+            // 保留磁盘：SDK 的 DeleteInstanceRequest 没有暴露 DeleteWithDisks，按 OpenAPI RPC 规范手工下发
+            deleteInstanceKeepingDisks(ecs, instanceId, force);
             return null;
         });
+    }
+
+    /**
+     * 删除实例但保留云盘
+     *
+     * <p>当前 ecs20140526 SDK 的 {@code DeleteInstanceRequest} 模型没有暴露 {@code DeleteWithDisks} 参数，
+     * 因此这里完全复用 SDK 生成代码的调用方式（{@code callApi(Params, OpenApiRequest, RuntimeOptions)}），
+     * 只在查询参数里额外带上 {@code DeleteWithDisks=false}。</p>
+     */
+    private void deleteInstanceKeepingDisks(com.aliyun.ecs20140526.Client ecs,
+                                            String instanceId,
+                                            boolean force) throws Exception {
+        Map<String, Object> query = new LinkedHashMap<String, Object>();
+        query.put("InstanceId", instanceId);
+        query.put("Force", force);
+        query.put("DeleteWithDisks", Boolean.FALSE);
+
+        OpenApiRequest openApiRequest = OpenApiRequest.build(
+                TeaConverter.buildMap(new TeaPair("query", com.aliyun.openapiutil.Client.query(query))));
+        Params params = Params.build(TeaConverter.buildMap(
+                new TeaPair("action", "DeleteInstance"),
+                new TeaPair("version", "2014-05-26"),
+                new TeaPair("protocol", "HTTPS"),
+                new TeaPair("pathname", "/"),
+                new TeaPair("method", "POST"),
+                new TeaPair("authType", "AK"),
+                new TeaPair("style", "RPC"),
+                new TeaPair("reqBodyType", "formData"),
+                new TeaPair("bodyType", "json")));
+
+        Map<String, ?> result = ecs.callApi(params, openApiRequest, new RuntimeOptions());
+        if (result != null) {
+            TeaModel.toModel(result, new DeleteInstanceResponse());
+        }
     }
 
     // ---- 内部构造与工具方法 ----

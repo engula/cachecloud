@@ -90,7 +90,7 @@ public class MockCloudProviderTest {
         assertThat(provider.getInstance(cred, "mock-region-1", vmId).getStatus()).isEqualTo(VmStatus.RUNNING);
 
         // delete -> TERMINATING -> TERMINATED -> null
-        provider.deleteInstance(cred, "mock-region-1", vmId);
+        provider.deleteInstance(cred, "mock-region-1", vmId, true, true);
         assertThat(provider.getInstance(cred, "mock-region-1", vmId).getStatus()).isEqualTo(VmStatus.TERMINATED);
         assertThat(provider.getInstance(cred, "mock-region-1", vmId)).isNull();
     }
@@ -115,7 +115,7 @@ public class MockCloudProviderTest {
         RunVmRequest req = baseRequest(1);
         List<String> ids = provider.runInstances(cred, req, "tok-retry");
 
-        provider.deleteInstance(cred, "mock-region-1", ids.get(0));
+        provider.deleteInstance(cred, "mock-region-1", ids.get(0), true, true);
         // 轮询一次让实例进入 TERMINATED 并从实例表移除
         assertThat(provider.getInstance(cred, "mock-region-1", ids.get(0)).getStatus()).isEqualTo(VmStatus.TERMINATED);
         assertThat(provider.getInstance(cred, "mock-region-1", ids.get(0))).isNull();

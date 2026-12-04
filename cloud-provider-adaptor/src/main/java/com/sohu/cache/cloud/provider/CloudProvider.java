@@ -76,5 +76,12 @@ public interface CloudProvider {
 
     void rebootInstance(CloudCredential credential, String regionId, String instanceId, boolean force);
 
-    void deleteInstance(CloudCredential credential, String regionId, String instanceId);
+    /**
+     * 销毁云主机
+     *
+     * @param releaseDisks 是否同时释放磁盘（false 表示保留磁盘；实现方若不支持该语义必须显式忽略并记录）
+     * @param force        是否强制销毁（实现方若没有等价语义必须显式忽略并记录）
+     */
+    void deleteInstance(CloudCredential credential, String regionId, String instanceId,
+                        boolean releaseDisks, boolean force);
 }

@@ -53,6 +53,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -258,12 +259,12 @@ public class VmServiceTest {
         } catch (CpaException ex) {
             assertEquals(ErrorCode.CONFLICT, ex.getCode());
         }
-        verify(provider, never()).deleteInstance(any(CloudCredential.class), anyString(), anyString());
+        verify(provider, never()).deleteInstance(any(CloudCredential.class), anyString(), anyString(), anyBoolean(), anyBoolean());
 
         // force=true 允许销毁，并将 host_pool_status 置为 REMOVED
         OperationVO forcedOp = vmService.delete(11L, true, true, "cachecloud-web");
         assertEquals(OperationService.STATUS_RUNNING, forcedOp.getStatus());
-        verify(provider).deleteInstance(any(CloudCredential.class), eq("local"), eq("cid-11"));
+        verify(provider).deleteInstance(any(CloudCredential.class), eq("local"), eq("cid-11"), eq(true), eq(true));
         verify(vmDao).updateHostPoolStatus(11L, "REMOVED");
 
         // managed=0 即使 force=true 也拒绝销毁
@@ -275,6 +276,17 @@ public class VmServiceTest {
         } catch (CpaException ex) {
             assertEquals(ErrorCode.CONFLICT, ex.getCode());
         }
+    }
+
+    @Test
+    public void deleteForwardsReleaseDisksAndForceToProvider() {
+        CloudVm vm = existingVm(13L, "cid-13", "RUNNING", "NOT_REGISTERED", 1);
+        when(vmDao.selectById(13L)).thenReturn(vm);
+
+        vmService.delete(13L, true, false, "cachecloud-web");
+
+        // releaseDisks=false 与 force=true 必须透传到云厂商，磁盘才不会被连带删除
+        verify(provider).deleteInstance(any(CloudCredential.class), eq("local"), eq("cid-13"), eq(false), eq(true));
     }
 
     @Test

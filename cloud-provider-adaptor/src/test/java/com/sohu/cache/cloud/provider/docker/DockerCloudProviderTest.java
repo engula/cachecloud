@@ -122,7 +122,24 @@ public class DockerCloudProviderTest {
         provider.rebootInstance(cred, "local", ids.get(0), true);
         assertThat(provider.getInstance(cred, "local", ids.get(0)).getStatus()).isEqualTo(VmStatus.RUNNING);
 
-        provider.deleteInstance(cred, "local", ids.get(0));
+        provider.deleteInstance(cred, "local", ids.get(0), true, true);
+        assertThat(provider.getInstance(cred, "local", ids.get(0))).isNull();
+    }
+
+    @Test
+    public void deleteInstanceIgnoresReleaseDisksAndForceBecauseContainersHaveNoDisks() {
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("local");
+        req.setZoneId("devnet-1");
+        req.setInstanceType("dev-2vcpu-4gb");
+        req.setImageId("cpa-dev-vm:ubuntu-22.04");
+        req.setCount(1);
+        req.setNamePrefix("cpa-vm-");
+        List<String> ids = provider.runInstances(cred, req, "tok-docker-del");
+
+        // releaseDisks=false 在 Docker 模式下被忽略（容器没有独立磁盘）
+        provider.deleteInstance(cred, "local", ids.get(0), false, false);
+
         assertThat(provider.getInstance(cred, "local", ids.get(0))).isNull();
     }
 
@@ -161,7 +178,7 @@ public class DockerCloudProviderTest {
         assertThatThrownBy(() -> provider.rebootInstance(cred, "local", unmanagedId, false))
                 .isInstanceOf(ProviderException.class)
                 .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
-        assertThatThrownBy(() -> provider.deleteInstance(cred, "local", unmanagedId))
+        assertThatThrownBy(() -> provider.deleteInstance(cred, "local", unmanagedId, true, true))
                 .isInstanceOf(ProviderException.class)
                 .matches(e -> "InstanceNotManaged".equals(((ProviderException) e).getProviderErrorCode()));
         // 容器保持未受影响

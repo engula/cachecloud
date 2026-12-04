@@ -25,7 +25,9 @@ AWS（Amazon Web Services）EC2 / VPC / STS 云厂商后端实现（设计文档
     - **根盘设备名（X1 修复）**：根卷按 AMI 自带的 `RootDeviceName` 绑定，**严禁按客户端传入的 `osType` 猜测**。取值顺序：① `RunVmRequest.rootDeviceName`（调用方透传）；② 创建前调用 `describeImages(imageIds=[ami])` 读取 AMI 的 `RootDeviceName`；③ 两者都没有时回退到显式常量 `AwsCloudProvider.DEFAULT_ROOT_DEVICE_NAME = "/dev/sda1"` 并打印告警（若与实际 AMI 不符，EC2 会直接返回 `InvalidBlockDeviceMapping` 快速失败，而不是静默挂错根盘）。
     - `listInstances` 支持超过 100 项的 `instanceIds` / `privateIps` **按维度独立分批**（EC2 的多个 Filter 之间是 AND 关系，id 与 IP 混在同一请求会漏掉跨分片的实例），合并后按 instanceId 去重；支持 `vpc-id`、`subnet-id`、`availability-zone` 与 `cpa:role` 标签过滤。
     - `getInstance` 对 `InvalidInstanceID.NotFound` 静默返回 `null`。
-    - `startInstance` / `stopInstance(force)` / `rebootInstance` / `deleteInstance(terminateInstances)`。
+    - `startInstance` / `stopInstance(force)` / `rebootInstance` / `deleteInstance(releaseDisks, force)`。
+      - `releaseDisks=false`：**先**用 `modifyInstanceAttribute(blockDeviceMappings)` 把实例块设备映射的 `deleteOnTermination` 置为 `false`（保留 `volumeId`），**再** `terminateInstances`，EBS 卷因此在实例终止后存活；`releaseDisks=true` 时保持原行为（不调用 `modifyInstanceAttribute`）。
+      - `force`：EC2 的 `TerminateInstances` **没有**强制销毁的等价选项，该参数被忽略（与 `rebootInstance(force)` 的处理方式一致）。
   - **分页上限告警**：`describeImages` / `describeVpcs` / `describeSubnets` / `describeInstances` 达到 50 页上限时打印 WARN，避免静默截断。
   - 统一异常处理：所有 `AwsServiceException` / `SdkClientException` 转换为 `ProviderException`（携带错误码、请求 ID 与 `throttling` 标记，由全局处理器返回 HTTP 422）。
 

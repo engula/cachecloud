@@ -51,10 +51,12 @@ import software.amazon.awssdk.services.ec2.model.DescribeSubnetsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeSubnetsResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsResponse;
+import software.amazon.awssdk.services.ec2.model.EbsInstanceBlockDevice;
 import software.amazon.awssdk.services.ec2.model.Ec2Exception;
 import software.amazon.awssdk.services.ec2.model.ImportKeyPairRequest;
 import software.amazon.awssdk.services.ec2.model.ImportKeyPairResponse;
 import software.amazon.awssdk.services.ec2.model.Instance;
+import software.amazon.awssdk.services.ec2.model.InstanceBlockDeviceMapping;
 import software.amazon.awssdk.services.ec2.model.InstanceState;
 import software.amazon.awssdk.services.ec2.model.InstanceTypeInfo;
 import software.amazon.awssdk.services.ec2.model.InstanceTypeOffering;
@@ -62,6 +64,7 @@ import software.amazon.awssdk.services.ec2.model.IpPermission;
 import software.amazon.awssdk.services.ec2.model.IpRange;
 import software.amazon.awssdk.services.ec2.model.KeyPairInfo;
 import software.amazon.awssdk.services.ec2.model.MemoryInfo;
+import software.amazon.awssdk.services.ec2.model.ModifyInstanceAttributeRequest;
 import software.amazon.awssdk.services.ec2.model.RebootInstancesRequest;
 import software.amazon.awssdk.services.ec2.model.Reservation;
 import software.amazon.awssdk.services.ec2.model.RunInstancesRequest;
@@ -363,7 +366,7 @@ public class AwsCloudProviderTest {
         verify(ec2Client).stopInstances(any(StopInstancesRequest.class));
         provider.rebootInstance(cred, "us-east-1", "i-aws-1", false);
         verify(ec2Client).rebootInstances(any(RebootInstancesRequest.class));
-        provider.deleteInstance(cred, "us-east-1", "i-aws-1");
+        provider.deleteInstance(cred, "us-east-1", "i-aws-1", true, true);
         verify(ec2Client).terminateInstances(any(TerminateInstancesRequest.class));
 
         when(ec2Client.describeVpcs(any(DescribeVpcsRequest.class)))
@@ -391,6 +394,39 @@ public class AwsCloudProviderTest {
         provider.deleteSubnet(cred, "us-east-1", "sub-new");
         verify(ec2Client).deleteSubnet(any(DeleteSubnetRequest.class));
         verify(ec2Client, times(2)).createTags(any(CreateTagsRequest.class));
+    }
+
+    @Test
+    public void deleteInstanceKeepsEbsVolumesWhenReleaseDisksDisabled() {
+        when(ec2Client.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-aws-1")
+                                .blockDeviceMappings(InstanceBlockDeviceMapping.builder()
+                                        .deviceName("/dev/sda1")
+                                        .ebs(EbsInstanceBlockDevice.builder()
+                                                .volumeId("vol-1")
+                                                .deleteOnTermination(true)
+                                                .build())
+                                        .build())
+                                .build()).build()).build());
+
+        provider.deleteInstance(cred, "us-east-1", "i-aws-1", false, true);
+
+        // releaseDisks=false：先清掉 deleteOnTermination，磁盘才能在实例终止后存活
+        ArgumentCaptor<ModifyInstanceAttributeRequest> modCap =
+                ArgumentCaptor.forClass(ModifyInstanceAttributeRequest.class);
+        verify(ec2Client).modifyInstanceAttribute(modCap.capture());
+        assertThat(modCap.getValue().blockDeviceMappings()).hasSize(1);
+        assertThat(modCap.getValue().blockDeviceMappings().get(0).ebs().deleteOnTermination()).isFalse();
+        verify(ec2Client).terminateInstances(any(TerminateInstancesRequest.class));
+    }
+
+    @Test
+    public void deleteInstanceDeletesEbsVolumesWhenReleaseDisksEnabled() {
+        provider.deleteInstance(cred, "us-east-1", "i-aws-1", true, true);
+
+        verify(ec2Client, never()).modifyInstanceAttribute(any(ModifyInstanceAttributeRequest.class));
+        verify(ec2Client).terminateInstances(any(TerminateInstancesRequest.class));
     }
 
     @Test

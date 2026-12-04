@@ -19,4 +19,5 @@
   - 启动锁按凭证维度（不同凭证互不阻塞），静态 IP 分配单独串行化并预留，不会分配出重复地址。
   - 所有逻辑可用区共用同一个 bridge 网络，`availableIpCount` 按可用区平分地址池（按可用区求和不超过真实地址池）。
   - 开发模式不支持的启动参数（`userData`/`dataDiskGb`/`assignPublicIp`）显式告警，不静默丢弃；`systemDiskGb` 记录在 `cpa.diskGb` 标签并原样上报。
+  - `deleteInstance(releaseDisks, force)`：容器没有独立磁盘，`releaseDisks` 被忽略（容器始终被删除）；`force` 与 `stopInstance` 一致，不做优雅停止等待。
 - `LocalController` — 本地开发辅助接口 `GET /v1/local/status` 与 `POST /v1/local/reset`（M1.8）；可选的 `JdbcTemplate` 通过 `@Autowired(required=false)` 的 Setter 注入（构造器参数上的 `required=false` 不被 Spring 支持）。
