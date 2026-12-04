@@ -28,4 +28,12 @@ public class CloudOperation {
     private Date createTime;
     private Date updateTime;
     private Date finishTime;
+
+    /**
+     * 操作存活秒数，由数据库计算（{@code TIMESTAMPDIFF(SECOND, create_time, NOW())}）。
+     *
+     * <p>不用 Java 侧回读的 create_time 做超时判定：JDBC 的 serverTimezone 与 MySQL 服务器时区
+     * 不一致时回读时间戳会整体平移（本地开发栈就是这样），会把刚创建的操作误判成超时。</p>
+     */
+    private Long elapsedSeconds;
 }

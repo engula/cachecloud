@@ -592,6 +592,20 @@ The adaptor's **docker mode** (adaptor design §3.12, runbook §12.2 there) turn
 
 What this loop proves (and the in-memory mock cannot): the SSH bootstrap matches CacheCloud's global identity, the network path on ports 22/6379, `machine_info` mapping, room creation, Redis installation by `wget`, release guards, the same-VPC rule. What it cannot: real cloud latency, security groups, quotas, STS auth types, billing.
 
+#### 12.1.1 Scripted loop — `cachecloud-web/script/cloud-vm-e2e.sh`
+
+Steps 1–8 of the checklist above are scripted (steps 9–10 are still manual):
+```bash
+bash cachecloud-web/script/cloud-vm-e2e.sh      # 需要 dev 栈已起、镜像已构建、jar/war 已打包
+```
+It starts both processes itself (adaptor `local` + docker provider, cachecloud-web `local`), drives the **web** admin JSON API, polls `task_step_flow` in MySQL, and asserts on `cloud_vm` / containers / `machine_info` / `machine_room` plus a real SSH login; then it releases the VM and asserts the cleanup. `cloud-provider-adaptor/script/local-loop.sh` remains the adaptor-only loop (HMAC API, no web side).
+
+Three things the scripted loop relies on (each was a real defect the script caught):
+- **`task_step_flow.status` is `TaskStepFlowEnum.TaskFlowStatusEnum`** — `READY(0)/RUNNING(1)/ABORT(2)/SUCCESS(4)/SKIP(5)`; the comment in `sql/3.3.sql` is stale (`1=成功`, `4=失败`) — read the enum, not the schema comment.
+- **The task queue has no resident consumer** — after `POST /manage/cloudVm/provision` you must trigger `GET /manage/task/execute?taskId=<id>` (it runs the task in a background thread); then poll `task_step_flow` for the per-step status.
+- **Server-generated timestamps must be compared in the database** — `create_time`/`update_time` come from the MySQL server, so when the JDBC `serverTimezone` differs from the server timezone the read-back value is shifted (8 h in the dev stack) and any elapsed-time logic misfires. The adaptor therefore computes ages with `NOW() - INTERVAL …` / `TIMESTAMPDIFF(…)` inside SQL; the dev MySQL container is pinned to `Asia/Shanghai` to match `serverTimezone`.
+- The redis binary repository row is `system_resource` **type=1** and its `dir` must be `/redis` (the URL is `repository.url + repository.dir + "/" + <name>-make.tar.gz`); the script fixes it before the run.
+
 ### 12.2 Local, API shape only — in-memory mock (`cpa.mock.enabled=true`)
 1. `GET /manage/cloudVm/providers` → `mock`; create a `RUNTIME_IDENTITY` credential; metadata endpoints return canned data.
 2. `POST /manage/cloudVm/preview` → resolved spec; `POST /manage/cloudVm/provision` → `taskId`; `/manage/task/flow?taskId=` shows `submitProvision → waitOperation` succeeding and `checkSsh` aborting on `192.0.2.x` (expected — not routable).

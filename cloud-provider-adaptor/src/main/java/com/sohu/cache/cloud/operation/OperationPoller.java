@@ -210,8 +210,7 @@ public class OperationPoller {
      * 由 OperationService.markFailed 唤醒等待中的长轮询。
      */
     private void reapStalePendingOperations(Instant now) {
-        Date olderThan = Date.from(now.minusSeconds(timeoutSeconds()));
-        List<CloudOperation> stale = operationDao.selectStalePending(olderThan, REAP_LIMIT);
+        List<CloudOperation> stale = operationDao.selectStalePending(timeoutMinutes(), REAP_LIMIT);
         if (stale == null || stale.isEmpty()) {
             return;
         }
@@ -238,8 +237,7 @@ public class OperationPoller {
      */
     private Set<Long> failTimedOutRunningOperations(Instant now) {
         Set<Long> timedOutIds = new LinkedHashSet<Long>();
-        Date olderThan = Date.from(now.minusSeconds(timeoutSeconds()));
-        List<CloudOperation> timedOut = operationDao.selectTimedOutRunning(olderThan, REAP_LIMIT);
+        List<CloudOperation> timedOut = operationDao.selectTimedOutRunning(timeoutMinutes(), REAP_LIMIT);
         if (timedOut == null || timedOut.isEmpty()) {
             return timedOutIds;
         }
@@ -328,15 +326,34 @@ public class OperationPoller {
     }
 
     private long timeoutSeconds() {
-        return Math.max(1, properties.getOperation().getTimeoutMinutes()) * 60L;
+        return timeoutMinutes() * 60L;
     }
 
+    private int timeoutMinutes() {
+        return Math.max(1, properties.getOperation().getTimeoutMinutes());
+    }
+
+    /**
+     * 整体超时判定：优先用数据库自己算出的存活秒数（{@code elapsed_seconds}），
+     * 只有在没有该字段时（例如单元测试里手工构造的对象）才回退到时间戳比较。
+     *
+     * <p>不能用回读的 create_time 直接和 now 比较：JDBC 的 serverTimezone 与 MySQL 服务器时区
+     * 不一致时（例如本地开发栈 MySQL 跑 UTC、应用按 Asia/Shanghai 解析）回读时间戳会整体平移，
+     * 会把刚创建的操作误判成「已超时」。</p>
+     */
     private boolean isCreateTimeTimedOut(CloudOperation op, Instant now) {
+        if (op == null) {
+            return false;
+        }
+        Long elapsedSeconds = op.getElapsedSeconds();
+        if (elapsedSeconds != null) {
+            return elapsedSeconds >= timeoutSeconds();
+        }
         if (op.getCreateTime() == null) {
             return false;
         }
-        long elapsedSeconds = Duration.between(op.getCreateTime().toInstant(), now).getSeconds();
-        return elapsedSeconds >= timeoutSeconds();
+        long elapsed = Duration.between(op.getCreateTime().toInstant(), now).getSeconds();
+        return elapsed >= timeoutSeconds();
     }
 
     private void pollVpcGroup(GroupKey groupKey, List<CloudOperation> ops, Instant now) {

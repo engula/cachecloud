@@ -41,6 +41,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -498,7 +499,7 @@ public class NetworkServiceTest {
             inserted.add(op);
             return 1;
         });
-        when(operationDao.selectRecentByAction(any(), any(), any(), any(), anyInt()))
+        when(operationDao.selectRecentByAction(any(), any(), any(), anyLong(), anyInt()))
                 .thenAnswer(inv -> new ArrayList<CloudOperation>(inserted));
         return inserted;
     }

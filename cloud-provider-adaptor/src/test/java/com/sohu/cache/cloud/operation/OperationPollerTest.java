@@ -495,7 +495,7 @@ public class OperationPollerTest {
     public void reapsStalePendingOperationAsFailed() {
         CloudOperation stale = pendingOp(1601L, OperationAction.CREATE_VPC, "vpc-pending");
         stale.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
-        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+        when(operationDao.selectStalePending(anyInt(), anyInt()))
                 .thenReturn(Collections.singletonList(stale));
 
         poller.pollOnce();
@@ -507,7 +507,7 @@ public class OperationPollerTest {
     public void keepsPendingOperationWithinTimeoutUntouched() {
         CloudOperation fresh = pendingOp(1602L, OperationAction.CREATE_VPC, "vpc-fresh");
         fresh.setCreateTime(Date.from(BASE_TIME.minusSeconds(60)));
-        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+        when(operationDao.selectStalePending(anyInt(), anyInt()))
                 .thenReturn(Collections.singletonList(fresh));
 
         poller.pollOnce();
@@ -515,11 +515,44 @@ public class OperationPollerTest {
         verify(operationService, never()).markFailed(eq(1602L), anyString(), anyString(), any());
     }
 
+    /**
+     * JDBC 的 serverTimezone 与 MySQL 服务器时区不一致时，回读的 create_time 会被整体平移
+     * （本地开发栈：MySQL 跑 UTC、应用按 Asia/Shanghai 解析 ⇒ 回读时间比真实时间早 8 小时）。
+     * 此时「刚创建的操作」看起来像 8 小时前的旧操作；超时判定必须以数据库自己算出的
+     * elapsed_seconds 为准，否则秒级新建的操作会被立刻判成超时。
+     */
+    @Test
+    public void doesNotTimeOutFreshOperationWhenReadBackCreateTimeIsShiftedByTimezoneMismatch() {
+        CloudOperation fresh = runningOp(1607L, OperationAction.CREATE_VM, null);
+        // 回读时间戳看起来是 8 小时前（时区错位），但数据库算出的存活时间只有 5 秒
+        fresh.setCreateTime(Date.from(BASE_TIME.minusSeconds(8 * 3600)));
+        fresh.setElapsedSeconds(5L);
+        when(operationDao.selectRunning(anyInt())).thenReturn(Collections.singletonList(fresh));
+        when(operationDao.selectTimedOutRunning(anyInt(), anyInt())).thenReturn(Collections.emptyList());
+
+        poller.pollOnce();
+
+        verify(operationService, never()).markFailed(eq(1607L), anyString(), anyString(), any());
+    }
+
+    @Test
+    public void timesOutOperationWhenDatabaseReportsElapsedSecondsBeyondTimeout() {
+        CloudOperation old = runningOp(1608L, OperationAction.CREATE_VM, null);
+        old.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        old.setElapsedSeconds(31 * 60L);
+        when(operationDao.selectRunning(anyInt())).thenReturn(Collections.singletonList(old));
+        when(operationDao.selectTimedOutRunning(anyInt(), anyInt())).thenReturn(Collections.singletonList(old));
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(1608L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
+    }
+
     @Test
     public void doesNotReapRunningOperationAsStalePending() {
         CloudOperation running = runningOp(1603L, OperationAction.START_VM, "c-1");
         running.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
-        when(operationDao.selectStalePending(any(Date.class), anyInt()))
+        when(operationDao.selectStalePending(anyInt(), anyInt()))
                 .thenReturn(Collections.singletonList(running));
 
         poller.pollOnce();
@@ -538,7 +571,7 @@ public class OperationPollerTest {
         beyondBatch.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
 
         when(operationDao.selectRunning(50)).thenReturn(batch);
-        when(operationDao.selectTimedOutRunning(any(Date.class), anyInt()))
+        when(operationDao.selectTimedOutRunning(anyInt(), anyInt()))
                 .thenReturn(Collections.singletonList(beyondBatch));
         when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
                 .thenReturn(Collections.<VmInstance>emptyList());

@@ -2,10 +2,14 @@ services:
   mysql:
     image: mysql:8.0
     container_name: cpa-dev-mysql
-    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-authentication-plugin=mysql_native_password
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-authentication-plugin=mysql_native_password --default-time-zone=+08:00
     environment:
       MYSQL_ROOT_PASSWORD: ${CPA_MYSQL_ROOT_PASSWORD:-root}
       MYSQL_DATABASE: cachecloud_open
+      # 与应用侧 JDBC 的 serverTimezone=Asia/Shanghai 保持一致：
+      # 服务器生成的 create_time/update_time 必须与应用解析出的时间轴对齐，
+      # 否则回读时间戳会被整体平移（本地默认 UTC 时差 8 小时）
+      TZ: Asia/Shanghai
     ports:
       - "${CPA_MYSQL_PORT:-3306}:3306"
     volumes:

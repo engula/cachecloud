@@ -96,9 +96,8 @@ public class OperationService {
             return null;
         }
         Instant now = clock.instant();
-        Date since = Date.from(now.minus(IDEMPOTENCY_LOOKBACK));
         List<CloudOperation> candidates = operationDao.selectRecentByAction(
-                credentialId, regionId, action.name(), since, IDEMPOTENCY_CANDIDATE_LIMIT);
+                credentialId, regionId, action.name(), IDEMPOTENCY_LOOKBACK.toMinutes(), IDEMPOTENCY_CANDIDATE_LIMIT);
         if (candidates == null || candidates.isEmpty()) {
             return null;
         }
@@ -121,17 +120,29 @@ public class OperationService {
     }
 
     /**
-     * 成功操作是否仍处于新鲜窗口内（以完成时间为准，缺失时退回创建时间）
+     * 成功操作是否仍处于新鲜窗口内（以完成时间为准，缺失时退回数据库计算的存活秒数）
+     *
+     * <p>不用回读的 create_time 做窗口判定：服务器生成的 create_time 在 JDBC 时区与服务端时区
+     * 不一致时会被整体平移，会把早已过期的操作误判成「仍在窗口内」。</p>
      */
     private static boolean isWithinWindow(CloudOperation op, Instant now, Duration window) {
         if (window == null || window.isNegative() || window.isZero()) {
             return false;
         }
-        Date timestamp = op.getFinishTime() != null ? op.getFinishTime() : op.getCreateTime();
-        if (timestamp == null) {
+        Date finishedAt = op.getFinishTime();
+        if (finishedAt != null) {
+            // 完成时间由适配器自己写入，回读是对称的
+            return !finishedAt.toInstant().isBefore(now.minus(window));
+        }
+        Long elapsedSeconds = op.getElapsedSeconds();
+        if (elapsedSeconds != null) {
+            return elapsedSeconds <= window.getSeconds();
+        }
+        Date createdAt = op.getCreateTime();
+        if (createdAt == null) {
             return false;
         }
-        return !timestamp.toInstant().isBefore(now.minus(window));
+        return !createdAt.toInstant().isBefore(now.minus(window));
     }
 
     public boolean hasRunning(String resourceType, String resourceId, Long createOperationId) {

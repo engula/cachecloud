@@ -7,7 +7,9 @@
         id, credential_id, provider_code, region_id, resource_type, resource_id,
         action, status, target_status, provider_request_id, provider_task_id,
         request_json, result_json, error_code, error_message, created_by,
-        create_time, update_time, finish_time
+        create_time, update_time, finish_time,
+        <!-- 由数据库自己计算操作存活秒数：不依赖 JDBC 时区换算，避免「秒级新建的操作被当成超时」 -->
+        TIMESTAMPDIFF(SECOND, create_time, NOW()) AS elapsed_seconds
     </sql>
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
@@ -77,7 +79,7 @@
         SELECT <include refid="baseColumns"/>
         FROM cloud_operation
         WHERE status = 'PENDING'
-          AND create_time &lt; #{olderThan}
+          AND create_time &lt; NOW() - INTERVAL #{timeoutMinutes} MINUTE
         ORDER BY create_time ASC
         LIMIT #{limit}
     </select>
@@ -86,7 +88,7 @@
         SELECT <include refid="baseColumns"/>
         FROM cloud_operation
         WHERE status = 'RUNNING'
-          AND create_time &lt; #{olderThan}
+          AND create_time &lt; NOW() - INTERVAL #{timeoutMinutes} MINUTE
         ORDER BY create_time ASC
         LIMIT #{limit}
     </select>
@@ -97,7 +99,7 @@
         WHERE credential_id = #{credentialId}
           AND region_id = #{regionId}
           AND action = #{action}
-          AND create_time &gt;= #{since}
+          AND create_time &gt;= NOW() - INTERVAL #{lookbackMinutes} MINUTE
         ORDER BY id DESC
         LIMIT #{limit}
     </select>
