@@ -120,6 +120,108 @@ def source_task_steps() -> dict[str, list[str]]:
     return out
 
 
+def source_entry_map() -> dict[str, str]:
+    """入口点方法名 → 它指向的任务类。"""
+    consts = (TASK_SRC / "constant" / "TaskConstants.java").read_text(encoding="utf-8", errors="ignore")
+    const_map: dict[str, str] = {}
+    for m in re.finditer(r"String\s+(\w+_CLASS)\s*=\s*([\w.]+)\.class\.getSimpleName\(\)", consts):
+        const_map[m.group(1)] = m.group(2).split(".")[-1]
+    for m in re.finditer(r'String\s+(\w+_CLASS)\s*=\s*"([^"]+)"', consts):
+        const_map.setdefault(m.group(1), m.group(2))
+
+    impl = (TASK_SRC / "impl" / "TaskServiceImpl.java").read_text(encoding="utf-8", errors="ignore")
+    out: dict[str, str] = {}
+    for name, body in re.findall(r"public long (add\w+Task)\([^)]*\)\s*\{(.*?)\n    \}", impl, re.S):
+        cls = None
+        m = re.search(r"TaskConstants\.(\w+_CLASS)", body)
+        if m:
+            cls = const_map.get(m.group(1))
+        if cls is None:
+            m2 = re.search(r"(\w+Task)\.class\.getSimpleName\(\)", body)
+            cls = m2.group(1) if m2 else None
+        if cls is None and "PACK_COMPILE_TASK" in body:
+            # addResourceCompileTask 用的是 PACK_COMPILE_TASK 常量（注意：它不以 _CLASS 结尾）
+            cls = "PackCompileTask"
+        if cls:
+            out[name] = cls
+    return out
+
+
+def source_children(existing: set[str]) -> dict[str, set[str]]:
+    """父任务 → 它在代码里派生的子任务集合（只统计真实存在的任务类）。"""
+    out: dict[str, set[str]] = {}
+    for f in sorted((TASK_SRC / "tasks").rglob("*.java")):
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        if "extends BaseTask" not in txt:
+            continue
+        # 目标类不存在的边也要算进来：目录里用 ⚠️ 标出来，正是要暴露这种断链
+        kids = {cls for name, cls in source_entry_map().items()
+                if re.search(r"\." + name + r"\s*\(", txt)}
+        if kids:
+            out[f.stem] = kids
+    return out
+
+
+def _md_section(txt: str, title: str) -> str:
+    i = txt.find(title)
+    if i < 0:
+        return ""
+    rest = txt[i + len(title):]
+    j = rest.find("\n## ")
+    return rest[:j] if j >= 0 else rest
+
+
+def _md_rows(section: str) -> list[list[str]]:
+    rows = []
+    for line in section.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not cells or set(cells[0]) <= set("-: "):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def catalog_dead_paths(txt: str) -> list[list[str]]:
+    rows = _md_rows(_md_section(txt, "## 死路径与孤儿类"))
+    return [r for r in rows if len(r) >= 2 and r[0] != "入口点"]
+
+
+def catalog_parent_children(txt: str) -> dict[str, set[str]]:
+    """父任务 → 子任务集合（只取反引号里的任务类名，⚠️ 标记另行校验）。"""
+    out: dict[str, set[str]] = {}
+    for r in _md_rows(_md_section(txt, "### 父任务派生子任务")):
+        if len(r) < 3 or not r[0].startswith("`"):
+            continue
+        parent = r[0].strip("`")
+        kids = set(re.findall(r"`(\w+Task)`", r[2]))
+        out[parent] = kids
+    return out
+
+
+def catalog_parent_child_rows(txt: str) -> dict[str, str]:
+    """父任务 → 该行原文（用于校验 ⚠️ 标记）。"""
+    out: dict[str, str] = {}
+    for r in _md_rows(_md_section(txt, "### 父任务派生子任务")):
+        if len(r) >= 3 and r[0].startswith("`"):
+            out[r[0].strip("`")] = r[2]
+    return out
+
+
+def catalog_triggers(txt: str) -> list[tuple[str, str]]:
+    out = []
+    for r in _md_rows(_md_section(txt, "### 谁触发哪个任务")):
+        if len(r) < 3:
+            continue
+        eps = re.findall(r"`(add\w+Task)`", r[1])
+        tasks = re.findall(r"`(\w+Task)`", r[2])
+        for e in eps:
+            for t in tasks:
+                out.append((e, t))
+    return out
+
+
 def source_entry_points() -> dict[str, list[str]]:
     """解析 TaskServiceImpl 里每个 add*Task 入口点指向的任务类。"""
     consts = (TASK_SRC / "constant" / "TaskConstants.java").read_text(encoding="utf-8", errors="ignore")
@@ -229,6 +331,88 @@ def suite_catalog() -> None:
         )
 
     record("catalog_01_md_matches_source", check)
+
+    def check_claims() -> str:
+        """校验目录里对源码的**断言**（死路径、孤儿类、触发入口、父子关系）是否属实。
+
+        只比对步骤顺序是不够的：曾经把 PackCompileTask 误标成「无入口点的孤儿类」，
+        而它其实由 ResourceController 正常触发。断言类表格必须单独校验。
+        """
+        txt = CATALOG_MD.read_text(encoding="utf-8")
+        src_steps = source_task_steps()
+        existing = set(src_steps)
+        entry_map = source_entry_map()
+        problems: list[str] = []
+
+        # 1) 死路径 / 孤儿类表
+        dead_rows = catalog_dead_paths(txt)
+        claimed_dead: set[str] = set()
+        claimed_orphan: set[str] = set()
+        for r in dead_rows:
+            entry = r[0].strip("`")
+            cls = r[1].strip("`")
+            if entry in ("—", "-", ""):
+                claimed_orphan.add(cls)
+                if cls not in existing:
+                    problems.append(f"孤儿类行声称 {cls} 存在，但源码里没有这个任务类")
+                elif entry_map.get(cls) or any(v == cls for v in entry_map.values()):
+                    owners = [k for k, v in entry_map.items() if v == cls]
+                    problems.append(f"孤儿类行声称 {cls} 没有入口点，但源码里 {owners} 指向它")
+            else:
+                claimed_dead.add(cls)
+                if cls in existing:
+                    problems.append(f"死路径行声称 {cls} 不存在，但源码里它是一个真实任务类")
+                if entry not in entry_map:
+                    problems.append(f"死路径行里的入口点 {entry} 在 TaskService 里不存在")
+                elif entry_map[entry] != cls:
+                    problems.append(f"死路径行错配：{entry} 实际指向 {entry_map[entry]}，目录写的是 {cls}")
+
+        # 2) 覆盖率：源码里每个「类不存在」的入口点都应出现在死路径表
+        for entry, cls in entry_map.items():
+            if cls not in existing and cls not in claimed_dead:
+                problems.append(f"{entry} 指向的 {cls} 类不存在，但目录的死路径表里没有登记")
+        for cls in existing:
+            if not any(v == cls for v in entry_map.values()) and cls not in claimed_orphan:
+                problems.append(f"{cls} 是真实任务类但没有入口点，目录的孤儿类表里没有登记")
+
+        # 3) 触发入口表
+        for entry, task in catalog_triggers(txt):
+            if entry not in entry_map:
+                problems.append(f"触发入口表里的 {entry} 在 TaskService 里不存在")
+            elif entry_map[entry] != task:
+                problems.append(f"触发入口表错配：{entry} 实际指向 {entry_map[entry]}，目录写的是 {task}")
+
+        # 4) 父子任务表
+        src_children = source_children(existing)
+        doc_children = catalog_parent_children(txt)
+        for parent, kids in sorted(doc_children.items()):
+            if parent not in existing:
+                problems.append(f"父子表里的父任务 {parent} 不是真实任务类")
+            elif src_children.get(parent, set()) != kids:
+                problems.append(
+                    f"{parent} 派生子任务不一致：源码={sorted(src_children.get(parent, set()))}，"
+                    f"目录={sorted(kids)}"
+                )
+        for parent, kids in sorted(src_children.items()):
+            if parent not in doc_children:
+                problems.append(f"{parent} 在源码里会派生 {sorted(kids)}，但目录的父子表里没有登记")
+
+        # 5) 指向不存在类的子任务，必须在目录里用 ⚠️ 标出来
+        rows_txt = catalog_parent_child_rows(txt)
+        for parent, kids in sorted(doc_children.items()):
+            row = rows_txt.get(parent, "")
+            for kid in sorted(kids):
+                if kid not in existing and "⚠️" not in row:
+                    problems.append(f"{parent} 派生的 {kid} 类不存在，但目录这一行没有用 ⚠️ 标注")
+
+        if problems:
+            raise E2EError(f"目录断言与源码不一致（{len(problems)} 处）：\n  - " + "\n  - ".join(problems))
+        return (
+            f"死路径 {len(claimed_dead)} 个、孤儿类 {len(claimed_orphan)} 个、"
+            f"父子关系 {len(doc_children)} 组、触发入口 {len(catalog_triggers(txt))} 条全部属实"
+        )
+
+    record("catalog_02_claims_match_source", check_claims)
 
 
 # ---------------------------------------------------------------------------

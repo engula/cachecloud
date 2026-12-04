@@ -537,18 +537,96 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 
 ---
 
+## 任务触发入口与父子关系
+
+索引里的「触发入口」只写了 `TaskService` 的方法名。这里补上**谁调用它**，
+以及**父任务如何派生子任务**——排查「任务为什么没跑起来」时，两张表都要看。
+
+### 谁触发哪个任务
+
+| 触发源 | 入口方法 | 目标任务 |
+|---|---|---|
+| `AppManageController`（应用审批后分配资源，`:695-712`） | `addRedisClusterAppTask` | `RedisClusterAppDeployTask` |
+| 同上 | `addRedisSentinelAppTask` | `RedisSentinelAppDeployTask` |
+| 同上 | `addRedisStandaloneAppTask` | `RedisStandaloneAppDeployTask` |
+| 同上 | `addTwemproxyAppTask` | `TwemproxyAppInstallTask` ⚠️ 类不存在 ⇒ 点了就 ABORT |
+| 同上 | `addPikaSentinelAppTask` | `PikaSentinelInstallTask` ⚠️ 类不存在 ⇒ 点了就 ABORT |
+| 同上 | `addTwemproxyPikaTask` | `TwemproxyPikaInstallTask` ⚠️ 类不存在 ⇒ 点了就 ABORT |
+| `ResourceController`（推送资源，`:232`） | `addResourceCompileTask` | `PackCompileTask` |
+| `AnalysisController`（键值分析，`:163`） | `addAppKeyAnalysisTask` | `AppKeyAnalysisTask` |
+| `AppToolController`（应用工具，`:164-191`） | `addAppScanKeyTask` | `AppScanKeyTask` |
+| 同上 | `addAppBigKeyTask` | `AppBigKeyTask` |
+| 同上 | `addAppIdleKeyTask` | `AppIdleKeyTask` |
+| 同上 | `addAppHotKeyTask` | `AppHotKeyTask` |
+| 同上 | `addAppDelKeyTask` | `AppDelKeyTask` |
+| 同上 | `addAppSlotAnalysisTask` | `AppSlotAnalysisTask` |
+| 同上 | `addAppScanCleanTask` | `AppScanCleanKeyTask` |
+| `ExamToolController`（巡检工具，`:51` / `:64`） | `addAppTopologyExamTask` | `TopologyExamTask` |
+| 同上 | `addMachineExamTask` | `MachineExamTask` |
+| `MachineManageController:86`、`InstanceDeployCenterImpl:461`（机器数据同步） | `addMachineSyncTask` | `MachineSyncTask` |
+| `AppDeployCenterImpl:332`（应用下线） | `addOffLineAppTask` | `OffLineAppTask` |
+| `CloudVmServiceImpl:481` / `:489`（云主机管理） | `addCloudVmProvisionTask` | `CloudVmProvisionTask` |
+| 同上 | `addCloudVmReleaseTask` | `CloudVmReleaseTask` |
+
+剩下 34 个 `TaskService` 入口点在仓库内**没有任何调用方**（全部是 Pika / Codis / Memcache / NutCracker /
+Twemproxy 旧链路 / Rebuild / Failover / Stop 之类），详见「死路径与孤儿类」。
+
+### 父任务派生子任务
+
+| 父任务 | 派生子任务数 | 子任务（每个实例 / 节点各建一个） |
+|---|---|---|
+| `AppBigKeyTask` | 1 | `InstanceBigKeyTask` |
+| `AppDelKeyTask` | 1 | `InstanceDelKeyTask` |
+| `AppHotKeyTask` | 1 | `InstanceHotKeyTask` |
+| `AppIdleKeyTask` | 1 | `InstanceIdleKeyTask` |
+| `AppKeyAnalysisTask` | 5 | `RedisServerBigKeyAnalysisTask`、`RedisServerIdleKeyAnalysisTask`、`RedisServerKeyTtlAnalysisTask`、`RedisServerKeyTypeAnalysisTask`、`RedisServerKeyValueAnalysisTask` |
+| `AppScanCleanKeyTask` | 1 | `InstanceScanCleanKeyTask` |
+| `AppScanKeyTask` | 1 | `InstanceScanKeyTask` |
+| `AppSlotAnalysisTask` | 1 | `InstanceSlotAnalysisTask` |
+| `RedisClusterAppDeployTask` | 1 | `RedisServerInstallTask` |
+| `RedisSentinelAppDeployTask` | 2 | `RedisSentinelInstallTask`、`RedisServerInstallTask` |
+| `RedisStandaloneAppDeployTask` | 1 | `RedisServerInstallTask` |
+| `TwemproxyAppDeployTask` | 2 | `RedisSentinelInstallTask`、`RedisServerInstallTask`（另有 `NutCrackerInstallTask` ⚠️ 类不存在，该步必然失败） |
+子任务以 `task_queue.parent_task_id` 关联父任务。父任务的典型形态是
+「**批量建子任务 → 轮询等待子任务全部 SUCCESS → 继续下一步**」，
+对应步骤名成对出现（如 `createRedisServerTask` / `waitRedisServerFinish`）。
+所以排查时要看**两层** `task_step_flow`：父任务的 `waitXxxFinish` 显示成功，
+子任务仍可能有个别是 ABORT——那正是父任务被整体判失败的原因。
+
 ## 非任务型运维流程（不在 `task_queue` 内）
 
 有一批运维动作**不是任务类型**：它们不产生 `task_queue` 记录、不产生 `task_step_flow` 步骤，
 而是由 Web 请求直接触发、或跑在独立线程池里，进度落在各自的业务表上。
-所以「扩容 / 缩容」在上面的任务清单里**找不到对应任务**——这属于设计如此，不是遗漏。
-排查扩容/缩容问题时必须知道它们的存在，否则会得出「什么都没发生」的错误结论。
+所以「扩容 / 缩容 / 改配置」在上面的任务清单里**找不到对应任务**——这属于设计如此，不是遗漏。
+排查这类问题时必须知道它们的存在，否则会得出「什么都没发生」的错误结论。
+
+### 审批驱动的运维流程总览
+
+CacheCloud 的运维动作大多先落一条 `app_audit` 审批单，审批通过后才执行。
+审批类型见 `com/sohu/cache/constant/AppAuditType.java`：
+
+| 审批类型 | 申请入口 | 审批后执行 | 是任务？ | 进度落点 |
+|---|---|---|---|---|
+| `APP_AUDIT(0,"申请集群")` | `/manage/app/apply` | `AppManageController:695-712` → 部署任务：`RedisClusterAppDeployTask` / `RedisSentinelAppDeployTask` / `RedisStandaloneAppDeployTask`（同分支的 Pika / Twemproxy 入口是死路径） | ✅ | `task_step_flow` |
+| `APP_SCALE(1,"集群容量变更")` | `/manage/app/scale` | `AppDeployCenterImpl.verticalExpansion`（`:399`）→ `CONFIG SET maxmemory` + `CONFIG REWRITE`，回写 `instance_info.mem` | ❌ | `app_audit` + `instance_info` |
+| `APP_MODIFY_CONFIG(2,"集群修改配置")` | `/manage/app/changeAppConfig`、`/manage/app/changeAppMonitorConfig` | `AppManageController./addAppConfigChange` → `AppDeployCenterImpl.modifyAppConfig`（`:336`）→ `RedisDeployCenterImpl.modifyAppConfig`（`:904`） | ❌ | `app_audit` |
+| `INSTANCE_MODIFY_CONFIG(4,"实例修改配置")` | `/manage/app/changeInstanceConfig` | **无执行路径**：审批单会创建（`AppController:1726`），但全仓库没有任何代码在审批后应用它 | ⚠️ 死流程 | `app_audit`（永远停在审批态） |
+| `APP_MONITOR_CONFIG(5,"全局报警配置修改")` | 无 | 枚举里有，实现里找不到对应审批入口 | ⚠️ 未实现 | — |
+| `KEY_ANALYSIS(6,"键值分析")` | `AnalysisController:78` | `AnalysisController:163` → `AppKeyAnalysisTask`（再派发 5 个实例级分析子任务） | ✅ | `task_step_flow` |
+| `FLUSHALL_DATA(7,"清理数据")` | 应用工具页 | `AppToolController:186` → `AppDelKeyTask`；另有 `AppDeployCenterImpl.cleanAppData` 直接清空（`:495`） | ✅ / ❌ 混用 | `task_step_flow` / 无 |
+| `APP_DIAGNOSTIC(8,"应用诊断")` | `AppToolController:152` | `AppToolController:164-191` → `AppScanKeyTask` / `AppBigKeyTask` / `AppIdleKeyTask` / `AppHotKeyTask` / `AppDelKeyTask` / `AppSlotAnalysisTask` / `AppScanCleanKeyTask` | ✅ | `task_step_flow` |
+| `APP_OFFLINE(10,"应用下线")` | `/manage/app/offLine` | `AppDeployCenterImpl:332` → `OffLineAppTask` | ✅ | `task_step_flow` |
+| `APP_MIGRATE(11,"应用数据迁移")` | `/data/migrate/init` | `MachineManageController:86` / `InstanceDeployCenterImpl:461` → `MachineSyncTask` | ✅ | `task_step_flow` |
+| `APP_IMPORT(12,"应用导入")` | `/import/app/init` | 导入完成后转入 `APP_AUDIT` 流程走部署任务 | ✅（间接） | `task_step_flow` |
+| `SCAN_CLEAN(13,"数据分析清理")` | 应用工具页 | `AppToolController:191` → `AppScanCleanKeyTask` | ✅ | `task_step_flow` |
+| `REGISTER_USER_APPLY(3,"用户注册")` | `/user/apply` | 审批即生效，无执行体 | ❌ | `app_audit` |
+
+### 扩容的三条具体链路
 
 | 运维动作 | 触发入口 | 执行主体 | 进度 / 状态落点 | 是任务？ |
 |---|---|---|---|---|
 | 集群水平扩容（加节点 + 迁 slot） | `AppManageController` `/startHorizontalScale`、`/retryHorizontalScale`、`/checkHorizontalScale`、`/showReshardProcess` | `AppDeployCenterImpl.startHorizontal` / `retryHorizontal` → `RedisClusterReshard.migrateSlot`（`AsyncThreadPoolFactory.RESHARD_PROCESS_THREAD_POOL` 异步执行） | `instance_reshard_process` 表 + `ReshardStatusEnum`（RUNNING(0)/FINISH(1)/ERROR(2)） | ❌ |
 | 集群加节点（建节点 + `CLUSTER MEET`，不分配 slot） | `AppDeployCenter.addHorizontalNodes` | `RedisDeployCenter.createRunNode` + `RedisClusterReshard.joinCluster` | `instance_info` + `instance_reshard_process` | ❌ |
-| 集群垂直扩容（改 maxmemory） | `app_audit` 类型 `APP_SCALE(1,"集群容量变更")` → `AppDeployCenter.verticalExpansion` | 直接 `CONFIG SET maxmemory` + `CONFIG REWRITE`（`RedisDeployCenterImpl.modifyInstanceConfig`，见 `redis/impl/RedisDeployCenterImpl.java:904`），再回写 `instance_info.mem` | `app_audit` + `instance_info` | ❌ |
 | 集群扩容（批新机器建节点并组建集群） | `TaskService.addRedisClusterAppTask` → `RedisClusterAppDeployTask` | 任务框架（步骤见「应用部署 / 机器运维」） | `task_step_flow` | ✅ |
 | 缩容 / 摘节点 / 下线实例 | `TaskService.addRedisSlaveServerOfflineTask`、`addRedisSentinelListOfflineTask`、`addTwemproxyOfflineTask`、`addRedisSentinelAppOfflineTask` | 指向**仓库中不存在的任务类** → 执行时 `getBeanById` 失败 ⇒ 任务 ABORT | — | ⚠️ 死路径 |
 | 整应用下线 | `TaskService.addOffLineAppTask` → `OffLineAppTask` | 任务框架（3 步） | `task_step_flow` | ✅ |
@@ -557,8 +635,6 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 > 想确认一次扩容是否成功，要查 `instance_reshard_process`（水平）或 `instance_info.mem` / `app_audit`（垂直），
 > 而不是查任务表。
 
----
-
 ## 死路径与孤儿类
 
 `TaskService` 里还有一批入口点指向**代码库中不存在的任务类**（Pika / Memcache / Codis / NutCracker 等历史产品线）。
@@ -566,48 +642,47 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 新增任务前请先确认类确实存在。
 
 
-| 入口点 | 指向的任务类 | 状态 |
-|---|---|---|
-| `addAppConfigFlushZkTask` | `AppConfigFlushZkTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisSentinelListOfflineTask` | `AppRedisSentinelOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addCodisDashboardTask` | `CodisDashboardInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addCodisProxyInstallTask` | `CodisProxyInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addCodisServerInstallTask` | `CodisServerInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addMachineSlaveRebuildTask` | `MachineSlaveRebuildTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addMemcacheClusterOfflineTask` | `MemcacheClusterOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addMemcacheStopTask` | `MemcacheStopTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addNutCrackerInstallTask` | `NutCrackerInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addNutCrackerListOfflineTask` | `NutCrackerListOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addNutCrackerScaleOutTask` | `NutCrackerScaleOutTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addNutCrackerStopTask` | `NutCrackerStopTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addPikaInstallTask` | `PikaInstanceInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addPikaSentinelAppOfflineTask` | `PikaSentinelAppOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addPikaSentinelAppTask` | `PikaSentinelInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addPikaSlaveOfflineTask` | `PikaSlaveOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisSentinelAddTask` | `PikaSlaveOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addSlavePikaRebuildTask` | `PikaSlaveRebuildTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addPikaStopTask` | `PikaStopTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisMigrateToolInstallTask` | `RedisMigrateToolInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRemoveRedisMigrateToolTask` | `RedisMigrateToolRemoveTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisPortInstallTask` | `RedisPortInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisSentinelAppOfflineTask` | `RedisSentinelAppOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addSlaveRedisSentinelFailoverTask` | `RedisSentinelFailoverTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisSentinelStopTask` | `RedisSentinelStopTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisServerFlushDataTask` | `RedisServerFlushDataTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisServerStartTask` | `RedisServerStartTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisServerStopTask` | `RedisServerStopTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addRedisSlaveServerOfflineTask` | `RedisSlaveServerOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addSlaveRedisServerRebuildTask` | `RedisSlaveServerRebuildTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyAppTask` | `TwemproxyAppInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyFaultMachineFailoverTask` | `TwemproxyFaultMachineFailoverTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyFlushAllDataTask` | `TwemproxyKeyAnalysisTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyOfflineTask` | `TwemproxyOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyPikaFlushAllDataTask` | `TwemproxyPikaFlushDataTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyPikaTask` | `TwemproxyPikaInstallTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyPikaOfflineTask` | `TwemproxyPikaOfflineTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| `addTwemproxyToTwemproxyTask` | `TwemproxyToTwemproxyTask` | 类不存在（执行时 `getBeanById` 失败 ⇒ 任务 ABORT） |
-| — | `PackCompileTask` | 任务类存在但 `TaskService` 里没有入口点 |
-| — | `TwemproxyAppDeployTask` | 任务类存在但 `TaskService` 里没有入口点 |
+| 入口点 | 指向的任务类 | 仓库内调用方 | 状态 |
+|---|---|---|---|
+| `addAppConfigFlushZkTask` | `AppConfigFlushZkTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addCodisDashboardTask` | `CodisDashboardInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addCodisProxyInstallTask` | `CodisProxyInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addCodisServerInstallTask` | `CodisServerInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addMachineSlaveRebuildTask` | `MachineSlaveRebuildTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addMemcacheClusterOfflineTask` | `MemcacheClusterOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addMemcacheStopTask` | `MemcacheStopTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addNutCrackerInstallTask` | `NutCrackerInstallTask` | `com/sohu/cache/task/tasks/TwemproxyAppDeployTask.java` | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addNutCrackerListOfflineTask` | `NutCrackerListOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addNutCrackerScaleOutTask` | `NutCrackerScaleOutTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addNutCrackerStopTask` | `NutCrackerStopTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addPikaInstallTask` | `PikaInstanceInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addPikaSentinelAppOfflineTask` | `PikaSentinelAppOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addPikaSentinelAppTask` | `PikaSentinelInstallTask` | `com/sohu/cache/web/ctrl/AppManageController.java` | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addPikaSlaveOfflineTask` | `PikaSlaveOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addPikaStopTask` | `PikaStopTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisMigrateToolInstallTask` | `RedisMigrateToolInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisPortInstallTask` | `RedisPortInstallTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisSentinelAddTask` | `PikaSlaveOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisSentinelAppOfflineTask` | `RedisSentinelAppOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisSentinelListOfflineTask` | `AppRedisSentinelOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisSentinelStopTask` | `RedisSentinelStopTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisServerFlushDataTask` | `RedisServerFlushDataTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisServerStartTask` | `RedisServerStartTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisServerStopTask` | `RedisServerStopTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRedisSlaveServerOfflineTask` | `RedisSlaveServerOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addRemoveRedisMigrateToolTask` | `RedisMigrateToolRemoveTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addSlavePikaRebuildTask` | `PikaSlaveRebuildTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addSlaveRedisSentinelFailoverTask` | `RedisSentinelFailoverTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addSlaveRedisServerRebuildTask` | `RedisSlaveServerRebuildTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyAppTask` | `TwemproxyAppInstallTask` | `com/sohu/cache/web/ctrl/AppManageController.java` | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyFaultMachineFailoverTask` | `TwemproxyFaultMachineFailoverTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyFlushAllDataTask` | `TwemproxyKeyAnalysisTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyOfflineTask` | `TwemproxyOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyPikaFlushAllDataTask` | `TwemproxyPikaFlushDataTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyPikaOfflineTask` | `TwemproxyPikaOfflineTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyPikaTask` | `TwemproxyPikaInstallTask` | `com/sohu/cache/web/ctrl/AppManageController.java` | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| `addTwemproxyToTwemproxyTask` | `TwemproxyToTwemproxyTask` | **无调用方** | 类不存在 ⇒ 执行时 `getBeanById` 失败 ⇒ 任务 ABORT |
+| — | `TwemproxyAppDeployTask` | — | 任务类存在，但 `TaskService` 里没有入口点（只能被父任务内部调用） |
 
 ---
 
@@ -615,7 +690,7 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 
 | 脚本 | 覆盖 |
 |---|---|
-| `cachecloud-web/script/e2e_job_catalog.py` | **目录一致性**：逐个任务类比对本文件与源码的步骤顺序与入口点（静态，无需运行环境）；并驱动云主机任务（`CloudVmProvisionTask` / `CloudVmReleaseTask`）跑通真实链路，逐个断言目录里登记的步骤都出现在 `task_step_flow` 且为 `SUCCESS(4)` |
+| `cachecloud-web/script/e2e_job_catalog.py` | **目录一致性**（静态，无需运行环境）：① 逐个任务类比对本文件与源码的步骤顺序与入口点；② 校验本文件里的**断言**（死路径表、孤儿类表、触发入口表、父子任务表）确实与源码一致——曾经把 `PackCompileTask` 误标成「无入口点的孤儿类」，为此专门加了第二道校验；③ 驱动云主机任务（`CloudVmProvisionTask` / `CloudVmReleaseTask`）跑通真实链路，逐个断言目录里登记的步骤都出现在 `task_step_flow` 且为 `SUCCESS(4)` |
 | `cachecloud-web/script/cloud-vm-e2e.sh` | 云主机开通/释放全链路（含真实 SSH 登录、`machine_info` 登记、容器清理） |
 | `cloud-provider-adaptor/script/local-loop.sh` | 适配器自身（HMAC API）的全特性回归，与本目录无关 |
 
