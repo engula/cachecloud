@@ -14,6 +14,9 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 
 ## 快速索引
 
+> 本目录索引的是 **任务类型**（`task_queue` 里的任务）。
+> 扩容 / 缩容 / 加节点这类运维动作**不是任务类型**，见文末「非任务型运维流程」。
+
 | 任务类 | 域 | 源码 | 触发入口（`TaskService`） | 步骤数 |
 |---|---|---|---|---|
 | `AppKeyAnalysisTask` | 应用部署 / 机器运维 | `task/tasks/AppKeyAnalysisTask.java` | `addAppKeyAnalysisTask` | 17 |
@@ -534,6 +537,28 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 
 ---
 
+## 非任务型运维流程（不在 `task_queue` 内）
+
+有一批运维动作**不是任务类型**：它们不产生 `task_queue` 记录、不产生 `task_step_flow` 步骤，
+而是由 Web 请求直接触发、或跑在独立线程池里，进度落在各自的业务表上。
+所以「扩容 / 缩容」在上面的任务清单里**找不到对应任务**——这属于设计如此，不是遗漏。
+排查扩容/缩容问题时必须知道它们的存在，否则会得出「什么都没发生」的错误结论。
+
+| 运维动作 | 触发入口 | 执行主体 | 进度 / 状态落点 | 是任务？ |
+|---|---|---|---|---|
+| 集群水平扩容（加节点 + 迁 slot） | `AppManageController` `/startHorizontalScale`、`/retryHorizontalScale`、`/checkHorizontalScale`、`/showReshardProcess` | `AppDeployCenterImpl.startHorizontal` / `retryHorizontal` → `RedisClusterReshard.migrateSlot`（`AsyncThreadPoolFactory.RESHARD_PROCESS_THREAD_POOL` 异步执行） | `instance_reshard_process` 表 + `ReshardStatusEnum`（RUNNING(0)/FINISH(1)/ERROR(2)） | ❌ |
+| 集群加节点（建节点 + `CLUSTER MEET`，不分配 slot） | `AppDeployCenter.addHorizontalNodes` | `RedisDeployCenter.createRunNode` + `RedisClusterReshard.joinCluster` | `instance_info` + `instance_reshard_process` | ❌ |
+| 集群垂直扩容（改 maxmemory） | `app_audit` 类型 `APP_SCALE(1,"集群容量变更")` → `AppDeployCenter.verticalExpansion` | 直接 `CONFIG SET maxmemory` + `CONFIG REWRITE`（`RedisDeployCenterImpl.modifyInstanceConfig`，见 `redis/impl/RedisDeployCenterImpl.java:904`），再回写 `instance_info.mem` | `app_audit` + `instance_info` | ❌ |
+| 集群扩容（批新机器建节点并组建集群） | `TaskService.addRedisClusterAppTask` → `RedisClusterAppDeployTask` | 任务框架（步骤见「应用部署 / 机器运维」） | `task_step_flow` | ✅ |
+| 缩容 / 摘节点 / 下线实例 | `TaskService.addRedisSlaveServerOfflineTask`、`addRedisSentinelListOfflineTask`、`addTwemproxyOfflineTask`、`addRedisSentinelAppOfflineTask` | 指向**仓库中不存在的任务类** → 执行时 `getBeanById` 失败 ⇒ 任务 ABORT | — | ⚠️ 死路径 |
+| 整应用下线 | `TaskService.addOffLineAppTask` → `OffLineAppTask` | 任务框架（3 步） | `task_step_flow` | ✅ |
+
+> 注意：水平扩容与垂直扩容都**不会**在 `task_step_flow` 里留下任何步骤记录。
+> 想确认一次扩容是否成功，要查 `instance_reshard_process`（水平）或 `instance_info.mem` / `app_audit`（垂直），
+> 而不是查任务表。
+
+---
+
 ## 死路径与孤儿类
 
 `TaskService` 里还有一批入口点指向**代码库中不存在的任务类**（Pika / Memcache / Codis / NutCracker 等历史产品线）。
@@ -598,5 +623,5 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 
 ## 边界
 
-- 本目录只覆盖 **CacheCloud 侧的任务框架**（`task_queue` + `BaseTask`）。适配器侧的异步操作（`cloud_operation`）有独立的操作引擎与状态机，见适配器设计文档 §3.18。
+- 本目录只覆盖 **CacheCloud 侧的任务框架**（`task_queue` + `BaseTask`）。扩容 / 缩容等**非任务型**运维流程见上一节「非任务型运维流程」。适配器侧的异步操作（`cloud_operation`）有独立的操作引擎与状态机，见适配器设计文档 §3.18。
 - Quartz 定时作业（`com.sohu.cache.schedule.jobs.*`，如 `AppDailyJob`、`TaskExecuteJob`）不是任务类型，不在本目录内；它们只是**触发器**。
