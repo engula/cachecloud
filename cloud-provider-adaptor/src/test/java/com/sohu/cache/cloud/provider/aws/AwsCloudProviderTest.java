@@ -297,6 +297,38 @@ public class AwsCloudProviderTest {
     }
 
     @Test
+    public void runInstancesTagsEveryInstanceWithItsOwnUniqueName() {
+        when(ec2Client.runInstances(any(RunInstancesRequest.class)))
+                .thenReturn(RunInstancesResponse.builder()
+                        .instances(Arrays.asList(
+                                Instance.builder().instanceId("i-aws-1").build(),
+                                Instance.builder().instanceId("i-aws-2").build()))
+                        .build());
+
+        RunVmRequest req = new RunVmRequest();
+        req.setRegionId("us-east-1");
+        req.setInstanceType("m6i.large");
+        req.setImageId("ami-123");
+        req.setCount(2);
+        req.setNamePrefix("redis-ha-");
+
+        provider.runInstances(cred, req, "cpa-op-9-g1");
+
+        ArgumentCaptor<CreateTagsRequest> tagCap = ArgumentCaptor.forClass(CreateTagsRequest.class);
+        verify(ec2Client, times(2)).createTags(tagCap.capture());
+        List<CreateTagsRequest> tagRequests = tagCap.getAllValues();
+        assertThat(tagRequests.get(0).resources()).containsExactly("i-aws-1");
+        assertThat(tagRequests.get(1).resources()).containsExactly("i-aws-2");
+        String name1 = tagRequests.get(0).tags().get(0).value();
+        String name2 = tagRequests.get(1).tags().get(0).value();
+        assertThat(name1).startsWith("redis-ha-").doesNotContain("redis-ha--");
+        assertThat(name2).startsWith("redis-ha-");
+        assertThat(name1).isNotEqualTo(name2);
+        assertThat(name1).matches("redis-ha-[0-9a-f]{8}-1");
+        assertThat(name2).matches("redis-ha-[0-9a-f]{8}-2");
+    }
+
+    @Test
     public void runInstancesSwitchesToNetworkInterfacesWhenAssignPublicIpAndHandlesNetworkAndLifecycle() {
         when(ec2Client.runInstances(any(RunInstancesRequest.class)))
                 .thenReturn(RunInstancesResponse.builder()
@@ -341,7 +373,10 @@ public class AwsCloudProviderTest {
         assertThat(sentPub.userData()).isEqualTo("I2Nsb3VkLWNvbmZpZw==");
         assertThat(sentPub.blockDeviceMappings()).hasSize(2);
         assertThat(sentPub.blockDeviceMappings().get(0).deviceName()).isEqualTo("/dev/sda1");
-        assertThat(sentPub.tagSpecifications().get(0).tags()).extracting(Tag::key).contains("Name", "cpa:zone", "cpa:role");
+        // Name 标签不再随批次下发（tagSpecification 对整批生效会导致同名），改为逐实例打标签
+        assertThat(sentPub.tagSpecifications().get(0).tags()).extracting(Tag::key)
+                .contains("cpa:zone", "cpa:role")
+                .doesNotContain("Name");
 
         // 2. assignPublicIp = false -> 使用顶层 subnetId / securityGroupIds
         RunVmRequest privReq = new RunVmRequest();
@@ -395,7 +430,11 @@ public class AwsCloudProviderTest {
         assertThat(provider.createSubnet(cred, "us-east-1", "us-east-1a", "vpc-new", "my-sub", "10.0.1.0/24")).isEqualTo("sub-new");
         provider.deleteSubnet(cred, "us-east-1", "sub-new");
         verify(ec2Client).deleteSubnet(any(DeleteSubnetRequest.class));
-        verify(ec2Client, times(2)).createTags(any(CreateTagsRequest.class));
+        // VPC 与子网各打一个 Name 标签（实例的 Name 标签另由逐实例打标签逻辑产生）
+        ArgumentCaptor<CreateTagsRequest> netTagCap = ArgumentCaptor.forClass(CreateTagsRequest.class);
+        verify(ec2Client, times(6)).createTags(netTagCap.capture());
+        assertThat(netTagCap.getAllValues().get(4).resources()).containsExactly("vpc-new");
+        assertThat(netTagCap.getAllValues().get(5).resources()).containsExactly("sub-new");
     }
 
     @Test

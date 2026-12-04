@@ -18,6 +18,7 @@ import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.provider.model.Zone;
+import com.sohu.cache.cloud.security.HmacSigner;
 import com.sohu.cache.cloud.vm.SshKeyPairService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,6 +91,7 @@ import software.amazon.awssdk.services.ec2.model.TerminateInstancesRequest;
 import software.amazon.awssdk.services.ec2.model.VolumeType;
 import software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -588,8 +590,51 @@ public class AwsCloudProvider implements CloudProvider {
                     ids.add(inst.instanceId());
                 }
             }
+            applyInstanceNames(ec2, request, clientToken, ids);
             return ids;
         });
+    }
+
+    /**
+     * 为批次内每个实例打上唯一的 Name 标签：
+     * EC2 的 tagSpecification 对整批实例生效（同一批只能有一个 Name），因此实例名在创建完成后逐个打标签。
+     * 名称格式为 {@code <namePrefix>-<clientToken 摘要 8 位>-<批内序号>}：
+     * 摘要用于区分同一次创建中的不同分组（多可用区/多子网分组各自持有不同的 clientToken），
+     * 序号用于区分同一分组内的实例，因此每个实例的名字都唯一且可复现。
+     */
+    private void applyInstanceNames(Ec2Client ec2, RunVmRequest request, String clientToken, List<String> instanceIds) {
+        if (instanceIds == null || instanceIds.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < instanceIds.size(); i++) {
+            String instanceId = instanceIds.get(i);
+            if (isBlank(instanceId)) {
+                continue;
+            }
+            String name = buildInstanceName(request.getNamePrefix(), clientToken, i + 1);
+            try {
+                ec2.createTags(CreateTagsRequest.builder()
+                        .resources(instanceId)
+                        .tags(Tag.builder().key("Name").value(name).build())
+                        .build());
+            } catch (RuntimeException ex) {
+                // 打标签失败不影响实例本身（实例已创建，只是缺少唯一名称），记录告警后继续
+                log.warn("AWS 设置实例 Name 标签失败，实例名称可能缺失: instanceId={}, message={}",
+                        instanceId, ex.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 构造实例唯一名称：{@code <namePrefix>-<clientToken 摘要 8 位>-<批内序号>}
+     */
+    static String buildInstanceName(String namePrefix, String clientToken, int index) {
+        String prefix = isBlank(namePrefix) ? "cpa-vm" : trimTrailingDash(namePrefix.trim());
+        if (isBlank(clientToken)) {
+            return prefix + "-" + index;
+        }
+        String hash = HmacSigner.sha256Hex(clientToken.trim().getBytes(StandardCharsets.UTF_8)).substring(0, 8);
+        return prefix + "-" + hash + "-" + index;
     }
 
     @Override
@@ -764,8 +809,8 @@ public class AwsCloudProvider implements CloudProvider {
         }
 
         List<Tag> tags = new ArrayList<Tag>();
-        String nameValue = isBlank(request.getNamePrefix()) ? "cpa-vm" : trimTrailingDash(request.getNamePrefix().trim());
-        tags.add(Tag.builder().key("Name").value(nameValue).build());
+        // Name 标签不在此处设置：tagSpecification 对整批实例生效，会让同批实例同名；
+        // 实例的唯一名称在创建后逐个打标签（见 applyInstanceNames）
         if (request.getTags() != null) {
             for (Map.Entry<String, String> entry : request.getTags().entrySet()) {
                 if (!isBlank(entry.getKey()) && !"Name".equals(entry.getKey().trim())) {
