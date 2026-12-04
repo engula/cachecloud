@@ -13,7 +13,7 @@ AWS（Amazon Web Services）EC2 / VPC / STS 云厂商后端实现（设计文档
   - 所有 `Ec2Client`、`StsClient`、底层 `baseSts` 与 `StsAssumeRoleCredentialsProvider` 均注册至 `CredentialClientRegistry`，在密钥轮换、驱逐或应用停机时自动 `close()`；临时未持久化凭证（`id == null`）通过 `openStsClient()` 返回 `StsClientHandle`，关闭时完整释放整条 AssumeRole 依赖链。
 - `AwsModelMapper` — AWS SDK v2 响应到归一化模型的无状态转换器：
   - 状态映射含 `pending` 消歧（`OperationAction.START_VM` → `STARTING`，其他 → `PENDING`）及 `shutting-down` → `TERMINATING`；消歧上下文来自 `VmFilter.action`（`listInstances` 时由轮询器下发，`getInstance` 时动作未知、保持默认映射）。
-  - 规格映射支持 `vCpuInfo.defaultVCpus`、`memoryInfo.sizeInMiB`、`x86_64`/`arm64`（含 Graviton `g` 家族回退）、短族名与 `memory`/`compute`/`general`/`local` 分类（`i3`/`i3en`/`i4` 为本地 NVMe 存储优化型 → `local`）。
+  - 规格映射支持 `vCpuInfo.defaultVCpus`、`memoryInfo.sizeInMiB`、`x86_64`/`arm64`（含 Graviton `g` 家族回退）、短族名与 `memory`/`compute`/`general`/`local` 分类（`i3`/`i3en`/`i4` 为本地 NVMe 存储优化型、`d3`/`d3en`/`d4` 为本地 HDD 密集存储优化型，都归为 `local` 而非 `memory`）。
   - 限流错误判定覆盖 `RequestLimitExceeded`、`Throttling`、`ThrottlingException`、`TooManyRequestsException`、`RequestThrottled`、`EC2ThrottledException` 以及 HTTP `429`/`503`。
   - `toImage` 原样透传 AMI 的 `RootDeviceName`（归一化模型 `Image.rootDeviceName`）。
 - `AwsCloudProvider` — `CloudProvider` 实现（`code = "aws"`，Spring Bean 名 `awsCloudProvider`）：

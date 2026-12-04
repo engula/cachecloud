@@ -632,6 +632,45 @@ public class AliyunCloudProviderTest {
     }
 
     @Test
+    public void describesImagesWithoutHardcodedSystemOwnerAlias() throws Exception {
+        when(ecsClient.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(new DescribeImagesResponse().setBody(new DescribeImagesResponseBody()
+                        .setImages(new DescribeImagesResponseBody.DescribeImagesResponseBodyImages()
+                                .setImage(Collections.singletonList(
+                                        new DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage()
+                                                .setImageId("img-custom")
+                                                .setPlatform("Ubuntu"))))));
+
+        List<Image> imgs = provider.listImages(cred, "cn-hangzhou", null);
+
+        assertThat(imgs).extracting(Image::getImageId).containsExactly("img-custom");
+        ArgumentCaptor<DescribeImagesRequest> imgCap = ArgumentCaptor.forClass(DescribeImagesRequest.class);
+        verify(ecsClient).describeImages(imgCap.capture());
+        // 不能硬编码 "system"：否则账号自建的私有镜像永远查不到
+        assertThat(imgCap.getValue().getImageOwnerAlias()).isNull();
+    }
+
+    @Test
+    public void describesImagesWithOwnerAliasFromCredentialExtra() throws Exception {
+        when(ecsClient.describeImages(any(DescribeImagesRequest.class)))
+                .thenReturn(new DescribeImagesResponse().setBody(new DescribeImagesResponseBody()));
+
+        CloudCredential customCred = new CloudCredential();
+        customCred.setId(2L);
+        customCred.setProviderCode("aliyun");
+        customCred.setAuthType(CredentialAuthType.AK_SK);
+        Map<String, Object> extra = new LinkedHashMap<String, Object>();
+        extra.put("imageOwnerAlias", "my-alias");
+        customCred.setExtra(extra);
+
+        provider.listImages(customCred, "cn-hangzhou", null);
+
+        ArgumentCaptor<DescribeImagesRequest> imgCap = ArgumentCaptor.forClass(DescribeImagesRequest.class);
+        verify(ecsClient).describeImages(imgCap.capture());
+        assertThat(imgCap.getValue().getImageOwnerAlias()).isEqualTo("my-alias");
+    }
+
+    @Test
     public void warnsWhenImagePageCapIsReached() throws Exception {
         // 镜像页数上限可配置，达到上限时告警而不是静默截断
         AliyunCloudProvider cappedProvider = new AliyunCloudProvider(clientFactory, 2);

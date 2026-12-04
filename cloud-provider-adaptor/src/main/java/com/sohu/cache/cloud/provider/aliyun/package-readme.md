@@ -16,6 +16,7 @@
 5. **限流错误码：** `Throttling`、`Throttling.User`、`Throttling.API`、`Throttling.System`、`RequestLimitExceeded`、`FlowControl`、`ServiceUnavailable` 均映射 `throttling=true`，驱动 `OperationPoller` 跳过本轮 tick 而非误判操作失败。
 6. **SSH 密钥对防覆盖：** `ensureSshKeyPair` 比对 OpenSSH 公钥 MD5 指纹；同名同指纹直接复用，同名异指纹自动派生 `<keyPairName>-<sha256前8位>` 导入，绝不覆盖或删除既有密钥对；名称或公钥为空时直接返回 `INVALID_PARAM`（不再抛 NPE）。
 7. **镜像目录的 OS 过滤：** `DescribeImages` 的 `OSType` 只接受 `linux` / `windows`，因此请求的 `osType` 归一化后只有 `windows` 直传，其余（`ubuntu`/`centos`/`rocky`/`debian`/`alinux`/空）统一按 `linux` 下推；客户端侧仍按归一化词表二次过滤。
+   - **镜像归属账号不再硬编码：** `DescribeImages` 不再固定下发 `ImageOwnerAlias=system`（那会让账号自建的私有镜像永远查不到、调用方只看到「镜像未找到」）。默认不下发该参数，此时接口同时返回公共镜像与账号自建的私有镜像；如需限定归属账号，可在凭证扩展字段 `extraJson` 里配置 `imageOwnerAlias`。
 8. **分页与上限：** `DescribeImages` / `DescribeVpcs` / `DescribeVSwitches` / `DescribeInstances` 均有页数上限（镜像默认 20 页、其余 50 页，单页 50/100 条），达到上限时打印 WARN 而非静默截断；镜像页数上限可通过 `AliyunCloudProvider(clientFactory, maxImagePages)` 构造参数调整。
 9. **同名对象查找必须扫描全部页面：** 安全组（`DescribeSecurityGroups`）与密钥对（`DescribeKeyPairs`）按名称查找时逐页扫描（单页 50 条），避免「第 2 页才存在」时被误判为不存在而创建重复资源。
 10. **安全组必须限定 VPC：** `ensureSecurityGroup` 缺少 `vpcId` 时直接返回 `INVALID_PARAM`；有 `vpcId` 时按 `VpcId + SecurityGroupName` 精确查找，绝不复用其它 VPC 里的同名安全组。

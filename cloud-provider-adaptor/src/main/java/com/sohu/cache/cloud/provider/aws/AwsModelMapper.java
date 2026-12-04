@@ -94,8 +94,9 @@ public final class AwsModelMapper {
             return "general";
         }
         String family = shortFamily.trim().toLowerCase(Locale.ROOT);
-        // i3/i3en/i4 为本地 NVMe 存储优化型（实例存储），不属于内存优化型
-        if (family.startsWith("i3") || family.startsWith("i4")) {
+        // i3/i3en/i4 为本地 NVMe 存储优化型（实例存储），d3/d3en/d4 为本地 HDD 密集存储优化型，都不属于内存优化型
+        if (family.startsWith("i3") || family.startsWith("i4")
+                || family.startsWith("d3") || family.startsWith("d4")) {
             return "local";
         }
         char first = family.charAt(0);

@@ -282,14 +282,18 @@ public class AliyunCloudProvider implements CloudProvider {
             // 阿里云 DescribeImages 的 OSType 只接受 linux / windows：归一化词表里的 windows 直传，其余（含 ubuntu/centos/rocky/debian/alinux）统一按 linux 查询
             String apiOsType = "windows".equals(filterOs) ? "windows" : "linux";
             boolean hitCap = true;
+            String ownerAlias = resolveImageOwnerAlias(credential);
             for (int page = 1; page <= maxImagePages; page++) {
                 DescribeImagesRequest req = new DescribeImagesRequest()
                         .setRegionId(regionId)
-                        .setImageOwnerAlias("system")
                         .setOSType(apiOsType)
                         .setStatus("Available")
                         .setPageNumber(page)
                         .setPageSize(IMAGE_PAGE_SIZE);
+                // 不下发 ImageOwnerAlias 时同时返回公共镜像与账号自建的私有镜像
+                if (!isBlank(ownerAlias)) {
+                    req.setImageOwnerAlias(ownerAlias);
+                }
                 DescribeImagesResponse resp = ecs.describeImages(req);
                 List<DescribeImagesResponseBody.DescribeImagesResponseBodyImagesImage> rows =
                         (resp != null && resp.getBody() != null && resp.getBody().getImages() != null)
@@ -318,6 +322,23 @@ public class AliyunCloudProvider implements CloudProvider {
             }
             return result;
         });
+    }
+
+    /**
+     * 镜像归属账号别名：取凭证扩展字段 {@code imageOwnerAlias}（凭证 extraJson），
+     * 未配置时返回 null —— 此时不下发 {@code ImageOwnerAlias}，
+     * DescribeImages 会同时返回公共镜像与账号自建的私有镜像（硬编码 "system" 会让私有镜像永远查不到）。
+     */
+    private static String resolveImageOwnerAlias(CloudCredential credential) {
+        if (credential == null || credential.getExtra() == null) {
+            return null;
+        }
+        Object alias = credential.getExtra().get("imageOwnerAlias");
+        if (alias == null) {
+            return null;
+        }
+        String value = String.valueOf(alias).trim();
+        return value.isEmpty() ? null : value;
     }
 
     // ---- 网络 ----

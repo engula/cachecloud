@@ -85,6 +85,14 @@ public class AwsModelMapperTest {
     }
 
     @Test
+    public void classifiesDenseStorageFamiliesAsLocal() {
+        // d3/d3en/d4 是本地 HDD 密集存储优化型，不是内存优化型
+        assertThat(AwsModelMapper.classifyCategory("d3")).isEqualTo("local");
+        assertThat(AwsModelMapper.classifyCategory("d3en")).isEqualTo("local");
+        assertThat(AwsModelMapper.classifyCategory("d4")).isEqualTo("local");
+    }
+
+    @Test
     public void mapsInstanceVpcSubnetImageCallerIdentityAndThrottling() {
         Instance inst = Instance.builder()
                 .instanceId("i-0abc12345")
