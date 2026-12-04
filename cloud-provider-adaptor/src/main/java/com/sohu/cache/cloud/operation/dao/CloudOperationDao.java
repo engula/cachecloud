@@ -48,6 +48,16 @@ public interface CloudOperationDao {
     List<CloudOperation> selectTimedOutRunning(@Param("olderThan") Date olderThan,
                                                @Param("limit") int limit);
 
+    /**
+     * 查询指定 (凭证, 区域, 动作) 在给定时间窗口内的操作（按 id 倒序），
+     * 供创建类接口做幂等去重（比对 request_json 中的请求指纹）
+     */
+    List<CloudOperation> selectRecentByAction(@Param("credentialId") Long credentialId,
+                                              @Param("regionId") String regionId,
+                                              @Param("action") String action,
+                                              @Param("since") Date since,
+                                              @Param("limit") int limit);
+
     List<CloudOperation> selectPage(@Param("status") String status,
                                     @Param("resourceType") String resourceType,
                                     @Param("resourceId") String resourceId,

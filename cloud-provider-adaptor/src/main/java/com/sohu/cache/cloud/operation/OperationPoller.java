@@ -383,6 +383,14 @@ public class OperationPoller {
                 }
             } else if (OperationAction.DELETE_VPC.name().equals(op.getAction())) {
                 if (live == null) {
+                    // 删除完成前必须复查：删除窗口内被放行的 CREATE_SUBNET 会让子网行指向一个即将消失的 VPC，
+                    // 直接删掉 VPC 行会让子网行成为孤儿（schema 无外键），子网操作只能等到 30 分钟超时
+                    long subnetCount = countSubnetsOfVpc(op);
+                    if (subnetCount > 0) {
+                        failNetworkOperation(op, ErrorCode.CONFLICT.name(),
+                                "VPC 下仍有 " + subnetCount + " 个子网，删除操作失败，已保留 VPC 记录以避免子网成为孤儿");
+                        continue;
+                    }
                     if (vpcDao != null && op.getResourceId() != null) {
                         CloudVpc row = vpcDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
                         if (row != null) {
@@ -449,6 +457,13 @@ public class OperationPoller {
                 }
             } else if (OperationAction.DELETE_SUBNET.name().equals(op.getAction())) {
                 if (live == null) {
+                    // 同理：仍有云主机挂在该子网上时不得删掉子网行，否则虚机行的 subnet_id 会指向已消失的子网
+                    long vmCount = countVmsOfSubnet(op);
+                    if (vmCount > 0) {
+                        failNetworkOperation(op, ErrorCode.CONFLICT.name(),
+                                "子网下仍有 " + vmCount + " 台活跃云主机，删除操作失败，已保留子网记录");
+                        continue;
+                    }
                     if (subnetDao != null && op.getResourceId() != null) {
                         CloudSubnet row = subnetDao.selectByCloudId(op.getProviderCode(), op.getRegionId(), op.getResourceId());
                         if (row != null) {
@@ -481,6 +496,28 @@ public class OperationPoller {
                 operationService.touch(op.getId());
             }
         }
+    }
+
+    /**
+     * 统计仍引用该 VPC 的子网行（删除 VPC 完成前必须复查，避免子网行成为孤儿）
+     */
+    private long countSubnetsOfVpc(CloudOperation op) {
+        if (subnetDao == null || op.getResourceId() == null) {
+            return 0L;
+        }
+        long count = subnetDao.countByVpc(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+        return count < 0 ? 0L : count;
+    }
+
+    /**
+     * 统计仍挂在该子网上的活跃云主机（删除子网完成前必须复查，避免虚机行指向已消失的子网）
+     */
+    private long countVmsOfSubnet(CloudOperation op) {
+        if (vmDao == null || op.getResourceId() == null) {
+            return 0L;
+        }
+        long count = vmDao.countActiveBySubnet(op.getProviderCode(), op.getRegionId(), op.getResourceId());
+        return count < 0 ? 0L : count;
     }
 
     private static boolean isAvailableStatus(String status) {

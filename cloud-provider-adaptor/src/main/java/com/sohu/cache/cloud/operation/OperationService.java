@@ -15,6 +15,8 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -32,6 +34,15 @@ public class OperationService {
     public static final String STATUS_RUNNING = "RUNNING";
     public static final String STATUS_SUCCESS = "SUCCESS";
     public static final String STATUS_FAILED = "FAILED";
+
+    /**
+     * 幂等查找的时间窗口：覆盖进行中操作的最长存活时间（默认操作超时 30 分钟）并留出余量
+     */
+    private static final Duration IDEMPOTENCY_LOOKBACK = Duration.ofMinutes(60);
+    /**
+     * 幂等查找的候选操作条数上限
+     */
+    private static final int IDEMPOTENCY_CANDIDATE_LIMIT = 50;
 
     private final CloudOperationDao operationDao;
     private final OperationWaitRegistry waitRegistry;
@@ -61,6 +72,64 @@ public class OperationService {
 
     public static boolean isTerminal(String status) {
         return STATUS_SUCCESS.equals(status) || STATUS_FAILED.equals(status);
+    }
+
+    /**
+     * 查找可以复用的创建类操作（创建接口的幂等去重）：
+     * <ul>
+     *   <li>候选：同一 (凭证, 区域, 动作) 且 {@code request_json} 中的请求指纹相同；</li>
+     *   <li>仍在进行中（{@code PENDING}/{@code RUNNING}）⇒ 直接复用，调用方拿到同一个操作 id；</li>
+     *   <li>已成功（{@code SUCCESS}）⇒ 仅在新鲜窗口（{@code successWindow}）内复用，
+     *       窗口之外视为「这是一次新的创建意图」，会真正再建一个云资源。</li>
+     * </ul>
+     *
+     * @return 可复用的操作视图；没有可复用的操作时返回 null
+     */
+    public OperationVO findReusableCreate(Long credentialId,
+                                          String regionId,
+                                          OperationAction action,
+                                          String requestFingerprint,
+                                          Duration successWindow) {
+        if (credentialId == null || action == null || requestFingerprint == null || requestFingerprint.isEmpty()) {
+            return null;
+        }
+        Instant now = clock.instant();
+        Date since = Date.from(now.minus(IDEMPOTENCY_LOOKBACK));
+        List<CloudOperation> candidates = operationDao.selectRecentByAction(
+                credentialId, regionId, action.name(), since, IDEMPOTENCY_CANDIDATE_LIMIT);
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        for (CloudOperation op : candidates) {
+            if (op == null || op.getId() == null) {
+                continue;
+            }
+            if (!requestFingerprint.equals(RequestFingerprint.extract(op.getRequestJson()))) {
+                continue;
+            }
+            String status = op.getStatus();
+            if (STATUS_PENDING.equalsIgnoreCase(status) || STATUS_RUNNING.equalsIgnoreCase(status)) {
+                return toVo(op);
+            }
+            if (STATUS_SUCCESS.equalsIgnoreCase(status) && isWithinWindow(op, now, successWindow)) {
+                return toVo(op);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 成功操作是否仍处于新鲜窗口内（以完成时间为准，缺失时退回创建时间）
+     */
+    private static boolean isWithinWindow(CloudOperation op, Instant now, Duration window) {
+        if (window == null || window.isNegative() || window.isZero()) {
+            return false;
+        }
+        Date timestamp = op.getFinishTime() != null ? op.getFinishTime() : op.getCreateTime();
+        if (timestamp == null) {
+            return false;
+        }
+        return !timestamp.toInstant().isBefore(now.minus(window));
     }
 
     public boolean hasRunning(String resourceType, String resourceId, Long createOperationId) {

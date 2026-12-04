@@ -31,14 +31,20 @@ import org.mockito.junit.MockitoJUnitRunner;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -406,6 +412,95 @@ public class NetworkServiceTest {
                 .isInstanceOf(IllegalStateException.class);
 
         verify(vpcDao).updateStatus(77L, NetworkResourceStatus.FAILED);
+    }
+
+    @Test
+    public void createVpcWithIdenticalParametersReusesRunningOperation() {
+        CloudCredential mockCred = cred(2L, "mock");
+        when(credentialService.loadDtoForWrite(2L)).thenReturn(mockCred);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.createVpc(mockCred, "mock-region-1", "my-vpc", "10.10.0.0/16", null)).thenReturn("vpc-mock-10");
+        List<CloudOperation> inserted = recordInsertedOperations();
+
+        CreateVpcRequest req = new CreateVpcRequest();
+        req.setCredentialId(2L);
+        req.setRegionId("mock-region-1");
+        req.setName("my-vpc");
+        req.setCidrBlock("10.10.0.0/16");
+
+        OperationVO first = service.createVpc(req, "cachecloud-web");
+        OperationVO second = service.createVpc(req, "cachecloud-web");
+
+        assertEquals("重复的创建请求必须复用同一个操作", first.getId(), second.getId());
+        verify(provider, times(1)).createVpc(any(CloudCredential.class), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    public void createVpcWithDifferentParametersCreatesNewOperation() {
+        CloudCredential mockCred = cred(2L, "mock");
+        when(credentialService.loadDtoForWrite(2L)).thenReturn(mockCred);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.createVpc(mockCred, "mock-region-1", "my-vpc", "10.10.0.0/16", null)).thenReturn("vpc-mock-10");
+        when(provider.createVpc(mockCred, "mock-region-1", "other-vpc", "10.10.0.0/16", null)).thenReturn("vpc-mock-11");
+        recordInsertedOperations();
+
+        CreateVpcRequest first = new CreateVpcRequest();
+        first.setCredentialId(2L);
+        first.setRegionId("mock-region-1");
+        first.setName("my-vpc");
+        first.setCidrBlock("10.10.0.0/16");
+        CreateVpcRequest second = new CreateVpcRequest();
+        second.setCredentialId(2L);
+        second.setRegionId("mock-region-1");
+        second.setName("other-vpc");
+        second.setCidrBlock("10.10.0.0/16");
+
+        OperationVO firstOp = service.createVpc(first, "cachecloud-web");
+        OperationVO secondOp = service.createVpc(second, "cachecloud-web");
+
+        assertNotEquals("参数不同的创建请求必须产生新的操作", firstOp.getId(), secondOp.getId());
+        verify(provider, times(2)).createVpc(any(CloudCredential.class), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    public void createSubnetWithIdenticalParametersReusesRunningOperation() {
+        CloudCredential mockCred = cred(2L, "mock");
+        when(credentialService.loadDtoForWrite(2L)).thenReturn(mockCred);
+        when(providerRegistry.get("mock")).thenReturn(provider);
+        when(provider.createSubnet(mockCred, "mock-region-1", "mock-zone-a", "vpc-mock-10", "sub-a", "10.10.1.0/24"))
+                .thenReturn("subnet-mock-10");
+        recordInsertedOperations();
+
+        CreateSubnetRequest req = new CreateSubnetRequest();
+        req.setCredentialId(2L);
+        req.setRegionId("mock-region-1");
+        req.setZoneId("mock-zone-a");
+        req.setVpcId("vpc-mock-10");
+        req.setName("sub-a");
+        req.setCidrBlock("10.10.1.0/24");
+
+        OperationVO first = service.createSubnet(req, "cachecloud-web");
+        OperationVO second = service.createSubnet(req, "cachecloud-web");
+
+        assertEquals("重复的创建请求必须复用同一个操作", first.getId(), second.getId());
+        verify(provider, times(1)).createSubnet(any(CloudCredential.class), anyString(), anyString(),
+                anyString(), anyString(), anyString());
+    }
+
+    /**
+     * 记录插入的操作行，并让「同凭证+区域+动作」的最近操作查询返回这些行
+     */
+    private List<CloudOperation> recordInsertedOperations() {
+        final List<CloudOperation> inserted = new ArrayList<CloudOperation>();
+        when(operationDao.insert(any(CloudOperation.class))).thenAnswer(inv -> {
+            CloudOperation op = inv.getArgument(0);
+            op.setId(500L + inserted.size());
+            inserted.add(op);
+            return 1;
+        });
+        when(operationDao.selectRecentByAction(any(), any(), any(), any(), anyInt()))
+                .thenAnswer(inv -> new ArrayList<CloudOperation>(inserted));
+        return inserted;
     }
 
     private CloudCredential cred(Long id, String providerCode) {

@@ -91,6 +91,17 @@
         LIMIT #{limit}
     </select>
 
+    <select id="selectRecentByAction" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
+        SELECT <include refid="baseColumns"/>
+        FROM cloud_operation
+        WHERE credential_id = #{credentialId}
+          AND region_id = #{regionId}
+          AND action = #{action}
+          AND create_time &gt;= #{since}
+        ORDER BY id DESC
+        LIMIT #{limit}
+    </select>
+
     <select id="selectPage" resultType="com.sohu.cache.cloud.operation.entity.CloudOperation">
         SELECT <include refid="baseColumns"/>
         FROM cloud_operation

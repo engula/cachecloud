@@ -13,6 +13,7 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Collections;
@@ -151,6 +152,85 @@ public class OperationServiceTest {
                 .isInstanceOf(CpaException.class)
                 .matches(e -> ((CpaException) e).getCode() == ErrorCode.INVALID_PARAM);
         verify(operationDao, never()).selectPage(any(), any(), any(), anyInt(), anyInt());
+    }
+
+    @Test
+    public void findsReusableCreateOperationWithSameFingerprintWhileStillRunning() {
+        when(operationDao.selectRecentByAction(eq(1L), eq("local"), eq("CREATE_VPC"), any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(createOp(81L, "RUNNING", fingerprintJson("fp-1"))));
+
+        OperationVO vo = service.findReusableCreate(1L, "local", OperationAction.CREATE_VPC,
+                "fp-1", Duration.ofMinutes(5));
+
+        assertThat(vo).isNotNull();
+        assertThat(vo.getId()).isEqualTo(81L);
+    }
+
+    @Test
+    public void findsReusableCreateOperationWhenSuccessfulWithinFreshnessWindow() {
+        CloudOperation op = createOp(82L, "SUCCESS", fingerprintJson("fp-1"));
+        op.setFinishTime(Date.from(Instant.ofEpochSecond(1730419200L - 60)));
+        when(operationDao.selectRecentByAction(eq(1L), eq("local"), eq("CREATE_VPC"), any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(op));
+
+        OperationVO vo = service.findReusableCreate(1L, "local", OperationAction.CREATE_VPC,
+                "fp-1", Duration.ofMinutes(5));
+
+        assertThat(vo).isNotNull();
+        assertThat(vo.getId()).isEqualTo(82L);
+    }
+
+    @Test
+    public void ignoresSuccessfulCreateOperationOutsideFreshnessWindow() {
+        CloudOperation op = createOp(83L, "SUCCESS", fingerprintJson("fp-1"));
+        op.setFinishTime(Date.from(Instant.ofEpochSecond(1730419200L - 600)));
+        when(operationDao.selectRecentByAction(eq(1L), eq("local"), eq("CREATE_VPC"), any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(op));
+
+        OperationVO vo = service.findReusableCreate(1L, "local", OperationAction.CREATE_VPC,
+                "fp-1", Duration.ofMinutes(5));
+
+        assertThat(vo).isNull();
+    }
+
+    @Test
+    public void ignoresFailedCreateOperationWithSameFingerprint() {
+        when(operationDao.selectRecentByAction(eq(1L), eq("local"), eq("CREATE_VPC"), any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(createOp(84L, "FAILED", fingerprintJson("fp-1"))));
+
+        OperationVO vo = service.findReusableCreate(1L, "local", OperationAction.CREATE_VPC,
+                "fp-1", Duration.ofMinutes(5));
+
+        assertThat(vo).isNull();
+    }
+
+    @Test
+    public void ignoresCreateOperationWithDifferentFingerprint() {
+        when(operationDao.selectRecentByAction(eq(1L), eq("local"), eq("CREATE_VPC"), any(Date.class), anyInt()))
+                .thenReturn(Collections.singletonList(createOp(85L, "RUNNING", fingerprintJson("fp-other"))));
+
+        OperationVO vo = service.findReusableCreate(1L, "local", OperationAction.CREATE_VPC,
+                "fp-1", Duration.ofMinutes(5));
+
+        assertThat(vo).isNull();
+    }
+
+    private CloudOperation createOp(Long id, String status, String requestJson) {
+        CloudOperation op = new CloudOperation();
+        op.setId(id);
+        op.setCredentialId(1L);
+        op.setProviderCode("mock");
+        op.setRegionId("local");
+        op.setAction(OperationAction.CREATE_VPC.name());
+        op.setResourceType(OperationAction.CREATE_VPC.getResourceType());
+        op.setStatus(status);
+        op.setRequestJson(requestJson);
+        op.setCreateTime(Date.from(Instant.ofEpochSecond(1730419200L)));
+        return op;
+    }
+
+    private String fingerprintJson(String fingerprint) {
+        return "{\"action\":\"CREATE_VPC\",\"requestFingerprint\":\"" + fingerprint + "\"}";
     }
 
     @Test

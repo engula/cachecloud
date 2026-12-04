@@ -455,6 +455,43 @@ public class OperationPollerTest {
     }
 
     @Test
+    public void deleteVpcFailsAndKeepsVpcRowWhenSubnetsStillReferenceIt() {
+        CloudOperation op = runningOp(1201L, OperationAction.DELETE_VPC, "vpc-old");
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenReturn(Collections.<Vpc>emptyList());
+
+        CloudVpc row = new CloudVpc();
+        row.setId(52L);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-old")).thenReturn(row);
+        // 删除窗口内新建的子网仍指向该 VPC
+        when(subnetDao.countByVpc("docker", "local", "vpc-old")).thenReturn(2L);
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(1201L), eq("CONFLICT"), anyString(), isNull());
+        verify(vpcDao, never()).deleteById(any());
+    }
+
+    @Test
+    public void deleteSubnetFailsAndKeepsSubnetRowWhenVmsStillAttached() {
+        CloudOperation op = runningOp(1202L, OperationAction.DELETE_SUBNET, "subnet-old");
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), isNull(), isNull()))
+                .thenReturn(Collections.<Subnet>emptyList());
+
+        CloudSubnet row = new CloudSubnet();
+        row.setId(62L);
+        when(subnetDao.selectByCloudId("docker", "local", "subnet-old")).thenReturn(row);
+        when(vmDao.countActiveBySubnet("docker", "local", "subnet-old")).thenReturn(1L);
+
+        poller.pollOnce();
+
+        verify(operationService).markFailed(eq(1202L), eq("CONFLICT"), anyString(), isNull());
+        verify(subnetDao, never()).deleteById(any());
+    }
+
+    @Test
     public void reapsStalePendingOperationAsFailed() {
         CloudOperation stale = pendingOp(1601L, OperationAction.CREATE_VPC, "vpc-pending");
         stale.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));

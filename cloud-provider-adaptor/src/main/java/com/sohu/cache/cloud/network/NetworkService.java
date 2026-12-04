@@ -17,6 +17,7 @@ import com.sohu.cache.cloud.network.entity.CloudVpc;
 import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.operation.OperationService;
 import com.sohu.cache.cloud.operation.PageOffset;
+import com.sohu.cache.cloud.operation.RequestFingerprint;
 import com.sohu.cache.cloud.operation.dto.OperationVO;
 import com.sohu.cache.cloud.provider.CloudProvider;
 import com.sohu.cache.cloud.provider.CloudProviderRegistry;
@@ -31,6 +32,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -49,6 +51,12 @@ public class NetworkService {
 
     private static final Pattern CIDR_PATTERN =
             Pattern.compile("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)/([0-9]|[1-2][0-9]|3[0-2])$");
+
+    /**
+     * 创建类请求的成功操作新鲜窗口：参数完全相同的创建请求在该窗口内重复提交时复用原操作，
+     * 窗口之外视为新的创建意图（会真正再建一个云资源）
+     */
+    static final Duration IDEMPOTENCY_SUCCESS_WINDOW = Duration.ofMinutes(5);
 
     private final CloudVpcDao vpcDao;
     private final CloudSubnetDao subnetDao;
@@ -167,7 +175,17 @@ public class NetworkService {
             throw new CpaException(ErrorCode.CONFLICT, "本地 Docker 模式不支持创建新 VPC，请调用 /v1/vpcs/sync 纳管 vpc-local");
         }
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
-        String requestJson = toSafeJson(vpcCreateSummary(req));
+        Map<String, Object> summary = vpcCreateSummary(req, region);
+        String fingerprint = RequestFingerprint.compute(summary);
+        OperationVO reusable = operationService.findReusableCreate(cred.getId(), region,
+                OperationAction.CREATE_VPC, fingerprint, IDEMPOTENCY_SUCCESS_WINDOW);
+        if (reusable != null) {
+            log.info("重复的 VPC 创建请求复用已有操作: operationId={}, credentialId={}, region={}",
+                    reusable.getId(), cred.getId(), region);
+            return reusable;
+        }
+        summary.put(RequestFingerprint.FIELD, fingerprint);
+        String requestJson = toSafeJson(summary);
 
         final AtomicReference<String> createdVpcId = new AtomicReference<String>();
         try {
@@ -360,7 +378,17 @@ public class NetworkService {
         // GCP 子网为区域级（跨可用区共享），持久化 zone_id 为空串以允许该区域任意可用区调度
         String persistedZone = isGcp ? "" : rawZone;
         CloudProvider provider = providerRegistry.get(cred.getProviderCode());
-        String requestJson = toSafeJson(subnetCreateSummary(req));
+        Map<String, Object> summary = subnetCreateSummary(req, region, persistedZone);
+        String fingerprint = RequestFingerprint.compute(summary);
+        OperationVO reusable = operationService.findReusableCreate(cred.getId(), region,
+                OperationAction.CREATE_SUBNET, fingerprint, IDEMPOTENCY_SUCCESS_WINDOW);
+        if (reusable != null) {
+            log.info("重复的子网创建请求复用已有操作: operationId={}, credentialId={}, region={}",
+                    reusable.getId(), cred.getId(), region);
+            return reusable;
+        }
+        summary.put(RequestFingerprint.FIELD, fingerprint);
+        String requestJson = toSafeJson(summary);
 
         final AtomicReference<String> createdSubnetId = new AtomicReference<String>();
         try {
@@ -509,23 +537,26 @@ public class NetworkService {
         }
     }
 
-    private Map<String, Object> vpcCreateSummary(CreateVpcRequest req) {
+    private Map<String, Object> vpcCreateSummary(CreateVpcRequest req, String region) {
         Map<String, Object> m = new LinkedHashMap<String, Object>();
+        m.put("action", OperationAction.CREATE_VPC.name());
         m.put("credentialId", req.getCredentialId());
-        m.put("regionId", req.getRegionId());
-        m.put("name", req.getName());
-        m.put("cidrBlock", req.getCidrBlock());
+        m.put("regionId", region);
+        m.put("name", req.getName() == null ? null : req.getName().trim());
+        m.put("cidrBlock", req.getCidrBlock() == null ? null : req.getCidrBlock().trim());
+        m.put("description", req.getDescription() == null ? null : req.getDescription().trim());
         return m;
     }
 
-    private Map<String, Object> subnetCreateSummary(CreateSubnetRequest req) {
+    private Map<String, Object> subnetCreateSummary(CreateSubnetRequest req, String region, String persistedZone) {
         Map<String, Object> m = new LinkedHashMap<String, Object>();
+        m.put("action", OperationAction.CREATE_SUBNET.name());
         m.put("credentialId", req.getCredentialId());
-        m.put("regionId", req.getRegionId());
-        m.put("zoneId", req.getZoneId());
-        m.put("vpcId", req.getVpcId());
-        m.put("name", req.getName());
-        m.put("cidrBlock", req.getCidrBlock());
+        m.put("regionId", region);
+        m.put("zoneId", persistedZone);
+        m.put("vpcId", req.getVpcId() == null ? null : req.getVpcId().trim());
+        m.put("name", req.getName() == null ? null : req.getName().trim());
+        m.put("cidrBlock", req.getCidrBlock() == null ? null : req.getCidrBlock().trim());
         return m;
     }
 
