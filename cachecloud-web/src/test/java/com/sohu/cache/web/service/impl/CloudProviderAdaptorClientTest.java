@@ -10,6 +10,7 @@ import com.sohu.cache.web.vo.cloud.CloudProviderVO;
 import com.sohu.cache.web.vo.cloud.CloudRegionVO;
 import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
 import com.sohu.cache.web.vo.cloud.CreateVmResult;
+import com.sohu.cache.web.vo.cloud.SaveLaunchSettingRequest;
 import org.junit.Before;
 import org.junit.Test;
 import org.springframework.http.HttpMethod;
@@ -175,6 +176,30 @@ public class CloudProviderAdaptorClientTest {
 
         assertEquals("local", regions.get(0).getRegionId());
         assertEquals("dev-2vcpu-4gb", specs.get(0).getInstanceType());
+        mockServer.verify();
+    }
+
+    @Test
+    public void saveLaunchSettingsForwardsTargetVpcIdToAdaptor() {
+        mockServer.expect(requestTo("http://127.0.0.1:8081/v1/launch-settings"))
+                .andExpect(method(HttpMethod.PUT))
+                .andExpect(request -> {
+                    String body = request.getBody().toString();
+                    assertTrue("请求体必须带上目标 VPC: " + body, body.contains("\"vpcId\":\"vpc-peer-1\""));
+                })
+                .andRespond(withSuccess(
+                        "{\"success\":true,\"code\":\"OK\",\"data\":{\"credentialId\":1,\"regionId\":\"local\",\"roleScope\":\"DEFAULT\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        SaveLaunchSettingRequest req = new SaveLaunchSettingRequest();
+        req.setCredentialId(1L);
+        req.setRegionId("local");
+        req.setRoleScope("DEFAULT");
+        req.setSubnetId("subnet-peer-1");
+        req.setVpcId("vpc-peer-1");
+
+        client.saveLaunchSettings(req);
+
         mockServer.verify();
     }
 

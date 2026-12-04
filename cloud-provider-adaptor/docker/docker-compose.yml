@@ -69,7 +69,9 @@ services:
         mysql -h "$$MYSQL_HOST" -uroot -p"$$MYSQL_ROOT_PASSWORD" -D cloud_provider_adaptor < /sql/1.1.sql
         echo "sql/1.1.sql 已应用到 cloud_provider_adaptor 库"
     networks:
-      - cpa-devnet
+      cpa-devnet:
+        # 固定地址：一次性任务同样显式指定地址，避免 Docker IPAM 顺序分配占用保留段
+        ipv4_address: ${CPA_DB_UPGRADE_IP:-172.28.0.5}
     restart: "no"
 
 networks:

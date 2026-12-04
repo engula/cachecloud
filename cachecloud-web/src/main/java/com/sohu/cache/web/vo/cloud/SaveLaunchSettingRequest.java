@@ -20,4 +20,6 @@ public class SaveLaunchSettingRequest {
     private String zonePlanJson;
     private Integer systemDiskGb;
     private Integer dataDiskGb;
+    /** 目标 VPC（可选）：适配器保存时校验默认子网是否属于该 VPC，未指定时由适配器回落到主 VPC 配置 */
+    private String vpcId;
 }
