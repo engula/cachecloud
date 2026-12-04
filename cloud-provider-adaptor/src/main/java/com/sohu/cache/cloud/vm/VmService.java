@@ -242,6 +242,7 @@ public class VmService {
                         runReq.setPlacementRole(group.placementRole);
                         runReq.setAffinityGroup(req.getAffinityGroup());
                         runReq.setOsType(req.getOsType());
+                        runReq.setRootDeviceName(launch.rootDeviceName);
                         runReq.setVmIds(group.vmIds);
 
                         Map<String, String> tags = new LinkedHashMap<String, String>();
@@ -936,6 +937,7 @@ public class VmService {
         // 镜像 ID 归一化（支持按名称解析回真实 imageId）并校验自动选出规格与镜像架构匹配
         String resolvedImageId = effectiveReq.getImageId().trim();
         Image matchedImg = LaunchRequestValidator.findImage(images, resolvedImageId);
+        String rootDeviceName = null;
         if (matchedImg != null) {
             resolvedImageId = matchedImg.getImageId();
             if (!isBlank(matchedImg.getArch()) && !isBlank(spec.getArch())
@@ -943,6 +945,10 @@ public class VmService {
                 throw new CpaException(ErrorCode.INVALID_PARAM,
                         "镜像架构(" + matchedImg.getArch() + ")与实例规格 " + spec.getInstanceType()
                                 + " 架构(" + spec.getArch() + ")不匹配");
+            }
+            // 镜像自带的根设备名透传给云厂商，避免厂商为每次创建额外查询一次镜像元数据
+            if (!isBlank(matchedImg.getRootDeviceName())) {
+                rootDeviceName = matchedImg.getRootDeviceName().trim();
             }
         }
 
@@ -954,7 +960,7 @@ public class VmService {
         }
 
         return new ResolvedLaunch(cred, provider, regionId, vpcId, resolvedSlots, spec,
-                resolvedImageId, chargeType, systemDiskGb, dataDiskGb, warnings);
+                resolvedImageId, rootDeviceName, chargeType, systemDiskGb, dataDiskGb, warnings);
     }
 
     /**
@@ -1373,6 +1379,10 @@ public class VmService {
         final List<ResolvedSlot> slots;
         final InstanceSpec spec;
         final String resolvedImageId;
+        /**
+         * 镜像自带的根设备名（AWS 的 RootDeviceName）；镜像未上报时为 null，由云厂商自行解析
+         */
+        final String rootDeviceName;
         final String chargeType;
         final int systemDiskGb;
         final int dataDiskGb;
@@ -1385,6 +1395,7 @@ public class VmService {
                        List<ResolvedSlot> slots,
                        InstanceSpec spec,
                        String resolvedImageId,
+                       String rootDeviceName,
                        String chargeType,
                        int systemDiskGb,
                        int dataDiskGb,
@@ -1396,6 +1407,7 @@ public class VmService {
             this.slots = slots;
             this.spec = spec;
             this.resolvedImageId = resolvedImageId;
+            this.rootDeviceName = rootDeviceName;
             this.chargeType = chargeType;
             this.systemDiskGb = systemDiskGb;
             this.dataDiskGb = dataDiskGb;

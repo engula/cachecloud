@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -1092,6 +1093,36 @@ public class VmServiceTest {
         verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
         List<String> tokens = tokenCap.getAllValues();
         assertFalse("同一幂等键下的不同分组必须得到不同的 clientToken", tokens.get(0).equals(tokens.get(1)));
+    }
+
+    @Test
+    public void createCarriesImageRootDeviceNameIntoRunRequest() {
+        when(metadataService.listImages(eq(1L), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(new Image("cpa-dev-vm:ubuntu-22.04", "ubuntu-22.04",
+                        "ubuntu", "22.04", "x86_64", "/dev/xvda")));
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-rootdev"));
+
+        vmService.create(validCreateRequest(), "cachecloud-web");
+
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        assertEquals("镜像的根设备名必须透传给云厂商", "/dev/xvda", runCap.getValue().getRootDeviceName());
+    }
+
+    @Test
+    public void createLeavesRootDeviceNameEmptyWhenImageDoesNotReportIt() {
+        when(metadataService.listImages(eq(1L), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(new Image("cpa-dev-vm:ubuntu-22.04", "ubuntu-22.04",
+                        "ubuntu", "22.04", "x86_64")));
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-rootdev"));
+
+        vmService.create(validCreateRequest(), "cachecloud-web");
+
+        ArgumentCaptor<RunVmRequest> runCap = ArgumentCaptor.forClass(RunVmRequest.class);
+        verify(provider).runInstances(any(CloudCredential.class), runCap.capture(), anyString());
+        assertNull("镜像未上报根设备名时不得臆造", runCap.getValue().getRootDeviceName());
     }
 
     @Test
