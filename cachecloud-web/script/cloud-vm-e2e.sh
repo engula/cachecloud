@@ -183,6 +183,12 @@ for port in "${CPA_PORT}" "${WEB_PORT}"; do
   fi
 done
 
+# 清理上一轮遗留：受管容器 + 云主机登记
+# （否则静态 IP 会被旧机器占用，web 侧的注册守卫会以「IP 已被其他在线机器占用」拒绝注册）
+docker rm -f $(docker ps -aq --filter "label=cpa.managed=true") >/dev/null 2>&1 || true
+mysql_dev cachecloud_open -e "UPDATE machine_info SET available = 0 WHERE available = 1 AND extra_desc LIKE '%cloud-provider-adaptor%';" 2>/dev/null || true
+mysql_dev cloud_provider_adaptor -e "UPDATE cloud_vm SET status = 'TERMINATED', target_status = NULL WHERE status <> 'TERMINATED';" 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 step "启动适配器（local profile，docker 厂商）"
 # ---------------------------------------------------------------------------
