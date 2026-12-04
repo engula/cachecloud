@@ -48,6 +48,23 @@ public class AuditLogServiceTest {
     }
 
     @Test
+    public void truncatesLongClientIpToColumnWidth() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            sb.append('9');
+        }
+        AuditLogService service = new AuditLogService(auditLogDao);
+
+        service.log("cachecloud-web", "VIEW", "CREDENTIAL", null, "list", sb.toString());
+
+        ArgumentCaptor<CloudAuditLog> captor = ArgumentCaptor.forClass(CloudAuditLog.class);
+        verify(auditLogDao).insert(captor.capture());
+        String clientIp = captor.getValue().getClientIp();
+        assertThat(clientIp).hasSize(64);
+        assertThat(clientIp).isEqualTo(sb.substring(0, 64).toString());
+    }
+
+    @Test
     public void truncatesLongRequestIdToColumnWidth() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 80; i++) {

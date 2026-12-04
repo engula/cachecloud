@@ -7,7 +7,7 @@
 - `dao/CloudCredentialDao`、`dao/CloudAuditLogDao` — MyBatis 接口，SQL 位于 `resources/mapper/CloudCredentialDao.xml` 与 `CloudAuditLogDao.xml`（全部参数化 `#{}`）。
 - `dto/*` — 请求与脱敏响应模型（`CreateCredentialRequest`、`CreateCredentialResponse`、`UpdateCredentialRequest`、`CredentialVO`、`VerifyResultVO`、`AssumeRoleTemplateVO`）。
 - `CredentialMasker` — AccessKey、ExternalId 与 ARN 账号 ID 脱敏纯工具。
-- `AuditLogService` — 写入脱敏审计记录，自动关联 MDC 中的 `requestId`。
+- `AuditLogService` — 写入脱敏审计记录，自动关联 MDC 中的 `requestId`；`requestId` 与 `clientIp` 均按列宽截断。
 - `AssumeRoleTemplateService` — 为 AWS IAM、阿里云 RAM 与 GCP Service Account Impersonation 生成最小权限策略、信任/绑定策略模板及 CLI 配置命令。
 - `CredentialService` — 凭证 CRUD、四类认证模式校验矩阵（`AK_SK`/`STS_TOKEN`/`ASSUME_ROLE`/`RUNTIME_IDENTITY`，含 GCP Service Account JSON 自动提取 `client_email`/`projectId`、GCP OAuth2 `STS_TOKEN`、`extraJson` 反序列化）、轮换与缓存驱逐、`verify`/`reset`/`assumeRoleTemplate`、引用删除保护及解密入口 `loadDto(id)`（含 `CREDENTIAL_EXPIRED` 检查）与 `loadDtoForWrite(id)`（含 `CREDENTIAL_EXPIRING` 15 分钟窗口检查）；提供 `seedLocalDockerIfEnabled()`。
 - `LocalDockerCredentialSeeder` — 本地 Docker 模式启动种子（`@Order(10)`，晚于 `StartupValidator`）。
@@ -40,6 +40,8 @@ GCP OAuth2 的主体取值优先级：`extraJson` 的 `sub`/`subject` → JWT �
 | `name` | 64 | `cloud_credential.name` |
 | `providerCode` | 32 | `cloud_credential.provider_code` |
 | `roleArn` | 512 | `cloud_credential.role_arn` |
+| `roleSessionName` | 64 | `cloud_credential.role_session_name` |
+| `baseSource` | 16 | `cloud_credential.base_source` |
 | `externalId` | 256 | `cloud_credential.external_id` |
 | `sessionPolicy` | 2048 | `cloud_credential.session_policy_json` |
 | `accountAlias` | 128 | `cloud_credential.account_alias` |
@@ -49,6 +51,7 @@ GCP OAuth2 的主体取值优先级：`extraJson` 的 `sub`/`subject` → JWT �
 
 ## 审计写入约束
 - `cloud_audit_log.request_id` 列宽 64，`AuditLogService` 写入前截断到 64 字符（`X-Request-Id` 请求头不在 HMAC 签名字段内，调用方可自由设置，不截断会触发 MySQL 1406）。
+- `cloud_audit_log.client_ip` 列宽 64，写入前截断到 64 字符（来源是原始远端地址，长度不可控）。
 - `cloud_audit_log.detail` 列宽 512，写入前截断到 512 字符。
 
 ## 分页

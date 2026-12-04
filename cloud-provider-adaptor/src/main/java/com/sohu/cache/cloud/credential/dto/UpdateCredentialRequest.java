@@ -24,6 +24,7 @@ public class UpdateCredentialRequest {
     @Size(max = 512, message = "roleArn 长度不能超过512")
     private String roleArn;
 
+    @Size(max = 64, message = "roleSessionName 长度不能超过64")
     private String roleSessionName;
 
     @Size(max = 256, message = "externalId 长度不能超过256")
@@ -34,6 +35,7 @@ public class UpdateCredentialRequest {
     @Size(max = 2048, message = "sessionPolicy 长度不能超过2048")
     private String sessionPolicy;
 
+    @Size(max = 16, message = "baseSource 长度不能超过16")
     private String baseSource;
 
     @Size(max = 128, message = "accountAlias 长度不能超过128")

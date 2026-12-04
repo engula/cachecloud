@@ -14,6 +14,8 @@ public class AuditLogService {
 
     /** cloud_audit_log.request_id 列宽，超长会被 MySQL 拒绝（1406） */
     private static final int REQUEST_ID_MAX_LEN = 64;
+    /** cloud_audit_log.client_ip 列宽，超长会被 MySQL 拒绝（1406） */
+    private static final int CLIENT_IP_MAX_LEN = 64;
 
     private final CloudAuditLogDao auditLogDao;
 
@@ -33,7 +35,7 @@ public class AuditLogService {
         row.setResourceType(resourceType);
         row.setResourceId(resourceId);
         row.setDetail(truncate(maskedDetail, 512));
-        row.setClientIp(clientIp);
+        row.setClientIp(truncate(clientIp, CLIENT_IP_MAX_LEN));
         row.setRequestId(truncate(MDC.get(RequestIdFilter.MDC_REQUEST_ID), REQUEST_ID_MAX_LEN));
         auditLogDao.insert(row);
     }

@@ -150,6 +150,48 @@ public class CredentialControllerTest {
                 .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
     }
 
+    @Test
+    public void rejectsOverlongBaseSourceOnCreate() throws Exception {
+        mockMvc.perform(post("/v1/credentials?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"mock-bs\",\"providerCode\":\"mock\",\"authType\":\"AK_SK\",\"baseSource\":\""
+                                + longText(17) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    @Test
+    public void rejectsOverlongRoleSessionNameOnCreate() throws Exception {
+        mockMvc.perform(post("/v1/credentials?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"mock-rsn\",\"providerCode\":\"mock\",\"authType\":\"AK_SK\",\"roleSessionName\":\""
+                                + longText(65) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    @Test
+    public void rejectsOverlongBaseSourceOnUpdate() throws Exception {
+        mockMvc.perform(put("/v1/credentials/1?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"baseSource\":\"" + longText(17) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    @Test
+    public void rejectsOverlongRoleSessionNameOnUpdate() throws Exception {
+        mockMvc.perform(put("/v1/credentials/1?verify=false")
+                        .requestAttr("cpa.client", "cachecloud-web")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"roleSessionName\":\"" + longText(65) + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
     private static String longText(int length) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < length; i++) {
