@@ -67,6 +67,19 @@ public class VmControllerTest {
     }
 
     @Test
+    public void createVmRejectsTooLongIdempotencyKey() throws Exception {
+        StringBuilder tooLong = new StringBuilder();
+        for (int i = 0; i < 65; i++) {
+            tooLong.append('k');
+        }
+        mockMvc.perform(post("/v1/vms")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"credentialId\":1,\"regionId\":\"local\",\"vpcId\":\"vpc-local\",\"subnetId\":\"subnet-devnet-1\",\"imageId\":\"cpa-dev-vm:ubuntu-22.04\",\"idempotencyKey\":\"" + tooLong + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PARAM"));
+    }
+
+    @Test
     public void getByIpPreservesDottedIpSegment() throws Exception {
         VmVO vm = new VmVO();
         vm.setId(101L);

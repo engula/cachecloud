@@ -133,6 +133,7 @@ public class VmBootstrapService {
         safe.put("dataDiskGb", req.getDataDiskGb());
         safe.put("placementRole", req.getPlacementRole() == null ? "ANY" : req.getPlacementRole());
         safe.put("affinityGroup", req.getAffinityGroup());
+        safe.put("idempotencyKey", req.getIdempotencyKey());
         safe.put("assignPublicIp", Boolean.TRUE.equals(req.getAssignPublicIp()));
         safe.put("sshMode", effectiveSshMode());
         if (warnings != null && !warnings.isEmpty()) {

@@ -4,6 +4,7 @@ import lombok.Data;
 
 import javax.validation.constraints.NotBlank;
 import javax.validation.constraints.NotNull;
+import javax.validation.constraints.Size;
 import java.util.List;
 import java.util.Map;
 
@@ -41,6 +42,13 @@ public class CreateVmRequest {
     private String placementRole;
     private String affinityGroup;
     private Map<String, String> tags;
+
+    /**
+     * 可选的幂等键（最长 64 字符）：同一个幂等键的重复创建请求会在云厂商侧复用同一批实例，
+     * 不提供时调用方不得盲目重试（每次请求都会新建一批实例）
+     */
+    @Size(max = 64, message = "idempotencyKey 长度不能超过64")
+    private String idempotencyKey;
 
     @Data
     public static class ZoneSubnet {

@@ -48,4 +48,12 @@
 - **状态消歧**：`GET /v1/vms/{id}?refresh=true` 用行自身的 `target_status` 消歧云厂商状态 —— 删除动作进行中（目标状态为 `TERMINATED`/`TERMINATING`）时，云厂商报的 `STOPPING`/`STOPPED` 一律按 `TERMINATING` 上报；实例已从云上消失时按 `TERMINATED` 上报（而不是 `UNKNOWN`）。
 - **销毁参数透传**：`POST /v1/vms/{id}/delete` 的 `releaseDisks` 与 `force` 会原样透传给云厂商（`releaseDisks=false` 表示保留磁盘）；厂商没有等价语义时由各 provider 显式忽略并在包说明中写明。
 - **操作引擎边界**：SSH 密钥对与安全组的准备在 `CREATE_VM` 操作的同步段内完成，失败会记录在该操作上（而不是只返回一个没有操作行的错误）。
-- **实例名**：创建时写入确定性的 `namePrefix + (slotIndex+1)` 作为占位，云厂商回报的真实名称在首次轮询后覆盖它（AWS 当前给同一批实例打相同的 Name 标签，属云厂商侧问题）。
+- **实例名**：创建时写入确定性的 `namePrefix + (slotIndex+1)` 作为占位，云厂商回报的真实名称在首次轮询后覆盖它（AWS 的实例名见 aws 包说明：`<namePrefix>-<clientToken 摘要>-<批内序号>`，在创建后逐实例打标签，因此同一批实例不再同名）。
+- **创建幂等键（`CreateVmRequest.idempotencyKey`，可选，最长 64 字符）**：
+  - **不传**时行为不变：云厂商侧的 `clientToken` 由 `cloud_operation.id`（自增）派生，**每次请求都不同**，因此**调用方不得盲目重试**——HTTP/代理层超时后重发会在云上再建一批实例（第一批的行会被部分失败清理路径删掉，云上留下无 `cloud_vm` 行的孤儿实例，持续计费且无法通过适配器销毁）。
+  - **传入**时 `clientToken` 改为由「幂等键 + 分组身份（凭证/区域/可用区/子网/角色/机型/数量）」派生并取 SHA-256 十六进制摘要（恰好 64 字符，不需要截断，也就没有截断碰撞）：**同一个幂等键的重复请求得到同一个 token**，云厂商据此保证只创建一批实例；**不同幂等键必然得到不同 token**。
+  - 同一幂等键必须配同样的创建参数复用：参数不同（分组身份不同）会得到不同 token，等价于一次新的创建。
+  - 幂等键会写进创建操作的 `request_json`（`idempotencyKey`）便于对账；它不是秘密，但同样不会出现在任何日志里。
+  - 摘要化的 token 不再包含操作 id，因此重试时仍会新建 `cloud_operation` 与 `cloud_vm` 行，但云厂商返回的是**同一批实例**（不会二次计费）：
+    若第一次尝试的行还在且已回填实例 ID，重试回填会撞 `uk_instance`（`provider_code`+`region_id`+`instance_id`）而失败，
+    此时应以第一次尝试的操作/虚机为准（彻底的做法是像网络创建那样在**操作级**复用原操作，尚未实现）。

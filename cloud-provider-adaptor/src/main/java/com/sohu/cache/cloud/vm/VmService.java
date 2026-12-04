@@ -29,6 +29,7 @@ import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
 import com.sohu.cache.cloud.provider.model.VmStatus;
 import com.sohu.cache.cloud.provider.model.Zone;
+import com.sohu.cache.cloud.security.HmacSigner;
 import com.sohu.cache.cloud.vm.dao.CloudVmDao;
 import com.sohu.cache.cloud.vm.dto.CreateVmRequest;
 import com.sohu.cache.cloud.vm.dto.EstimateVmResponse;
@@ -42,6 +43,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -253,7 +255,8 @@ public class VmService {
                         runReq.setTags(tags);
 
                         // 每组（zoneId, subnetId, placementRole）携带独立序号 groupIdx，避免同可用区多子网 clientToken 碰撞且严格 <= 64 字符
-                        String clientToken = buildGroupClientToken(op.getId(), groupIdx, group.zoneId, group.placementRole);
+                        String clientToken = buildGroupClientToken(op.getId(), groupIdx, group, launch,
+                                req.getIdempotencyKey());
                         List<String> instanceIds;
                         try {
                             instanceIds = launch.provider.runInstances(launch.credential, runReq, clientToken);
@@ -878,9 +881,39 @@ public class VmService {
         return cidrs;
     }
 
-    private static String buildGroupClientToken(Long opId, int groupIdx, String zoneId, String placementRole) {
-        String raw = "cpa-op-" + opId + "-g" + groupIdx + "-" + zoneId + "-" + placementRole;
-        return raw.length() <= 64 ? raw : raw.substring(0, 64);
+    /**
+     * 构建云厂商侧的 clientToken（幂等凭据）：
+     * <ul>
+     *   <li>未提供幂等键时保持既有语义：token 由操作 id 派生，每次 HTTP 请求都不同，
+     *       因此调用方不得盲目重试（重试会在云上再建一批实例）；</li>
+     *   <li>提供幂等键时 token 由「幂等键 + 分组身份（凭证/区域/可用区/子网/角色/机型/数量）」派生，
+     *       取 SHA-256 十六进制摘要（恰好 64 字符）：同一幂等键的重复请求得到同一个 token，
+     *       云厂商据此保证只创建一批实例；不同幂等键必然得到不同 token。</li>
+     * </ul>
+     * 摘要长度固定为 64 个十六进制字符，因此不需要截断，也就不存在截断导致的碰撞。
+     */
+    private static String buildGroupClientToken(Long opId,
+                                                int groupIdx,
+                                                LaunchGroup group,
+                                                ResolvedLaunch launch,
+                                                String idempotencyKey) {
+        if (isBlank(idempotencyKey)) {
+            String raw = "cpa-op-" + opId + "-g" + groupIdx + "-" + group.zoneId + "-" + group.placementRole;
+            return raw.length() <= 64 ? raw : sha256Hex(raw);
+        }
+        String material = "cpa-idem|" + idempotencyKey.trim()
+                + "|" + launch.credential.getId()
+                + "|" + launch.regionId
+                + "|" + group.zoneId
+                + "|" + group.subnetId
+                + "|" + group.placementRole
+                + "|" + launch.spec.getInstanceType()
+                + "|" + group.vmIds.size();
+        return sha256Hex(material);
+    }
+
+    private static String sha256Hex(String material) {
+        return HmacSigner.sha256Hex(material.getBytes(StandardCharsets.UTF_8));
     }
 
     private Double computeProjectedMonthlyCost(ResolvedLaunch launch) {
@@ -970,6 +1003,7 @@ public class VmService {
         copy.setAffinityGroup(src.getAffinityGroup());
         copy.setTags(src.getTags());
         copy.setZoneSubnets(src.getZoneSubnets());
+        copy.setIdempotencyKey(src.getIdempotencyKey());
 
         boolean hasExplicitZoneSpec = src.getZonePlan() != null
                 || (src.getZoneSubnets() != null && !src.getZoneSubnets().isEmpty())

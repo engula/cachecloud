@@ -1015,6 +1015,84 @@ public class VmServiceTest {
         assertEquals("redis-node-2", cap.getAllValues().get(1).getInstanceName());
     }
 
+    @Test
+    public void createWithSameIdempotencyKeyProducesSameClientTokenAcrossRequests() {
+        CreateVmRequest first = validCreateRequest();
+        first.setIdempotencyKey("order-2026-12-03-001");
+        CreateVmRequest second = validCreateRequest();
+        second.setIdempotencyKey("order-2026-12-03-001");
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-idem-1"));
+
+        vmService.create(first, "cachecloud-web");
+        vmService.create(second, "cachecloud-web");
+
+        ArgumentCaptor<String> tokenCap = ArgumentCaptor.forClass(String.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
+        List<String> tokens = tokenCap.getAllValues();
+        assertEquals("同一幂等键的重复创建必须复用同一个 clientToken", tokens.get(0), tokens.get(1));
+        assertTrue("clientToken 长度不得超过 64", tokens.get(0).length() <= 64);
+    }
+
+    @Test
+    public void createWithDifferentIdempotencyKeysProducesDifferentClientTokens() {
+        CreateVmRequest first = validCreateRequest();
+        first.setIdempotencyKey("order-A");
+        CreateVmRequest second = validCreateRequest();
+        second.setIdempotencyKey("order-B");
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-idem-1"));
+
+        vmService.create(first, "cachecloud-web");
+        vmService.create(second, "cachecloud-web");
+
+        ArgumentCaptor<String> tokenCap = ArgumentCaptor.forClass(String.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
+        List<String> tokens = tokenCap.getAllValues();
+        assertFalse("不同幂等键不得得到同一个 clientToken", tokens.get(0).equals(tokens.get(1)));
+    }
+
+    @Test
+    public void createWithoutIdempotencyKeyKeepsOperationIdBasedClientToken() {
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-idem-1"));
+
+        vmService.create(validCreateRequest(), "cachecloud-web");
+        vmService.create(validCreateRequest(), "cachecloud-web");
+
+        ArgumentCaptor<String> tokenCap = ArgumentCaptor.forClass(String.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
+        List<String> tokens = tokenCap.getAllValues();
+        assertFalse("未提供幂等键时 clientToken 仍按操作 id 派生（每次请求都不同）",
+                tokens.get(0).equals(tokens.get(1)));
+        assertTrue(tokens.get(0).contains("cpa-op-"));
+    }
+
+    @Test
+    public void createWithIdempotencyKeyProducesDistinctClientTokensPerLaunchGroup() {
+        CreateVmRequest req = validCreateRequest();
+        req.setIdempotencyKey("order-A");
+        req.setCount(2);
+        CreateVmRequest.ZonePlan plan = new CreateVmRequest.ZonePlan();
+        plan.setPrimaryZoneId("devnet-1");
+        plan.setPrimarySubnetId("subnet-devnet-1");
+        plan.setReplicaZoneIds(Arrays.asList("devnet-2"));
+        plan.setReplicaSubnetIds(Arrays.asList("subnet-devnet-2"));
+        plan.setReplicasPerPrimary(1);
+        req.setZonePlan(plan);
+        when(metadataService.listInstanceSpecs(1L, "local", "devnet-2")).thenReturn(
+                Collections.singletonList(spec("dev-2vcpu-4gb", 2, 4096, "x86_64", true, null)));
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-idem-1"));
+
+        vmService.create(req, "cachecloud-web");
+
+        ArgumentCaptor<String> tokenCap = ArgumentCaptor.forClass(String.class);
+        verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
+        List<String> tokens = tokenCap.getAllValues();
+        assertFalse("同一幂等键下的不同分组必须得到不同的 clientToken", tokens.get(0).equals(tokens.get(1)));
+    }
+
     private VmService serviceWithLaunchSettings(LaunchSettingService ls) {
         return new VmService(
                 vmDao, credentialService, providerRegistry, metadataService,
