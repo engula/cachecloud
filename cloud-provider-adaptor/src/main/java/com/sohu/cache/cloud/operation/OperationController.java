@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.request.async.DeferredResult;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -73,6 +74,11 @@ public class OperationController {
             }
             List<Long> idList = parseIds(ids);
             List<OperationVO> current = operationService.listByIds(idList);
+            // 请求里不存在的操作 id 必须立刻 404：否则长轮询会白等满 waitSeconds，最后只返回少一半的操作
+            Long missingId = findMissingId(idList, current);
+            if (missingId != null) {
+                throw new CpaException(ErrorCode.NOT_FOUND, "操作记录不存在: " + missingId);
+            }
             boolean waitAll = !"any".equalsIgnoreCase(waitFor);
             if (waitSeconds <= 0 || idList.isEmpty()
                     || OperationWaitRegistry.isBatchSatisfied(current, idList.size(), waitAll)) {
@@ -96,6 +102,29 @@ public class OperationController {
             throw new CpaException(ErrorCode.INVALID_PARAM,
                     "waitSeconds 必须在 0 到 " + maxWait + " 之间");
         }
+    }
+
+    /**
+     * 找出请求里第一个不存在的操作 id（都存在时返回 null）
+     */
+    private static Long findMissingId(List<Long> requestedIds, List<OperationVO> found) {
+        if (requestedIds == null || requestedIds.isEmpty()) {
+            return null;
+        }
+        Set<Long> foundIds = new HashSet<Long>();
+        if (found != null) {
+            for (OperationVO vo : found) {
+                if (vo != null && vo.getId() != null) {
+                    foundIds.add(vo.getId());
+                }
+            }
+        }
+        for (Long id : requestedIds) {
+            if (!foundIds.contains(id)) {
+                return id;
+            }
+        }
+        return null;
     }
 
     private static List<Long> parseIds(String raw) {

@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -57,9 +58,13 @@ public class OperationControllerTest {
         op1.setAction("CREATE_VM");
         op1.setStatus("SUCCESS");
         op1.setVmIds(Collections.singletonList(101L));
+        OperationVO op2 = new OperationVO();
+        op2.setId(43L);
+        op2.setAction("CREATE_VM");
+        op2.setStatus("RUNNING");
 
         when(operationService.get(42L)).thenReturn(op1);
-        when(operationService.listByIds(Arrays.asList(42L, 43L))).thenReturn(Collections.singletonList(op1));
+        when(operationService.listByIds(Arrays.asList(42L, 43L))).thenReturn(Arrays.asList(op1, op2));
         when(operationService.page("RUNNING", "VM", null, 1, 20))
                 .thenReturn(PageResult.of(1L, 1, 20, Collections.singletonList(op1)));
 
@@ -128,6 +133,21 @@ public class OperationControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[0].id").value(88))
                 .andExpect(jsonPath("$.data[0].status").value("SUCCESS"));
+    }
+
+    @Test
+    public void batchQueryWithUnknownOperationIdReturns404WithoutWaiting() throws Exception {
+        OperationVO op1 = new OperationVO();
+        op1.setId(42L);
+        op1.setAction("CREATE_VM");
+        op1.setStatus("RUNNING");
+        when(operationService.listByIds(Arrays.asList(42L, 43L)))
+                .thenReturn(Collections.singletonList(op1));
+
+        mockMvc.perform(get("/v1/operations").param("ids", "42,43").param("waitSeconds", "30"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value(containsString("43")));
     }
 
     @Test

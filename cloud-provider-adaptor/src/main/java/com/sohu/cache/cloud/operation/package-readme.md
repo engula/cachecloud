@@ -35,6 +35,8 @@
 - `OperationErrorCode` — `cloud_operation.error_code` 的 CPA 级错误码词汇表（见下）。
 - `PageOffset` — 分页参数归一化与偏移量计算（`page`/`size` 归一 + 偏移量用 long 计算并校验），operation 与 network 两个包共用同一份分页口径。
 - `OperationController` — `/v1/operations` REST 查询与长轮询接口（`waitSeconds` 上限由 `cpa.operation.wait-max-seconds` 控制）。
+  批量查询（`ids=`）会**先校验每个操作 id 都存在**：不存在的 id 立即 404 `NOT_FOUND`（消息里点名缺失的 id），
+  而不是白等满 `waitSeconds` 后只返回存在的那几条。
 
 ## `cloud_operation.error_code` 词汇表
 | 取值来源 | 示例 | 说明 |
