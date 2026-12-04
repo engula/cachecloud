@@ -74,6 +74,8 @@ cpa:
     enabled: false
     network: cpa-devnet
     subnet-cidr: ${CPA_DOCKER_SUBNET:172.28.0.0/24}
+    # 开发虚机的静态 IP 从 ip-start 起向上分配（默认 .11）；
+    # docker/docker-compose.yml 里 mysql/redis/repo 已固定占用 .2-.4，Docker 不再自动分配地址，两段互不重叠
     ip-start: ${CPA_DOCKER_IP_START:172.28.0.11}
     zones: devnet-1,devnet-2
     images: cpa-dev-vm:ubuntu-22.04(ubuntu),cpa-dev-vm:debian-12(debian)

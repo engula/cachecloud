@@ -1,6 +1,11 @@
 server:
   address: 127.0.0.1
 
+management:
+  server:
+    # 管理端口只监听回环：actuator 无鉴权，不能随主端口一起暴露到所有网卡
+    address: 127.0.0.1
+
 cpa:
   docker:
     enabled: false
