@@ -40,13 +40,18 @@ public class SecretMaskingConverter extends MessageConverter {
                     + "|stsToken|sts_token|authToken|auth_token"
                     + "|bearerToken|bearer_token|oauthToken|oauth_token"
                     + "|apiToken|api_token|apiKey|api_key"
+                    + "|clientToken|client_token|credentialSecret|credential_secret"
+                    + "|accessSecret|access_secret"
                     // 口令
                     + "|password|passwd|passphrase"
                     + "|sshPassword|ssh_password|ssh-password"
                     + "|dbPassword|db_password|adminPassword|rootPassword|userPassword"
+                    + "|masterPassword|master_password|keyPassword|key_password"
+                    + "|keyStorePassword|key_store_password"
                     // 私钥与加密密钥
                     + "|privateKey|private_key|private-key|sshPrivateKey|ssh_private_key"
                     + "|encryptKey|encrypt_key|encrypt-key|encryptionKey|encryption_key"
+                    + "|serviceAccountKey|service_account_key"
                     // 签名与鉴权
                     + "|signature|x-cpa-signature|authorization"
                     // 启动用户数据（可能内嵌口令）
