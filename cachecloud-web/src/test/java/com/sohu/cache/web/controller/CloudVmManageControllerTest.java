@@ -14,8 +14,10 @@ import com.sohu.cache.web.vo.cloud.CloudProviderVO;
 import com.sohu.cache.web.vo.cloud.CloudVmVO;
 import com.sohu.cache.web.vo.cloud.CreateCloudVmRequest;
 import com.sohu.cache.web.vo.cloud.ProvisionPreview;
+import com.sohu.cache.web.vo.cloud.SaveLaunchSettingRequest;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
@@ -30,7 +32,9 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.junit.Assert.assertEquals;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -173,6 +177,21 @@ public class CloudVmManageControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.hostPoolStatus").value("REGISTERED"));
+    }
+
+    @Test
+    public void saveLaunchSettingsPassesTargetVpcIdFromRequestBody() throws Exception {
+        when(cloudVmService.saveLaunchSettings(any(SaveLaunchSettingRequest.class))).thenReturn(null);
+
+        mockMvc.perform(post("/manage/cloudVm/launchSettings")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"credentialId\":1,\"regionId\":\"local\",\"subnetId\":\"subnet-peer-1\",\"vpcId\":\"vpc-peer-1\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        ArgumentCaptor<SaveLaunchSettingRequest> captor = ArgumentCaptor.forClass(SaveLaunchSettingRequest.class);
+        verify(cloudVmService).saveLaunchSettings(captor.capture());
+        assertEquals("vpc-peer-1", captor.getValue().getVpcId());
     }
 
     @Test
