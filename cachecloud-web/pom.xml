@@ -278,6 +278,7 @@
                     <includes>
                         <include>**/cloud/**/*Test.java</include>
                         <include>**/web/util/HmacSignerTest.java</include>
+                        <include>**/web/util/JsonParamUtilTest.java</include>
                         <include>**/Cloud*Test.java</include>
                     </includes>
                 </configuration>

@@ -11,6 +11,7 @@ import com.sohu.cache.task.entity.TaskStepFlow;
 import com.sohu.cache.task.entity.TaskStepMeta;
 import com.sohu.cache.util.ConstUtils;
 import com.sohu.cache.web.enums.SuccessEnum;
+import com.sohu.cache.web.util.JsonParamUtil;
 import com.sohu.cache.web.util.Page;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang.math.NumberUtils;
@@ -95,7 +96,8 @@ public class TaskController extends BaseController {
             HttpServletResponse response, Model model) {
         long taskId = NumberUtils.toLong(request.getParameter("taskId"));
         String prettyParam = request.getParameter("prettyParamText");
-        JSONObject jsonObject = JSONObject.parseObject(prettyParam);
+        // prettyParamText 是 JSON 字符串，XssFilter 已把其中的 " 转义成 &quot;，先反转义
+        JSONObject jsonObject = JsonParamUtil.parseObject(prettyParam);
         String param = jsonObject.toJSONString();
         OperateResult operateResult = taskService.updateParam(taskId, param);
 

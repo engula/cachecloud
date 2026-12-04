@@ -463,6 +463,11 @@ CacheCloud **全部 33 个已注册任务类型**及其有序步骤的完整索�
 | 3 | `scanClean` | 执行扫描与清理 |
 | 4 | `scanResetTtl` | 把命中规则的 key TTL 重置 |
 
+> **条件步骤**：本任务的步骤随 `operateType` 参数变化，`getTaskSteps()` 里是三个互斥分支：
+> `0`（仅分析）→ `init` + `analyseKeyMatch`；`1`（分析清理）→ `init` + `scanClean`；
+> `2`（重置 TTL）→ `init` + `scanResetTtl`。
+> 下面表格列的是三个分支的并集——**实际跑哪几步取决于任务参数**，目录校验脚本按并集比对。
+
 ### `InstanceScanKeyTask`
 
 源码：`cachecloud-web/src/main/java/com/sohu/cache/task/tasks/diagnosticTask/InstanceScanKeyTask.java` · 步骤数 **3**
@@ -688,13 +693,30 @@ CacheCloud 的运维动作大多先落一条 `app_audit` 审批单，审批通�
 
 ## 端到端回归
 
-| 脚本 | 覆盖 |
-|---|---|
-| `cachecloud-web/script/e2e_job_catalog.py` | **目录一致性**（静态，无需运行环境）：① 逐个任务类比对本文件与源码的步骤顺序与入口点；② 校验本文件里的**断言**（死路径表、孤儿类表、触发入口表、父子任务表）确实与源码一致——曾经把 `PackCompileTask` 误标成「无入口点的孤儿类」，为此专门加了第二道校验；③ 驱动云主机任务（`CloudVmProvisionTask` / `CloudVmReleaseTask`）跑通真实链路，逐个断言目录里登记的步骤都出现在 `task_step_flow` 且为 `SUCCESS(4)` |
-| `cachecloud-web/script/cloud-vm-e2e.sh` | 云主机开通/释放全链路（含真实 SSH 登录、`machine_info` 登记、容器清理） |
-| `cloud-provider-adaptor/script/local-loop.sh` | 适配器自身（HMAC API）的全特性回归，与本目录无关 |
+| 脚本 | 套件 | 覆盖 | 需要的本地环境 |
+|---|---|---|---|
+| `cachecloud-web/script/e2e_job_catalog.py` | `catalog` | **静态一致性**：步骤顺序、入口点、以及本文件里的断言（死路径 / 孤儿类 / 触发入口 / 父子关系 / 条件步骤）是否与源码一致 | 无（秒级） |
+| 同上 | `cloud` | `CloudVmProvisionTask`、`CloudVmReleaseTask` 真实链路：创建虚机 → 真实 SSH 登录 → 登记主机池 → 释放 | 适配器 + docker 厂商 + dev 镜像 |
+| 同上 | `redis` | **16 个任务类**：键值分析（父任务 + 5 个实例级分析子任务）、应用诊断（扫描键 / 大 key / 空闲键 / 删除键 / 数据清理 ×3 种模式） | MySQL + web + 一个「单节点集群」Redis 作分析目标 |
+| `cachecloud-web/script/cloud-vm-e2e.sh` | — | 云主机开通/释放全链路（bash 版，含真实 SSH 登录、`machine_info` 登记、容器清理） | 同 `cloud` |
+| `cloud-provider-adaptor/script/local-loop.sh` | — | 适配器自身（HMAC API）的全特性回归，与本目录无关 | 适配器 |
 
----
+### 33 个任务类的 e2e 覆盖情况
+
+| 状态 | 任务类 | 说明 |
+|---|---|---|
+| ✅ 已覆盖（18） | `AppKeyAnalysisTask`、`RedisServerKeyTypeAnalysisTask`、`RedisServerBigKeyAnalysisTask`、`RedisServerKeyTtlAnalysisTask`、`RedisServerIdleKeyAnalysisTask`、`RedisServerKeyValueAnalysisTask`、`AppScanKeyTask`、`InstanceScanKeyTask`、`AppBigKeyTask`、`InstanceBigKeyTask`、`AppIdleKeyTask`、`InstanceIdleKeyTask`、`AppDelKeyTask`、`InstanceDelKeyTask`、`AppScanCleanKeyTask`、`InstanceScanCleanKeyTask`、`CloudVmProvisionTask`、`CloudVmReleaseTask` | 只依赖 Jedis 访问目标 Redis（或适配器 API），不需要 SSH |
+| ⚠️ 需要 SSH（7） | `AppHotKeyTask`、`InstanceHotKeyTask`（`executeAdminCommand` → `machineCenter.executeShell`）、`TopologyExamTask`、`MachineExamTask`、`MachineSyncTask`、`RedisServerInstallTask`、`RedisSentinelInstallTask` | dev 虚机（`cpa-dev-vm`）已带 sshd，可作为 SSH 目标；仓库里也已有 `redis-6.2.4-make.tar.gz` 可供安装任务下载 |
+| ⚠️ 需要真实集群（2） | `AppSlotAnalysisTask`、`InstanceSlotAnalysisTask` | 用 `CLUSTER COUNTKEYSINSLOT`，单机 Redis 上会失败；需要真集群（≥3 主节点） |
+| ⚠️ 需要 SSH + 资源仓库（4） | `RedisClusterAppDeployTask`、`RedisStandaloneAppDeployTask`、`RedisSentinelAppDeployTask`、`TwemproxyAppDeployTask` | 依赖安装包（`system_resource` type=1 → `http://cpa-dev-repo`）、`resource` 表、`app_audit` 审批链 |
+| ❌ 需要编译容器（1） | `PackCompileTask` | 在编译容器里编译 Redis 源码，本地开发栈没有这个能力 |
+| ❌ 尚未覆盖（1） | `OffLineAppTask` | 需要一个已部署实例的应用（依赖上面那批部署任务先跑通） |
+
+> 分析目标 Redis 必须是 **cluster 模式**：键值分析会执行 `READONLY`，单机模式直接报
+> `ERR This instance has cluster support disabled`。而单节点集群必须显式设置
+> `cluster-announce-ip`，否则节点认不出自己、`cluster_state` 一直是 `fail`、
+> 所有命令返回 `CLUSTERDOWN`。`e2e_job_catalog.py` 的 `start_target_redis()` 已经把这套
+> 初始化做好了。
 
 ## 边界
 

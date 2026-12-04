@@ -32,6 +32,7 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -117,6 +118,48 @@ def source_task_steps() -> dict[str, list[str]]:
         if "TaskConstants.INIT_METHOD_KEY" in body and "init" not in steps:
             steps = ["init"] + steps
         out[f.stem] = steps
+    return out
+
+
+def source_conditional_steps() -> dict[str, list[str]]:
+    """步骤随参数变化的任务 → 条件分支里的步骤名（顺序）。
+
+    目前只有 InstanceScanCleanKeyTask：getTaskSteps() 里按 operateType 分了三个互斥分支，
+    目录里登记的是并集，实际执行哪几步取决于任务参数。
+    """
+    out: dict[str, list[str]] = {}
+    for f in sorted((TASK_SRC / "tasks").rglob("*.java")):
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        if "extends BaseTask" not in txt:
+            continue
+        idx = txt.find("getTaskSteps()")
+        if idx < 0:
+            continue
+        body = _java_body(txt, idx)
+        if not re.search(r"\bif\s*\(", body):
+            continue
+        steps: list[str] = []
+        for block in re.findall(r"if\s*\(.*?\)\s*\{(.*?)\}", body, re.S):
+            steps.extend(re.findall(r'"([^"]+)"', block))
+        if steps:
+            out[f.stem] = steps
+    return out
+
+
+def catalog_conditional_notes(txt: str) -> dict[str, str]:
+    """任务类 → 目录里「条件步骤」说明的原文。"""
+    out: dict[str, str] = {}
+    current: str | None = None
+    for line in txt.splitlines():
+        m = re.match(r"^###\s+`(\w+Task)`\s*$", line)
+        if m:
+            current = m.group(1)
+            continue
+        if current and line.startswith("> **条件步骤**"):
+            out[current] = out.get(current, "") + line + "\n"
+        elif current and out.get(current) and line.startswith("> "):
+            # 说明可能跨多行，把续行也收进来
+            out[current] += line + "\n"
     return out
 
 
@@ -397,7 +440,22 @@ def suite_catalog() -> None:
             if parent not in doc_children:
                 problems.append(f"{parent} 在源码里会派生 {sorted(kids)}，但目录的父子表里没有登记")
 
-        # 5) 指向不存在类的子任务，必须在目录里用 ⚠️ 标出来
+        # 5) 条件步骤：源码里有条件分支的任务，目录必须写明「条件步骤」
+        cond = source_conditional_steps()
+        notes = catalog_conditional_notes(txt)
+        for cls, steps in sorted(cond.items()):
+            note = notes.get(cls, "")
+            if not note:
+                problems.append(f"{cls} 的步骤随参数变化（条件分支 {steps}），但目录里没有「条件步骤」说明")
+                continue
+            for step in steps:
+                if step not in note:
+                    problems.append(f"{cls} 的条件步骤说明里缺少 {step}")
+        for cls in sorted(notes):
+            if cls not in cond:
+                problems.append(f"目录给 {cls} 写了「条件步骤」，但源码里它的步骤没有条件分支")
+
+        # 6) 指向不存在类的子任务，必须在目录里用 ⚠️ 标出来
         rows_txt = catalog_parent_child_rows(txt)
         for parent, kids in sorted(doc_children.items()):
             row = rows_txt.get(parent, "")
@@ -442,13 +500,19 @@ def sh(cmd: list[str], **kw) -> str:
 
 
 def mysql(query: str, database: str) -> str:
-    return sh(
+    proc = subprocess.run(
         [
             "docker", "exec", "-i", MYSQL_CONTAINER,
             "mysql", "-uroot", f"-p{MYSQL_ROOT_PW}",
             "--batch", "--raw", "--skip-column-names", database, "-e", query,
-        ]
+        ],
+        capture_output=True, text=True, check=False,
     )
+    # SQL 报错必须暴露出来：否则 seed 失败会一路静默到任务 ABORT，很难查
+    err = proc.stderr.strip()
+    if err and "Using a password on the command line" not in err:
+        raise E2EError(f"SQL 执行失败：{err}\nSQL: {query[:200]}")
+    return proc.stdout.strip()
 
 
 def http(method: str, url: str, body: str | None = None) -> tuple[int, str]:
@@ -461,6 +525,15 @@ def http(method: str, url: str, body: str | None = None) -> tuple[int, str]:
         return 0, out
     payload, _, code = out.rpartition("\n")
     return int(code or 0), payload
+
+
+def http_redirect(url: str) -> str:
+    """返回 302 的 Location（键值分析接口用跳转把 taskId 带给前端）。"""
+    proc = subprocess.run(
+        ["curl", "-sS", "-m", "60", "-o", "/dev/null", "-w", "%{redirect_url}", "-X", "GET", url],
+        capture_output=True, text=True, check=False,
+    )
+    return proc.stdout.strip()
 
 
 def _tail(path: Path, lines: int = 15) -> str:
@@ -576,24 +649,47 @@ def step_status(task_id: int) -> list[tuple[str, int]]:
     return out
 
 
+def task_status(task_id: int) -> int:
+    """task_queue.status：0=新任务 1=运行中 2=中断 4=成功 5=准备执行 6=终止。"""
+    raw = mysql(f"SELECT status FROM task_queue WHERE id = {task_id};", "cachecloud_open")
+    return int(raw.strip() or 0)
+
+
 def wait_task(task_id: int, timeout: int = 240) -> list[tuple[str, int]]:
+    """等任务走到终态。
+
+    注意：不能只看「最后一条 step_flow 是 SUCCESS」——步骤行是按执行顺序陆续写入的，
+    最后一条成功只说明刚跑完那一步，后面的步骤还没开始（子任务尤其容易踩到）。
+    """
     deadline = time.monotonic() + timeout
     last: list[tuple[str, int]] = []
     while time.monotonic() < deadline:
         last = step_status(task_id)
-        if last and last[-1][1] == 4:  # SUCCESS
+        status = task_status(task_id)
+        if status == 4:  # SUCCESS
             return last
-        if any(st == 2 for _, st in last):  # ABORT
-            raise E2EError(f"任务 {task_id} 中断：{last}")
+        if status in (2, 6):  # ABORT / TERMINATE
+            raise E2EError(f"任务 {task_id} 终态={status}：{last}")
         time.sleep(2)
-    raise E2EError(f"任务 {task_id} 未在 {timeout}s 内完成：{last}")
+    raise E2EError(
+        f"任务 {task_id} 未在 {timeout}s 内完成：status={task_status(task_id)} {last}"
+    )
 
 
-def assert_catalog_steps(task_id: int, task_class: str, actual: list[tuple[str, int]]) -> str:
-    """目录里登记的每个步骤都必须真实出现，且状态为 SUCCESS(4)。"""
-    expected = source_task_steps().get(task_class)
-    if not expected:
+def assert_catalog_steps(
+    task_id: int,
+    task_class: str,
+    actual: list[tuple[str, int]],
+    expected: list[str] | None = None,
+) -> str:
+    """目录里登记的每个步骤都必须真实出现，且状态为 SUCCESS(4)。
+
+    expected 不为空时按**精确步骤集**断言（用于条件步骤的任务：不同参数跑不同步骤）。
+    """
+    declared = source_task_steps().get(task_class)
+    if not declared:
         raise E2EError(f"源码里找不到任务类 {task_class}")
+    expected = expected or declared
     names = [n for n, _ in actual]
     missing = [s for s in expected if s not in names]
     if missing:
@@ -601,6 +697,8 @@ def assert_catalog_steps(task_id: int, task_class: str, actual: list[tuple[str, 
     not_success = [(n, st) for n, st in actual if n in expected and st != 4]
     if not_success:
         raise E2EError(f"{task_class} 步骤未全部成功：{not_success}")
+    if names != expected:
+        raise E2EError(f"{task_class} 步骤集不符合预期：期望 {expected}，实际 {names}")
     return f"{task_class} 的 {len(expected)} 个目录步骤全部出现且 SUCCESS(4)"
 
 
@@ -675,12 +773,229 @@ def suite_cloud(keep: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
-SUITES = {"catalog": suite_catalog, "cloud": suite_cloud}
+# ---------------------------------------------------------------------------
+# 套件 3：Redis 数据面任务（键值分析 / 应用诊断）
+#
+# 这一族任务只通过 Jedis 直接访问目标 Redis，不需要 SSH、不需要安装包，
+# 所以最适合在本地开发栈里做端到端验证：
+#   - 应用级：AppKeyAnalysisTask（派生 5 个实例级分析任务）、App*KeyTask（派生 Instance*KeyTask）
+#   - 实例级：RedisServer*AnalysisTask、Instance*KeyTask
+# 目标 Redis 用独立容器，避免污染 web 自己的任务流 Redis。
+# ---------------------------------------------------------------------------
+
+TARGET_REDIS_CONTAINER = os.environ.get("CPA_E2E_TARGET_REDIS_CONTAINER", "cpa-e2e-target-redis")
+TARGET_REDIS_PORT = int(os.environ.get("CPA_E2E_TARGET_REDIS_PORT", "6381"))
+E2E_APP_ID = int(os.environ.get("CPA_E2E_APP_ID", "9101"))
+E2E_APP_NAME = "catalog-e2e-redis"
+# 目标实例；显式传 nodes 可以绕开「主节点」过滤（单机 Redis 在 instance_info 里没有 role）
+E2E_NODES = f"127.0.0.1:{TARGET_REDIS_PORT}"
+
+
+def start_target_redis() -> None:
+    """起一个「单节点集群」当分析目标。
+
+    键值分析（RedisServer*AnalysisTask）会执行 READONLY，只有 cluster 模式才认；
+    而单节点集群必须显式设置 cluster-announce-ip，否则节点认不出自己，
+    cluster_state 一直是 fail，命令全部返回 CLUSTERDOWN。
+    """
+    subprocess.run(["docker", "rm", "-f", TARGET_REDIS_CONTAINER], capture_output=True, check=False)
+    subprocess.run(
+        ["docker", "run", "-d", "--name", TARGET_REDIS_CONTAINER, "--network", DOCKER_NET,
+         "-p", f"{TARGET_REDIS_PORT}:6379", "redis:7-alpine",
+         "redis-server", "--cluster-enabled", "yes"],
+        capture_output=True, check=True,
+    )
+    for _ in range(30):
+        if sh(["docker", "exec", TARGET_REDIS_CONTAINER, "redis-cli", "ping"]) == "PONG":
+            break
+        time.sleep(1)
+    else:
+        raise E2EError(f"目标 Redis 未在 30s 内就绪：{TARGET_REDIS_CONTAINER}")
+
+    ip = sh(["docker", "inspect", "-f",
+             "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", TARGET_REDIS_CONTAINER])
+    sh(["docker", "exec", TARGET_REDIS_CONTAINER, "redis-cli", "config", "set", "cluster-announce-ip", ip])
+    # 16384 个 slot 全部给这一个节点，它就成了「独占全集群」的单机集群
+    sh(["docker", "exec", TARGET_REDIS_CONTAINER, "redis-cli", "cluster", "addslots",
+        *[str(i) for i in range(16384)]])
+    for _ in range(30):
+        if "cluster_state:ok" in sh(["docker", "exec", TARGET_REDIS_CONTAINER, "redis-cli", "cluster", "info"]):
+            return
+        time.sleep(1)
+    raise E2EError("目标 Redis 的单节点集群未就绪（cluster_state 不是 ok）")
+
+
+def redis_cli(*args: str) -> str:
+    return sh(["docker", "exec", TARGET_REDIS_CONTAINER, "redis-cli", *args])
+
+
+def seed_keys() -> None:
+    """造一批确定性的键：混合类型 + 大 key + 各类 pattern + TTL 分布。"""
+    redis_cli("flushall")
+    script = """
+        redis.call('set','e2e:str:1','hello')
+        redis.call('rpush','e2e:list:1','a','b','c')
+        redis.call('sadd','e2e:set:1','x','y')
+        redis.call('zadd','e2e:zset:1','1','m')
+        redis.call('hset','e2e:hash:1','f','v')
+        for i=1,200 do redis.call('set','e2e:scan:'..i,'v') end
+        for i=1,50 do redis.call('set','e2e:idle:'..i,'v') end
+        for i=1,100 do redis.call('setex','e2e:ttl:'..i,3600,'v') end
+        for i=1,50 do redis.call('set','e2e:del:'..i,'v') end
+        redis.call('set','e2e:big:1', string.rep('x', 65536))
+        return 1
+    """
+    redis_cli("eval", script, "0")
+
+
+def seed_app() -> None:
+    """造一个「已上线的单机 Redis 应用」，指向目标 Redis。"""
+    mysql(f"DELETE FROM instance_info WHERE app_id = {E2E_APP_ID};", "cachecloud_open")
+    mysql(f"DELETE FROM app_desc WHERE app_id = {E2E_APP_ID};", "cachecloud_open")
+    mysql(
+        f"INSERT INTO app_desc (app_id, name, intro, officer, user_id, ver_id, status, type, password, "
+        f"mem_alert_value, create_time, passed_time, is_test, need_persistence, important_level) "
+        f"VALUES ({E2E_APP_ID}, '{E2E_APP_NAME}', 'catalog e2e', 'admin', 1, 0, 2, 6, NULL, "
+        f"0, NOW(), NOW(), 0, 1, 1);",
+        "cachecloud_open",
+    )
+    # type=6 → REDIS_SERVER；status=1 → GOOD_STATUS
+    mysql(
+        f"INSERT INTO instance_info (app_id, host_id, ip, port, status, mem, conn, cmd, type) "
+        f"VALUES ({E2E_APP_ID}, 0, '127.0.0.1', {TARGET_REDIS_PORT}, 1, 1024, 1, '', 6);",
+        "cachecloud_open",
+    )
+
+
+def task_class_of(task_id: int) -> str:
+    raw = mysql(f"SELECT class_name FROM task_queue WHERE id = {task_id};", "cachecloud_open")
+    return raw.strip()
+
+
+def child_task_ids(parent_id: int) -> list[int]:
+    raw = mysql(
+        f"SELECT id FROM task_queue WHERE parent_task_id = {parent_id} ORDER BY id;", "cachecloud_open"
+    )
+    return [int(x) for x in raw.split() if x.strip().isdigit()]
+
+
+def assert_job(
+    task_id: int,
+    task_class: str,
+    expected: list[str] | None = None,
+    child_expected: dict[str, list[str]] | None = None,
+) -> str:
+    """父任务 + 它派生的子任务，步骤都要跟目录一致且全部 SUCCESS(4)。"""
+    steps = wait_task(task_id)
+    detail = assert_catalog_steps(task_id, task_class, steps, expected)
+    kids = child_task_ids(task_id)
+    for kid in kids:
+        kid_class = task_class_of(kid)
+        kid_steps = wait_task(kid)
+        detail += "；" + assert_catalog_steps(
+            kid, kid_class, kid_steps, (child_expected or {}).get(kid_class)
+        )
+    return detail
+
+
+def submit_diagnostic(type_: int, params: str) -> int:
+    url = (
+        f"{WEB_BASE}/manage/app/tool/diagnostic/submit?type={type_}"
+        f"&appId={E2E_APP_ID}&nodes={E2E_NODES}&params={quote(params)}"
+    )
+    code, payload = http("GET", url)
+    if code != 200:
+        raise E2EError(f"诊断任务提交失败：type={type_} HTTP {code} {payload[:200]}")
+    try:
+        return int(json.loads(payload)["taskId"])
+    except Exception as exc:  # noqa: BLE001
+        raise E2EError(f"诊断任务返回无法解析：{payload[:200]}") from exc
+
+
+def submit_key_analysis() -> int:
+    # 键值分析需要一个已审批的 app_audit（任务里的 updateAudit 会回写审批状态）
+    mysql(
+        f"DELETE FROM app_audit WHERE app_id = {E2E_APP_ID} AND type = 6;", "cachecloud_open"
+    )
+    audit_id = mysql(
+        f"INSERT INTO app_audit (app_id, user_id, user_name, type, info, status, create_time) "
+        f"VALUES ({E2E_APP_ID}, 1, 'admin', 6, 'catalog e2e', 2, NOW()); "
+        f"SELECT LAST_INSERT_ID();",
+        "cachecloud_open",
+    ).strip().splitlines()[-1]
+    url = f"{WEB_BASE}/manage/app/startKeyAnalysis?appId={E2E_APP_ID}&appAuditId={audit_id}"
+    # 这个接口是 302 跳转到 /manage/task/flow?taskId=xxx，taskId 在 Location 头里
+    location = http_redirect(url)
+    m = re.search(r"taskId=(\d+)", location)
+    if not m:
+        raise E2EError(f"键值分析跳转里没有 taskId：{location[:200]}")
+    return int(m.group(1))
+
+
+def suite_redis(keep: bool) -> None:
+    def analysis_and_diagnostic() -> str:
+        cleanup_stale()
+        start_target_redis()
+        seed_keys()
+        seed_app()
+        start_stack()
+        try:
+            details = []
+            # 1) 键值分析：父任务 + 5 个实例级分析子任务
+            task_id = submit_key_analysis()
+            http("GET", f"{WEB_BASE}/manage/task/execute?taskId={task_id}")
+            details.append(assert_job(task_id, "AppKeyAnalysisTask"))
+
+            # 2) 应用诊断：扫描键 / 大 key / 空闲键 / 删除键 / 数据分析清理
+            jobs = [
+                (0, "e2e:scan:*,20", "AppScanKeyTask", None, None),
+                (1, "10,20", "AppBigKeyTask", None, None),
+                (2, "7,20", "AppIdleKeyTask", None, None),
+                (4, "e2e:del:*", "AppDelKeyTask", None, None),
+            ]
+            for type_, params, task_class, expected, child_expected in jobs:
+                tid = submit_diagnostic(type_, params)
+                http("GET", f"{WEB_BASE}/manage/task/execute?taskId={tid}")
+                details.append(assert_job(tid, task_class, expected, child_expected))
+
+            # 数据清理：InstanceScanCleanKeyTask 的步骤随 operateType 变化，三个模式各跑一遍
+            for operate_type, child_steps in (
+                ("0", ["init", "analyseKeyMatch"]),
+                ("1", ["init", "scanClean"]),
+                ("2", ["init", "scanResetTtl"]),
+            ):
+                params = json.dumps(
+                    {
+                        "operateType": operate_type,
+                        "pattern": "e2e:scan:*",
+                        # 节点列表放在 JSON 的 nodes 字段（见 ScanCleanConstants.POINTED_NODES）
+                        "nodes": E2E_NODES,
+                        "ttlLess": 0, "ttlMore": 0,
+                        # 注意：代码里校验的是 ttlResetLess >= ttlResetMore（ttlLess < ttlMore 反而报错）
+                        "ttlResetLess": 3600, "ttlResetMore": 100,
+                        "perCount": 100, "maxHandleCount": 1000,
+                    }
+                )
+                tid = submit_diagnostic(6, params)
+                http("GET", f"{WEB_BASE}/manage/task/execute?taskId={tid}")
+                details.append(
+                    assert_job(tid, "AppScanCleanKeyTask", None, {"InstanceScanCleanKeyTask": child_steps})
+                )
+            return "；".join(details)
+        finally:
+            stop_stack()
+            if not keep:
+                subprocess.run(["docker", "rm", "-f", TARGET_REDIS_CONTAINER], capture_output=True, check=False)
+
+    record("redis_01_analysis_and_diagnostic_match_catalog", analysis_and_diagnostic)
+
+
+SUITES = {"catalog": suite_catalog, "cloud": suite_cloud, "redis": suite_redis}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="docs/design/job-catalog.md 的端到端回归")
-    parser.add_argument("--suite", default="all", help="all | catalog | cloud")
+    parser.add_argument("--suite", default="all", help="all | catalog | cloud | redis")
     parser.add_argument("--keep", action="store_true", help="保留创建的虚机（调试用）")
     args = parser.parse_args()
 
@@ -694,10 +1009,11 @@ def main() -> int:
     failed = False
     for s in selected:
         log(f"\n========== 套件：{s} ==========")
+        fn = SUITES[s]
         if s == "catalog":
-            suite_catalog()
+            fn()
         else:
-            suite_cloud(args.keep)
+            fn(args.keep)
         if any(r.status == "FAIL" for r in results):
             failed = True
             break

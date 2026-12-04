@@ -11,6 +11,7 @@ import com.sohu.cache.stats.admin.CoreAppsStatCenter;
 import com.sohu.cache.task.TaskService;
 import com.sohu.cache.util.StringUtil;
 import com.sohu.cache.web.enums.SuccessEnum;
+import com.sohu.cache.web.util.JsonParamUtil;
 import com.sohu.cache.web.service.DiagnosticToolService;
 import com.sohu.cache.web.service.ToolService;
 import org.slf4j.Logger;
@@ -187,7 +188,9 @@ public class AppToolController extends BaseController {
         } else if (type == DiagnosticTypeEnum.SLOT_ANALYSIS.getType()) {
             taskId = taskService.addAppSlotAnalysisTask(appId, nodes, auditId, 0);
         } else if (type == DiagnosticTypeEnum.SCAN_CLEAN.getType()) {
-            Map map = JSONObject.parseObject(params, Map.class);
+            // 注意：params 是 JSON 字符串，XssFilter 会把其中的 " 转义成 &quot;，
+            // 必须先反转义再解析，否则 fastjson 直接抛 JSONException（接口 500）
+            Map map = JsonParamUtil.parseMap(params);
             taskId = taskService.addAppScanCleanTask(appId, map, auditId, 0);
         }
         JSONObject json = new JSONObject();
