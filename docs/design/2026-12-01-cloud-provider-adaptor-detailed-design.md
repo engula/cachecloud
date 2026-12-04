@@ -1009,6 +1009,7 @@ Retry policy: no automatic retry of synchronous cloud calls (the caller decides;
 | Secrets at rest | AES-256-GCM per record; master key only from env `CPA_CREDENTIAL_ENCRYPT_KEY`; `v1:` prefix |
 | Secrets in memory | decrypted only inside `CredentialService.loadDto` for one service call; `CloudCredential.toString` masks; no plaintext caching |
 | Secrets in logs / responses | no bodies of `/v1/credentials/**`; no credential or request objects in log statements; `CredentialVO` masked; `request_json` carries no secrets or user-data |
+| Log masking rules | `SecretMaskingConverter`（`%maskedMsg` / `%maskedEx`）按**显式有界的敏感键名清单**脱敏（JSON、带引号/无引号键值对、HTTP Header、SigV4 签名、AK 前缀、PEM 私钥块），不含正则回溯型兜底规则（避免 O(N²)）；`ya29.*` OAuth 令牌使用专用占位符 `***REDACTED_OAUTH_TOKEN***`，其余键名统一为 `***REDACTED***`；已脱敏的值不被二次覆盖 |
 | Audit | `cloud_audit_log` for credential actions; `cloud_operation.created_by` for resource mutations |
 | Cross-account roles | AWS `ExternalId` generated when omitted and mandatory for foreign-account ARNs (confused-deputy protection); `baseSource=RUNTIME` rejected on Alibaba Cloud; trust-policy template shows the exact condition |
 | SSH keys (§3.17) | public keys only; provider key pairs created by *import*, never `createKeyPair`; never overwritten; fingerprints only in logs; private key stays on the cachecloud-web host |
@@ -1249,9 +1250,11 @@ env present → DB reachable → schema present (table check in `StartupValidato
 - **`strict` 网络模式要求宿主元数据可验证**：探测不到宿主元数据时**拒绝启动**（`docker`/`mock` 除外），不再降级为「信任声明」。
 - **安全组与密钥对准备移入操作引擎**：`CREATE_VM` 失败会记录在该操作上（此前调用方拿到的错误没有可查询的操作行）。
 - **`sshMode` 不再可由请求覆盖**：始终以运维配置 `cpa.bootstrap.ssh-mode` 为准；多行 `ssh-public-key` 按行拆分为多条 `authorized_keys` 记录。
-- **同步不覆盖在途状态**：处于 `Pending`/`Deleting` 的网络资源不会被同步改写为 `Available`；失败的创建会把资源行标记为 `Failed`。
+- **同步不覆盖在途状态**：处于 `Pending`/`Deleting` 的网络资源不会被同步改写为 `Available`；**创建或删除**操作失败/超时都会把资源行标记为 `Failed`（不再停留在 `Deleting`）。
 - **同步不夺取他凭证的 VPC/子网**：已归属其他凭证的行保持原归属。
 - **`PENDING` 操作会被回收**：超过 `cpa.operation.timeout-minutes` 仍未推进的操作被标记 `FAILED(TIMEOUT)`，不再永久占用资源的操作锁。
 - **删除前的引用检查在完成时复核**：`DELETE_VPC`/`DELETE_SUBNET` 完成时若仍有子网/虚机引用，操作失败且资源行保留，不再产生孤儿行。
+- **`idempotencyKey` 重试的行级复用**：`POST /v1/vms` 携带同一 `idempotencyKey` 重试时，云厂商返回同一批实例 ID；适配器在回填 `instance_id` 命中 `uk_instance` 唯一键时**复用既有行**（删除本次新建的 `PENDING` 行），操作正常完成且不产生 500 或孤儿行；不带幂等键时的真实重复仍然报错。
+- **GCP 防火墙规则改名需人工清理旧规则**：`intra` 规则名从 `<sg>-<vpcHash>-<purpose>` 改为 `<sg>-<vpcHash>-<hash8>-<purpose>`（修复长名截断冲突）。适配器的安全组是「缺失才创建、绝不修改」，因此升级后的部署会**新增**三条规则而旧的三条不会被删除，需要人工清理。
 - **启动自检**：management 端口在 local/test profile 下绑定 `127.0.0.1`；local profile 不再内置默认 SSH 口令（缺失即启动失败）。
 - **开发栈**：`docker/docker-compose.yml` 增加一次性 `db-upgrade` 服务应用 `sql/1.1.sql`；compose 容器固定地址（`.2/.3/.4`），避免与适配器的静态 IP 池冲突。
