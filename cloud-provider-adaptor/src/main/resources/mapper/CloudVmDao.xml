@@ -30,8 +30,10 @@
     <update id="updateSelective">
         UPDATE cloud_vm
         <set>
-            <!-- 恒定赋值保证补丁字段全为 null 时语句依然合法（空补丁退化为无副作用的 no-op） -->
-            update_time = update_time,
+            <!-- update_time 恒定赋值：保证补丁字段全为 null 时语句依然合法（空补丁退化为只刷新时间戳的 no-op）；
+                 必须用 NOW() 而不是 update_time = update_time —— MySQL 在列被显式赋为当前值时会抑制
+                 ON UPDATE CURRENT_TIMESTAMP，导致该列永远不再推进 -->
+            update_time = NOW(),
             <if test="instanceId != null">instance_id = #{instanceId},</if>
             <if test="instanceName != null">instance_name = #{instanceName},</if>
             <if test="instanceType != null">instance_type = #{instanceType},</if>
