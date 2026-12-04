@@ -43,11 +43,14 @@ public class OperationService {
      * 幂等查找的候选操作条数上限
      */
     private static final int IDEMPOTENCY_CANDIDATE_LIMIT = 50;
+    /**
+     * 解析操作结果 JSON 用的解析器（静态共享，线程安全）
+     */
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private final CloudOperationDao operationDao;
     private final OperationWaitRegistry waitRegistry;
     private final Clock clock;
-    private final ObjectMapper objectMapper;
     private final Striped<Lock> submitLocks = Striped.lock(64);
 
     @Autowired
@@ -67,7 +70,6 @@ public class OperationService {
         this.operationDao = operationDao;
         this.waitRegistry = waitRegistry;
         this.clock = clock;
-        this.objectMapper = new ObjectMapper();
     }
 
     public static boolean isTerminal(String status) {
@@ -334,12 +336,15 @@ public class OperationService {
         return vo;
     }
 
-    private List<Long> extractVmIds(String resultJson) {
+    /**
+     * 从操作结果 JSON 中取出批量创建涉及的虚机行 id（取不到返回 null）
+     */
+    public static List<Long> extractVmIds(String resultJson) {
         if (resultJson == null || resultJson.trim().isEmpty()) {
             return null;
         }
         try {
-            JsonNode root = objectMapper.readTree(resultJson);
+            JsonNode root = OBJECT_MAPPER.readTree(resultJson);
             JsonNode arr = root.path("vmIds");
             if (!arr.isArray()) {
                 return null;

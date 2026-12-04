@@ -24,6 +24,8 @@
   - **厂商状态为空不算可用**：VPC 状态为 null 时不判定 `CREATE_VPC` 成功（与虚机路径一致）。
   - **动作上下文下发给云厂商**：每轮轮询把本组 VM 操作的动作写入 `VmFilter.action`（`OperationAction`），云厂商据此消歧状态（删除中的实例被报成 `STOPPING` 时映射为 `TERMINATING`）。同组动作一致时用该动作；动作不一致时以 `DELETE_VM` 优先（误报 `STOPPING` 会让虚机在实例消失后被判定为 `UNKNOWN`，而 `pending → STARTING` 只是信息性差异）。分组与查询次数不变（仍是每 `(credentialId, regionId)` 每轮一次 `listInstances`）。
   - **创建失败标记**：创建类操作失败/超时时，把对应 `cloud_vpc` / `cloud_subnet` 行标记为 `Failed`（见 network 包的 `NetworkResourceStatus`）。
+  - **创建行的回退跟踪**：幂等重试复用既有 `cloud_vm` 行时，那一行的 `create_operation_id` 仍属于首次创建的操作，
+    轮询器因此按操作结果 JSON 里的 `vmIds` 回退跟踪被复用的行，否则该操作永远等不到虚机就绪、只能等到 30 分钟超时。
   - **删除完成前复查引用**：`DELETE_VPC` 在云上已消失、准备删掉 `cloud_vpc` 行之前会**复查是否仍有子网行引用该 VPC**，
     `DELETE_SUBNET` 同理复查是否仍有活跃云主机挂在该子网上；仍有引用时操作置 `FAILED(CONFLICT)` 并**保留资源行**，
     不再出现「VPC 行被删、子网行变成孤儿（schema 无外键）、子网操作只能等到 30 分钟超时」的结局。

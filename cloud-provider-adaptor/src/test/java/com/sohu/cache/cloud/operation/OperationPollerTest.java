@@ -588,6 +588,26 @@ public class OperationPollerTest {
         verify(operationService).touch(1901L);
     }
 
+    @Test
+    public void createOperationTracksReusedRowWhoseCreateOperationBelongsToAnotherOperation() {
+        properties.getOperation().setSshProbeEnabled(false);
+        // 幂等重试复用既有行时，该行的 create_operation_id 仍属于首次创建的操作
+        CloudOperation op = runningOp(1002L, OperationAction.CREATE_VM, null);
+        op.setResultJson("{\"vmIds\":[71],\"instanceIds\":[\"c-reused\"]}");
+        CloudVm reused = vmRow(71L, "c-reused", "PENDING", "RUNNING", 501L);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(vmDao.selectByCreateOperationId(1002L)).thenReturn(Collections.<CloudVm>emptyList());
+        when(vmDao.selectByIds(Collections.singletonList(71L))).thenReturn(Collections.singletonList(reused));
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-reused", "10.228.0.11", VmStatus.RUNNING)));
+
+        poller.pollOnce();
+
+        verify(operationService).markSuccess(eq(1002L), isNull());
+        verify(vmDao).clearTargetStatusByIds(Collections.singletonList(71L));
+    }
+
     private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {
         CloudOperation op = new CloudOperation();
         op.setId(id);

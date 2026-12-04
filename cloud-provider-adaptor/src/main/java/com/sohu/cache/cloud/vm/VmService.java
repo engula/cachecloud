@@ -41,6 +41,7 @@ import com.sohu.cache.cloud.vm.entity.CloudVm;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -268,13 +269,13 @@ public class VmService {
                         int returned = instanceIds == null ? 0 : instanceIds.size();
                         if (returned != group.vmIds.size()) {
                             int keptCount = Math.min(returned, group.vmIds.size());
-                            for (int i = 0; i < keptCount; i++) {
-                                CloudVm patch = new CloudVm();
-                                patch.setId(group.vmIds.get(i));
-                                patch.setInstanceId(instanceIds.get(i));
-                                vmDao.updateSelective(patch);
-                                createdVmIds.add(group.vmIds.get(i));
-                                createdInstanceIds.add(instanceIds.get(i));
+                            try {
+                                backfillGroup(launch, group, instanceIds, keptCount, req.getIdempotencyKey(),
+                                        createdVmIds, createdInstanceIds);
+                            } catch (RuntimeException ex) {
+                                // 回填失败（例如实例 ID 撞唯一键）时必须清理未落实例的行，否则它们永远停留在 PENDING
+                                cleanupUnbackedAndHandlePartial(launch, allVmIds, createdVmIds, createdInstanceIds, ex);
+                                throw ex;
                             }
                             ProviderException mismatch = new ProviderException(launch.credential.getProviderCode(),
                                     "InstanceCountMismatch",
@@ -283,13 +284,12 @@ public class VmService {
                             throw mismatch;
                         }
 
-                        for (int i = 0; i < group.vmIds.size(); i++) {
-                            CloudVm patch = new CloudVm();
-                            patch.setId(group.vmIds.get(i));
-                            patch.setInstanceId(instanceIds.get(i));
-                            vmDao.updateSelective(patch);
-                            createdVmIds.add(group.vmIds.get(i));
-                            createdInstanceIds.add(instanceIds.get(i));
+                        try {
+                            backfillGroup(launch, group, instanceIds, group.vmIds.size(), req.getIdempotencyKey(),
+                                    createdVmIds, createdInstanceIds);
+                        } catch (RuntimeException ex) {
+                            cleanupUnbackedAndHandlePartial(launch, allVmIds, createdVmIds, createdInstanceIds, ex);
+                            throw ex;
                         }
                     }
 
@@ -298,6 +298,107 @@ public class VmService {
                     return OperationService.SyncOutcome.batch(singleResourceId, createdVmIds, resultJson);
                 }
         );
+    }
+
+    /**
+     * 逐个回填本组前 count 个实例 ID，并把跟踪的行 id 与实例 id 记入结果
+     */
+    private void backfillGroup(ResolvedLaunch launch,
+                               LaunchGroup group,
+                               List<String> instanceIds,
+                               int count,
+                               String idempotencyKey,
+                               List<Long> createdVmIds,
+                               List<String> createdInstanceIds) {
+        for (int i = 0; i < count; i++) {
+            Long trackedId = backfillInstanceId(launch, group, group.vmIds.get(i),
+                    instanceIds.get(i), idempotencyKey);
+            createdVmIds.add(trackedId);
+            createdInstanceIds.add(instanceIds.get(i));
+        }
+    }
+
+    /**
+     * 回填云厂商返回的实例 ID。
+     *
+     * <p>同一幂等键重试时云厂商按同一个 clientToken 返回**同一批实例**，回填会撞上
+     * {@code uk_instance(provider_code, region_id, instance_id)} 唯一键。此时复用已存在的行
+     * （删除本次新建的冗余行），轮询器通过操作结果里的 {@code vmIds} 继续跟踪既有行，
+     * 重试因此能正常完成（202）而不是 500，也不会留下永远停留在 {@code PENDING} 的孤儿行。</p>
+     *
+     * <p>无法判定为同一次创建的情况（没有幂等键、冲突的不是同一个实例、既有行属于另一次创建、
+     * 既有行已销毁）必须原样抛出重复键异常，不能静默合并两次不同的创建。</p>
+     *
+     * @return 轮询器应当跟踪的 {@code cloud_vm} 行 id（复用时为既有行的 id）
+     */
+    private Long backfillInstanceId(ResolvedLaunch launch,
+                                    LaunchGroup group,
+                                    Long vmId,
+                                    String instanceId,
+                                    String idempotencyKey) {
+        CloudVm patch = new CloudVm();
+        patch.setId(vmId);
+        patch.setInstanceId(instanceId);
+        try {
+            vmDao.updateSelective(patch);
+            return vmId;
+        } catch (DuplicateKeyException ex) {
+            return reuseExistingRow(launch, group, vmId, instanceId, idempotencyKey, ex);
+        }
+    }
+
+    /**
+     * 重复键冲突时复用已存在的实例行；不可复用时原样抛出重复键异常
+     */
+    private Long reuseExistingRow(ResolvedLaunch launch,
+                                  LaunchGroup group,
+                                  Long vmId,
+                                  String instanceId,
+                                  String idempotencyKey,
+                                  DuplicateKeyException ex) {
+        if (isBlank(idempotencyKey)) {
+            // 没有幂等键：两次不同的创建撞到同一个实例 ID 属于真实冲突，必须报错
+            throw ex;
+        }
+        CloudVm existing = vmDao.selectByCloudId(launch.credential.getProviderCode(), launch.regionId, instanceId);
+        if (existing == null || existing.getId() == null) {
+            // 冲突并非同一个实例造成（其它唯一键），必须暴露给调用方
+            throw ex;
+        }
+        if (VmStatus.TERMINATED.name().equals(existing.getStatus())) {
+            // 既有行已销毁，不能复用
+            throw ex;
+        }
+        if (!isSameLaunch(existing, launch, group)) {
+            // 既有行属于另一次创建（机型/镜像/网络位置不同），不能静默合并
+            throw ex;
+        }
+        // 复用既有行：本次新建的冗余 PENDING 行必须删除，否则它永远停留在 PENDING 成为孤儿行
+        vmDao.deleteByIds(Collections.singletonList(vmId));
+        log.info("幂等重试复用已存在的云主机行: instanceId={}, existingRowId={}, discardedRowId={}",
+                instanceId, existing.getId(), vmId);
+        return existing.getId();
+    }
+
+    /**
+     * 既有行是否属于同一次创建（机型/镜像/VPC/子网/可用区一致；既有行为空时无法判定，视为一致）
+     */
+    private static boolean isSameLaunch(CloudVm existing, ResolvedLaunch launch, LaunchGroup group) {
+        return matchesIfPresent(existing.getInstanceType(), launch.spec.getInstanceType())
+                && matchesIfPresent(existing.getImageId(), launch.resolvedImageId)
+                && matchesIfPresent(existing.getVpcId(), launch.vpcId)
+                && matchesIfPresent(existing.getSubnetId(), group.subnetId)
+                && matchesIfPresent(existing.getZoneId(), group.zoneId);
+    }
+
+    private static boolean matchesIfPresent(String existingValue, String expectedValue) {
+        if (isBlank(existingValue)) {
+            return true;
+        }
+        if (expectedValue == null) {
+            return false;
+        }
+        return existingValue.trim().equals(expectedValue.trim());
     }
 
     /**

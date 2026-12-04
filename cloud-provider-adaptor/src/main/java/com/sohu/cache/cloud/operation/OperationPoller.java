@@ -841,9 +841,30 @@ public class OperationPoller {
 
     private List<CloudVm> loadTargetVms(CloudOperation op) {
         if (OperationAction.CREATE_VM.name().equals(op.getAction())) {
+            Map<Long, CloudVm> merged = new LinkedHashMap<Long, CloudVm>();
             List<CloudVm> batch = vmDao.selectByCreateOperationId(op.getId());
-            if (batch != null && !batch.isEmpty()) {
-                return batch;
+            if (batch != null) {
+                for (CloudVm vm : batch) {
+                    if (vm != null && vm.getId() != null) {
+                        merged.put(vm.getId(), vm);
+                    }
+                }
+            }
+            // 幂等重试复用既有行时，那一行的 create_operation_id 仍属于首次创建的操作；
+            // 这里按操作结果里记录的 vmIds 回退跟踪，否则该操作永远等不到虚机就绪、只能等到超时
+            List<Long> resultIds = OperationService.extractVmIds(op.getResultJson());
+            if (resultIds != null && resultIds.size() > merged.size()) {
+                List<CloudVm> reused = vmDao.selectByIds(resultIds);
+                if (reused != null) {
+                    for (CloudVm vm : reused) {
+                        if (vm != null && vm.getId() != null && !merged.containsKey(vm.getId())) {
+                            merged.put(vm.getId(), vm);
+                        }
+                    }
+                }
+            }
+            if (!merged.isEmpty()) {
+                return new ArrayList<CloudVm>(merged.values());
             }
         }
         if (op.getResourceId() != null && !op.getResourceId().isEmpty()) {

@@ -37,6 +37,7 @@ import com.sohu.cache.cloud.vm.entity.CloudVm;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -52,13 +53,13 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -1091,6 +1092,86 @@ public class VmServiceTest {
         verify(provider, times(2)).runInstances(any(CloudCredential.class), any(RunVmRequest.class), tokenCap.capture());
         List<String> tokens = tokenCap.getAllValues();
         assertFalse("同一幂等键下的不同分组必须得到不同的 clientToken", tokens.get(0).equals(tokens.get(1)));
+    }
+
+    @Test
+    public void createRetryWithSameIdempotencyKeyReusesExistingInstanceRow() {
+        CreateVmRequest req = validCreateRequest();
+        req.setIdempotencyKey("order-2026-12-03-001");
+
+        // 第一次尝试已经落库的行：同一个 provider/region/instance_id
+        CloudVm existing = firstAttemptRow(90L, "cid-1");
+        when(vmDao.selectByCloudId("docker", "local", "cid-1")).thenReturn(existing);
+
+        // 云厂商按同一 clientToken 返回同一批实例，回填实例 ID 时撞唯一键
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-1"));
+        doThrow(new DuplicateKeyException("Duplicate entry 'docker-local-cid-1' for key 'uk_instance'"))
+                .when(vmDao).updateSelective(any(CloudVm.class));
+
+        OperationVO op = vmService.create(req, "cachecloud-web");
+
+        // 重试必须正常完成（202 对应的操作进入 RUNNING），而不是 500
+        assertEquals(OperationService.STATUS_RUNNING, op.getStatus());
+        // 操作跟踪的是既有行，而不是本次新建的冗余行
+        assertEquals("幂等重试必须复用既有行: " + op.getVmIds(), Collections.singletonList(90L), op.getVmIds());
+        // 本次新建的冗余 PENDING 行必须删除，否则永远停留在 PENDING 成为孤儿行
+        verify(vmDao).deleteByIds(Collections.singletonList(101L));
+    }
+
+    @Test
+    public void createWithoutIdempotencyKeySurfacesDuplicateInstanceKeyError() {
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-1"));
+        doThrow(new DuplicateKeyException("Duplicate entry 'docker-local-cid-1' for key 'uk_instance'"))
+                .when(vmDao).updateSelective(any(CloudVm.class));
+
+        try {
+            vmService.create(validCreateRequest(), "cachecloud-web");
+            fail("没有幂等键时两次不同的创建撞同一实例 ID 必须报错");
+        } catch (DuplicateKeyException expected) {
+            assertTrue(expected.getMessage().contains("uk_instance"));
+        }
+        // 冲突行同样不能留下永远停留在 PENDING 的孤儿行
+        verify(vmDao).deleteByIds(Collections.singletonList(101L));
+    }
+
+    @Test
+    public void createWithIdempotencyKeySurfacesDuplicateWhenExistingRowBelongsToAnotherLaunch() {
+        CreateVmRequest req = validCreateRequest();
+        req.setIdempotencyKey("order-2026-12-03-002");
+
+        // 既有行属于另一次创建（镜像不同）：不能静默合并
+        CloudVm other = firstAttemptRow(90L, "cid-1");
+        other.setImageId("another-image");
+        when(vmDao.selectByCloudId("docker", "local", "cid-1")).thenReturn(other);
+        when(provider.runInstances(any(CloudCredential.class), any(RunVmRequest.class), anyString()))
+                .thenReturn(Collections.singletonList("cid-1"));
+        doThrow(new DuplicateKeyException("Duplicate entry 'docker-local-cid-1' for key 'uk_instance'"))
+                .when(vmDao).updateSelective(any(CloudVm.class));
+
+        try {
+            vmService.create(req, "cachecloud-web");
+            fail("既有行属于另一次创建时必须报错，而不是静默合并");
+        } catch (DuplicateKeyException expected) {
+            assertTrue(expected.getMessage().contains("uk_instance"));
+        }
+        // 冲突行同样不能留下永远停留在 PENDING 的孤儿行
+        verify(vmDao).deleteByIds(Collections.singletonList(101L));
+    }
+
+    /**
+     * 构造「第一次尝试」已经落库的行：同一 provider/region/instance_id，状态仍是 PENDING
+     */
+    private CloudVm firstAttemptRow(Long id, String instanceId) {
+        CloudVm vm = existingVm(id, instanceId, "PENDING", "NOT_REGISTERED", 1);
+        vm.setCreateOperationId(500L);
+        vm.setTargetStatus("RUNNING");
+        vm.setImageId("cpa-dev-vm:ubuntu-22.04");
+        vm.setInstanceType("dev-2vcpu-4gb");
+        vm.setVpcId("vpc-local");
+        vm.setSubnetId("subnet-devnet-1");
+        return vm;
     }
 
     private VmService serviceWithLaunchSettings(LaunchSettingService ls) {
