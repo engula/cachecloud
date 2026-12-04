@@ -281,18 +281,21 @@ public class OperationPoller {
     }
 
     /**
-     * 网络类操作失败：若失败的是创建操作，把对应资源行标记为 Failed，避免对外报告一个可能并不存在的可用资源
+     * 网络类操作失败：把对应资源行标记为 Failed。
+     * 创建与删除都要处理：删除失败时资源行会停留在 Deleting（同步不再覆盖在途状态），
+     * 永远无法恢复成 Available，必须落到 Failed 才能被同步纠正或如实上报。
      */
     private void failNetworkOperation(CloudOperation op, String errorCode, String message) {
-        markCreateRowFailed(op);
+        markResourceRowFailed(op);
         operationService.markFailed(op.getId(), errorCode, message, null);
     }
 
-    private void markCreateRowFailed(CloudOperation op) {
+    private void markResourceRowFailed(CloudOperation op) {
         if (op.getResourceId() == null) {
             return;
         }
-        if (OperationAction.CREATE_VPC.name().equals(op.getAction())) {
+        if (OperationAction.CREATE_VPC.name().equals(op.getAction())
+                || OperationAction.DELETE_VPC.name().equals(op.getAction())) {
             if (vpcDao == null) {
                 return;
             }
@@ -300,7 +303,8 @@ public class OperationPoller {
             if (row != null) {
                 vpcDao.updateStatus(row.getId(), NetworkResourceStatus.FAILED);
             }
-        } else if (OperationAction.CREATE_SUBNET.name().equals(op.getAction())) {
+        } else if (OperationAction.CREATE_SUBNET.name().equals(op.getAction())
+                || OperationAction.DELETE_SUBNET.name().equals(op.getAction())) {
             if (subnetDao == null) {
                 return;
             }

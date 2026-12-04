@@ -608,6 +608,74 @@ public class OperationPollerTest {
         verify(vmDao).clearTargetStatusByIds(Collections.singletonList(71L));
     }
 
+    @Test
+    public void marksVpcRowFailedWhenDeleteOperationTimesOut() {
+        CloudOperation op = runningOp(1003L, OperationAction.DELETE_VPC, "vpc-old");
+        op.setCreateTime(Date.from(BASE_TIME.minusSeconds(31 * 60)));
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(provider.listVpcs(any(CloudCredential.class), eq("local"), isNull()))
+                .thenReturn(Collections.singletonList(vpc("vpc-old")));
+
+        CloudVpc row = new CloudVpc();
+        row.setId(91L);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-old")).thenReturn(row);
+
+        poller.pollOnce();
+
+        // 删除失败后资源行必须离开在途状态（Deleting），否则同步永远不会把它恢复成 Available
+        verify(vpcDao).updateStatus(91L, NetworkResourceStatus.FAILED);
+        verify(operationService).markFailed(eq(1003L), eq(OperationErrorCode.TIMEOUT), anyString(), isNull());
+    }
+
+    @Test
+    public void marksSubnetRowFailedWhenDeleteOperationFailsWithReferenceConflict() {
+        CloudOperation op = runningOp(1004L, OperationAction.DELETE_SUBNET, "subnet-old");
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+        when(provider.listSubnets(any(CloudCredential.class), eq("local"), isNull(), isNull()))
+                .thenReturn(Collections.<Subnet>emptyList());
+
+        CloudSubnet row = new CloudSubnet();
+        row.setId(92L);
+        when(subnetDao.selectByCloudId("docker", "local", "subnet-old")).thenReturn(row);
+        when(vmDao.countActiveBySubnet("docker", "local", "subnet-old")).thenReturn(1L);
+
+        poller.pollOnce();
+
+        verify(subnetDao).updateStatus(92L, NetworkResourceStatus.FAILED);
+        verify(operationService).markFailed(eq(1004L), eq("CONFLICT"), anyString(), isNull());
+    }
+
+    @Test
+    public void marksVpcRowFailedWhenDeleteOperationFailsWithExpiredCredential() {
+        CloudCredential expired = new CloudCredential();
+        expired.setId(2L);
+        expired.setProviderCode("docker");
+        expired.setAuthType(CredentialAuthType.STS_TOKEN);
+        expired.setTokenExpiration(Date.from(BASE_TIME.minusSeconds(60)));
+        when(credentialService.loadDto(2L)).thenReturn(expired);
+
+        CloudOperation op = runningOp(1005L, OperationAction.DELETE_VPC, "vpc-old");
+        op.setCredentialId(2L);
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(op));
+
+        CloudVpc row = new CloudVpc();
+        row.setId(93L);
+        when(vpcDao.selectByCloudId("docker", "local", "vpc-old")).thenReturn(row);
+
+        poller.pollOnce();
+
+        // 删除操作失败后资源行必须离开在途状态（Deleting）
+        verify(vpcDao).updateStatus(93L, NetworkResourceStatus.FAILED);
+        verify(operationService).markFailed(eq(1005L), eq("CREDENTIAL_EXPIRED"), anyString(), isNull());
+    }
+
+    private Vpc vpc(String vpcId) {
+        Vpc vpc = new Vpc();
+        vpc.setVpcId(vpcId);
+        vpc.setStatus("Available");
+        return vpc;
+    }
+
     private CloudOperation runningOp(Long id, OperationAction action, String resourceId) {
         CloudOperation op = new CloudOperation();
         op.setId(id);
