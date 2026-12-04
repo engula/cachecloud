@@ -62,6 +62,7 @@ import com.aliyun.vpc20160428.models.DescribeVSwitchesResponseBody;
 import com.aliyun.vpc20160428.models.DescribeVpcsRequest;
 import com.aliyun.vpc20160428.models.DescribeVpcsResponse;
 import com.aliyun.vpc20160428.models.DescribeVpcsResponseBody;
+import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.provider.CallerIdentity;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
@@ -75,6 +76,7 @@ import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
 import com.sohu.cache.cloud.provider.model.Subnet;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
 import com.sohu.cache.cloud.provider.model.Vpc;
 import com.sohu.cache.cloud.provider.model.Zone;
 import org.junit.Before;
@@ -415,6 +417,26 @@ public class AliyunCloudProviderTest {
         assertThat(reqCap.getValue().getQuery()).containsEntry("InstanceId", "i-bp2");
         assertThat(reqCap.getValue().getQuery()).containsEntry("DeleteWithDisks", "false");
         assertThat(reqCap.getValue().getQuery()).containsEntry("Force", "true");
+    }
+
+    @Test
+    public void mapsStoppingInstanceToTerminatingWhenFilterCarriesDeleteAction() throws Exception {
+        when(ecsClient.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(new DescribeInstancesResponse().setBody(new DescribeInstancesResponseBody()
+                        .setInstances(new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstances()
+                                .setInstance(Collections.singletonList(
+                                        new DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance()
+                                                .setInstanceId("i-stopping")
+                                                .setStatus("Stopping")
+                                                .setRegionId("cn-hangzhou"))))));
+
+        VmFilter filter = new VmFilter();
+        filter.setInstanceIds(Collections.singletonList("i-stopping"));
+        filter.setAction(OperationAction.DELETE_VM);
+
+        List<VmInstance> listed = provider.listInstances(cred, "cn-hangzhou", filter);
+
+        assertThat(listed).extracting(VmInstance::getStatus).containsExactly(VmStatus.TERMINATING);
     }
 
     @Test

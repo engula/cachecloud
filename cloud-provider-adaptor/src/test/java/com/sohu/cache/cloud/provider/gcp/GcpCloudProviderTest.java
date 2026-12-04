@@ -3,6 +3,7 @@ package com.sohu.cache.cloud.provider.gcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.provider.CallerIdentity;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
@@ -15,6 +16,7 @@ import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
 import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
 import com.sohu.cache.cloud.provider.model.Zone;
 import org.junit.Before;
 import org.junit.Test;
@@ -274,6 +276,22 @@ public class GcpCloudProviderTest {
 
         verify(computeClient, never()).patch(anyString(), any());
         verify(computeClient).delete("/projects/my-gcp-proj/zones/us-central1-a/instances/redis-ha-1");
+    }
+
+    @Test
+    public void mapsStoppingInstanceToTerminatingWhenFilterCarriesDeleteAction() throws Exception {
+        Map<String, List<JsonNode>> agg = Collections.singletonMap("zones/us-central1-a", Collections.singletonList(
+                mapper.readTree("{\"name\":\"redis-ha-1\",\"zone\":\"zones/us-central1-a\",\"status\":\"STOPPING\","
+                        + "\"networkInterfaces\":[{\"network\":\".../networks/prod-vpc\",\"subnetwork\":\".../subnetworks/sub-central\",\"networkIP\":\"10.128.0.11\"}]}")));
+        when(computeClient.getAggregatedItems(anyString(), eq("instances"), anyInt())).thenReturn(agg);
+
+        VmFilter filter = new VmFilter();
+        filter.setInstanceIds(Collections.singletonList("us-central1-a/redis-ha-1"));
+        filter.setAction(OperationAction.DELETE_VM);
+
+        List<VmInstance> listed = provider.listInstances(cred, "us-central1", filter);
+
+        assertThat(listed).extracting(VmInstance::getStatus).containsExactly(VmStatus.TERMINATING);
     }
 
     @Test

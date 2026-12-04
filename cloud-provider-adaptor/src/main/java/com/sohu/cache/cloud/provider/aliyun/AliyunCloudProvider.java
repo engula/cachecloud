@@ -609,7 +609,7 @@ public class AliyunCloudProvider implements CloudProvider {
                 break;
             }
             for (DescribeInstancesResponseBody.DescribeInstancesResponseBodyInstancesInstance row : rows) {
-                VmInstance vm = AliyunModelMapper.toVmInstance(row, null);
+                VmInstance vm = AliyunModelMapper.toVmInstance(row, filter == null ? null : filter.getAction());
                 if (vm != null && !isBlank(vm.getInstanceId())
                         && (roleFilter == null || roleFilter.equalsIgnoreCase(vm.getPlacementRole()))) {
                     out.put(vm.getInstanceId(), vm);

@@ -45,6 +45,7 @@
 - **部分创建失败**：幸存实例会被回填为云上真实状态（查不到时为 `UNKNOWN`），不会永远停留在 `PENDING`。
 - **同步对账**：云端已消失的纳管行（`managed=0`）推进到终态 `TERMINATED`；创建崩溃残留的空 `instance_id` 行会与云上实例对账绑定，避免一台物理虚机两行记录。
 - **多子网安全组放通**：创建时安全组的组内互访规则按**规划中全部槽位所在子网的 CIDR** 逐个放通（去重且保持顺序），不再只放通第一个子网；否则副本所在子网无法连上主节点，CacheCloud 集群永远不会同步。安全组创建是「只增不改」，缺失的 CIDR 后续也不会被补上。
+- **状态消歧**：`GET /v1/vms/{id}?refresh=true` 用行自身的 `target_status` 消歧云厂商状态 —— 删除动作进行中（目标状态为 `TERMINATED`/`TERMINATING`）时，云厂商报的 `STOPPING`/`STOPPED` 一律按 `TERMINATING` 上报；实例已从云上消失时按 `TERMINATED` 上报（而不是 `UNKNOWN`）。
 - **销毁参数透传**：`POST /v1/vms/{id}/delete` 的 `releaseDisks` 与 `force` 会原样透传给云厂商（`releaseDisks=false` 表示保留磁盘）；厂商没有等价语义时由各 provider 显式忽略并在包说明中写明。
 - **操作引擎边界**：SSH 密钥对与安全组的准备在 `CREATE_VM` 操作的同步段内完成，失败会记录在该操作上（而不是只返回一个没有操作行的错误）。
 - **实例名**：创建时写入确定性的 `namePrefix + (slotIndex+1)` 作为占位，云厂商回报的真实名称在首次轮询后覆盖它（AWS 当前给同一批实例打相同的 Name 标签，属云厂商侧问题）。

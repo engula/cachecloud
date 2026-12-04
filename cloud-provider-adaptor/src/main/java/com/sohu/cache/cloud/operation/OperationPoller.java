@@ -520,6 +520,8 @@ public class OperationPoller {
         if (!allInstanceIds.isEmpty()) {
             VmFilter filter = new VmFilter();
             filter.setInstanceIds(new ArrayList<String>(allInstanceIds));
+            // 动作上下文：云厂商需要知道实例正处于哪种操作中才能消歧状态（删除中的实例会被报成 STOPPING）
+            filter.setAction(resolveGroupAction(ops));
             try {
                 List<VmInstance> instances = provider.listInstances(credential, groupKey.regionId, filter);
                 if (instances != null) {
@@ -553,6 +555,53 @@ public class OperationPoller {
         for (CloudOperation op : ops) {
             List<CloudVm> vms = opVmsMap.get(op.getId());
             evaluateVmOperation(op, vms, providerMap, now);
+        }
+    }
+
+    /**
+     * 解析本组 VM 操作的动作上下文：
+     * 同组操作动作一致时直接使用该动作；动作不一致时以 DELETE_VM 优先 —— 删除中的实例被误报成 STOPPING
+     * 会让虚机在实例消失后被判定为 UNKNOWN（而不是 TERMINATED），而「pending → STARTING」只是信息性差异。
+     */
+    private static OperationAction resolveGroupAction(List<CloudOperation> ops) {
+        OperationAction action = null;
+        boolean mixed = false;
+        for (CloudOperation op : ops) {
+            if (op == null || op.getAction() == null) {
+                continue;
+            }
+            OperationAction current = parseAction(op.getAction());
+            if (current == null) {
+                continue;
+            }
+            if (action == null) {
+                action = current;
+            } else if (action != current) {
+                mixed = true;
+            }
+        }
+        if (action == null) {
+            return null;
+        }
+        if (!mixed) {
+            return action;
+        }
+        for (CloudOperation op : ops) {
+            if (op != null && OperationAction.DELETE_VM.name().equals(op.getAction())) {
+                return OperationAction.DELETE_VM;
+            }
+        }
+        return action;
+    }
+
+    private static OperationAction parseAction(String action) {
+        if (action == null) {
+            return null;
+        }
+        try {
+            return OperationAction.valueOf(action.trim());
+        } catch (IllegalArgumentException ex) {
+            return null;
         }
     }
 

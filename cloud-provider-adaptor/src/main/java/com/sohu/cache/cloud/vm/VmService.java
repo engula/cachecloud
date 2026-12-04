@@ -404,8 +404,10 @@ public class VmService {
             CloudProvider provider = providerRegistry.get(vm.getProviderCode());
             VmInstance inst = provider.getInstance(cred, vm.getRegionId(), vm.getInstanceId());
             if (inst != null) {
-                applyProviderInstance(vm, inst);
-            } else if (VmStatus.TERMINATING.name().equals(vm.getStatus())) {
+                // 云厂商无法区分「已停止」与「正在销毁」，用行自身的 target_status 消歧
+                applyProviderInstance(vm, inst, null,
+                        resolveStatusByTarget(vm.getTargetStatus(), inst.getStatus()));
+            } else if (isDeletionInFlight(vm)) {
                 vmDao.updateStatusByIds(Collections.singletonList(vm.getId()), VmStatus.TERMINATED.name(), null);
                 vm.setStatus(VmStatus.TERMINATED.name());
                 vm.setTargetStatus(null);
@@ -416,6 +418,32 @@ public class VmService {
             }
         }
         return toVo(vm);
+    }
+
+    /**
+     * 销毁动作是否进行中：行状态为 TERMINATING，或目标状态是销毁终态（TERMINATED）
+     */
+    private static boolean isDeletionInFlight(CloudVm vm) {
+        return VmStatus.TERMINATING.name().equals(vm.getStatus())
+                || VmStatus.TERMINATING.name().equals(vm.getTargetStatus())
+                || VmStatus.TERMINATED.name().equals(vm.getTargetStatus());
+    }
+
+    /**
+     * 用行自身的 target_status 消歧云厂商状态：
+     * 删除动作进行中（目标状态为 TERMINATED / TERMINATING）时，云厂商报的 STOPPING、STOPPED 甚至 UNKNOWN
+     * 实际含义都是「正在销毁」，必须报 TERMINATING，否则实例消失后虚机会被误判为 UNKNOWN。
+     * 目标状态与销毁无关时返回 null（保持云厂商原始状态）。
+     */
+    private static String resolveStatusByTarget(String targetStatus, VmStatus providerStatus) {
+        if (!VmStatus.TERMINATING.name().equals(targetStatus)
+                && !VmStatus.TERMINATED.name().equals(targetStatus)) {
+            return null;
+        }
+        if (providerStatus == VmStatus.TERMINATED) {
+            return VmStatus.TERMINATED.name();
+        }
+        return VmStatus.TERMINATING.name();
     }
 
     public VmVO getByIp(String ip) {
@@ -976,15 +1004,27 @@ public class VmService {
     }
 
     private void applyProviderInstance(CloudVm vm, VmInstance inst, String instanceIdToSet) {
+        applyProviderInstance(vm, inst, instanceIdToSet, null);
+    }
+
+    /**
+     * 用云厂商真实状态刷新虚机行
+     *
+     * @param statusOverride 状态消歧结果（非空时覆盖云厂商原始状态，例如销毁中的实例被报成 STOPPING）
+     */
+    private void applyProviderInstance(CloudVm vm, VmInstance inst, String instanceIdToSet, String statusOverride) {
         CloudVm patch = new CloudVm();
         patch.setId(vm.getId());
         if (instanceIdToSet != null) {
             patch.setInstanceId(instanceIdToSet);
             vm.setInstanceId(instanceIdToSet);
         }
-        if (inst.getStatus() != null) {
-            patch.setStatus(inst.getStatus().name());
-            vm.setStatus(inst.getStatus().name());
+        String status = statusOverride != null
+                ? statusOverride
+                : (inst.getStatus() != null ? inst.getStatus().name() : null);
+        if (status != null) {
+            patch.setStatus(status);
+            vm.setStatus(status);
         }
         if (inst.getName() != null) {
             patch.setInstanceName(inst.getName());

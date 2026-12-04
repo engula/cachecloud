@@ -4,7 +4,7 @@
 
 ## 类清单
 - `AliyunClientFactory` — 依据 `CredentialAuthType` 构造 `com.aliyun.credentials.Client`（`AK_SK`→`access_key`、`STS_TOKEN`→`sts`、`ASSUME_ROLE`→`ram_role_arn`、`RUNTIME_IDENTITY`→默认链 `new Client()`），通过 `CredentialClientRegistry` 按 `(credentialId, secretKeyHash, scope)` 缓存区域级 `ecs20140526.Client`、`vpc20160428.Client` 及全局 `sts20150401.Client`。
-- `AliyunModelMapper` — 纯函数映射器：ECS 状态表（含 `DELETE_VM` 下 `Stopping→TERMINATING` 消歧）、内存 MiB→GB 向上取整、规格族/架构（含倚天 `ecs.*y.*` ARM64 回退识别）、镜像 OS 归一化、CallerIdentity 以及限流错误码判定；`toVpc` 在 VPC 无名时回退到 `vpcId`（与 AWS / GCP 映射器一致）。
+- `AliyunModelMapper` — 纯函数映射器：ECS 状态表（含 `DELETE_VM` 下 `Stopping→TERMINATING` 消歧，消歧上下文来自 `VmFilter.action`，由 `listInstances` 时的轮询器下发）、内存 MiB→GB 向上取整、规格族/架构（含倚天 `ecs.*y.*` ARM64 回退识别）、镜像 OS 归一化、CallerIdentity 以及限流错误码判定；`toVpc` 在 VPC 无名时回退到 `vpcId`（与 AWS / GCP 映射器一致）。
 - `AliyunCloudProvider` — `@Component("aliyunCloudProvider")`，`code()="aliyun"`，通过统一 `invoke()` 将 `TeaException` / `TeaUnretryableException` 映射为 `ProviderException`（HTTP 422，保留 `providerRequestId` 与 `throttling` 标记）。
 
 ## 阿里云专有行为与限制（M5.5）

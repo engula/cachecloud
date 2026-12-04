@@ -16,6 +16,7 @@
     导致该 `resource_id` 上的后续操作永久 409。轮询器每轮先按 `create_time` 超过 `cpa.operation.timeout-minutes` 回收这类行，置为 `FAILED(TIMEOUT)` 并唤醒等待中的长轮询。
   - **超时兜底**：整体超时只依赖 `create_time`，因此未进入本轮批次（`BATCH_LIMIT=50`）的 `RUNNING` 操作同样会被判超时，不会永远 `RUNNING` 下去占用资源互斥。
   - **厂商状态为空不算可用**：VPC 状态为 null 时不判定 `CREATE_VPC` 成功（与虚机路径一致）。
+  - **动作上下文下发给云厂商**：每轮轮询把本组 VM 操作的动作写入 `VmFilter.action`（`OperationAction`），云厂商据此消歧状态（删除中的实例被报成 `STOPPING` 时映射为 `TERMINATING`）。同组动作一致时用该动作；动作不一致时以 `DELETE_VM` 优先（误报 `STOPPING` 会让虚机在实例消失后被判定为 `UNKNOWN`，而 `pending → STARTING` 只是信息性差异）。分组与查询次数不变（仍是每 `(credentialId, regionId)` 每轮一次 `listInstances`）。
   - **创建失败标记**：创建类操作失败/超时时，把对应 `cloud_vpc` / `cloud_subnet` 行标记为 `Failed`（见 network 包的 `NetworkResourceStatus`）。
 - `OperationErrorCode` — `cloud_operation.error_code` 的 CPA 级错误码词汇表（见下）。
 - `PageOffset` — 分页参数归一化与偏移量计算（`page`/`size` 归一 + 偏移量用 long 计算并校验），operation 与 network 两个包共用同一份分页口径。

@@ -871,7 +871,7 @@ public class AwsCloudProvider implements CloudProvider {
                         continue;
                     }
                     for (Instance inst : res.instances()) {
-                        VmInstance vm = AwsModelMapper.toVmInstance(inst, null);
+                        VmInstance vm = AwsModelMapper.toVmInstance(inst, filter == null ? null : filter.getAction());
                         if (vm != null && !isBlank(vm.getInstanceId())
                                 && (roleFilter == null || roleFilter.equalsIgnoreCase(vm.getPlacementRole()))) {
                             out.put(vm.getInstanceId(), vm);

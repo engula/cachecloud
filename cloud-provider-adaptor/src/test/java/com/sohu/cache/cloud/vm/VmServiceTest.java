@@ -479,6 +479,32 @@ public class VmServiceTest {
         }
     }
 
+    @Test
+    public void getWithRefreshReportsTerminatingForVmWhoseDeletionIsInFlight() {
+        CloudVm vm = existingVm(60L, "cid-60", "STOPPING", "NOT_REGISTERED", 1);
+        vm.setTargetStatus("TERMINATED");
+        when(vmDao.selectById(60L)).thenReturn(vm);
+
+        VmInstance live = new VmInstance();
+        live.setInstanceId("cid-60");
+        live.setStatus(VmStatus.STOPPING);
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-60"))).thenReturn(live);
+
+        // 云厂商把「正在销毁」报成 STOPPING，行自身的 target_status 才能消歧
+        assertEquals("TERMINATING", vmService.get(60L, true).getStatus());
+    }
+
+    @Test
+    public void getWithRefreshReportsTerminatedWhenDeletingVmInstanceDisappeared() {
+        CloudVm vm = existingVm(61L, "cid-61", "STOPPING", "NOT_REGISTERED", 1);
+        vm.setTargetStatus("TERMINATED");
+        when(vmDao.selectById(61L)).thenReturn(vm);
+        when(provider.getInstance(any(CloudCredential.class), eq("local"), eq("cid-61"))).thenReturn(null);
+
+        // 销毁中的实例从云上消失：应报 TERMINATED，而不是 UNKNOWN
+        assertEquals("TERMINATED", vmService.get(61L, true).getStatus());
+    }
+
     private CreateVmRequest validCreateRequest() {
         CreateVmRequest req = new CreateVmRequest();
         req.setCredentialId(1L);

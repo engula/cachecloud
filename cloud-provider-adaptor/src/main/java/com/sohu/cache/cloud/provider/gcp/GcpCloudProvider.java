@@ -352,7 +352,7 @@ public class GcpCloudProvider implements CloudProvider {
                 continue;
             }
             for (JsonNode row : entry.getValue()) {
-                VmInstance vm = GcpModelMapper.toVmInstance(row, null);
+                VmInstance vm = GcpModelMapper.toVmInstance(row, filter == null ? null : filter.getAction());
                 if (vm == null) {
                     continue;
                 }

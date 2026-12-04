@@ -210,6 +210,24 @@ public class OperationPollerTest {
     }
 
     @Test
+    public void passesDeleteActionToProviderFilterSoDeletingVmIsNotReportedAsStopping() {
+        CloudOperation opDel = runningOp(302L, OperationAction.DELETE_VM, "c-del");
+        CloudVm vm = vmRow(32L, "c-del", "TERMINATING", "TERMINATED", null);
+
+        when(operationDao.selectRunning(50)).thenReturn(Collections.singletonList(opDel));
+        when(vmDao.selectByCloudId("docker", "local", "c-del")).thenReturn(vm);
+        when(provider.listInstances(any(CloudCredential.class), eq("local"), any(VmFilter.class)))
+                .thenReturn(Collections.singletonList(providerVm("c-del", "10.228.0.11", VmStatus.STOPPING)));
+
+        poller.pollOnce();
+
+        ArgumentCaptor<VmFilter> filterCaptor = ArgumentCaptor.forClass(VmFilter.class);
+        verify(provider, times(1)).listInstances(any(CloudCredential.class), eq("local"), filterCaptor.capture());
+        // 动作上下文必须传给云厂商，否则删除中的实例会被映射成 STOPPING 而不是 TERMINATING
+        assertEquals(OperationAction.DELETE_VM, filterCaptor.getValue().getAction());
+    }
+
+    @Test
     public void deleteCompletesWhenProviderInstanceGone() {
         CloudOperation opDel = runningOp(301L, OperationAction.DELETE_VM, "c-del");
         CloudVm vm = vmRow(31L, "c-del", "TERMINATING", "TERMINATED", null);

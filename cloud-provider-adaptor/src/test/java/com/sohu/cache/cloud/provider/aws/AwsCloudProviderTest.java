@@ -1,6 +1,7 @@
 package com.sohu.cache.cloud.provider.aws;
 
 import com.sohu.cache.cloud.config.CpaProperties;
+import com.sohu.cache.cloud.operation.OperationAction;
 import com.sohu.cache.cloud.provider.CallerIdentity;
 import com.sohu.cache.cloud.provider.CredentialAuthType;
 import com.sohu.cache.cloud.provider.ProviderException;
@@ -13,6 +14,7 @@ import com.sohu.cache.cloud.provider.model.SecurityGroupSpec;
 import com.sohu.cache.cloud.provider.model.SshKeyPairRef;
 import com.sohu.cache.cloud.provider.model.VmFilter;
 import com.sohu.cache.cloud.provider.model.VmInstance;
+import com.sohu.cache.cloud.provider.model.VmStatus;
 import com.sohu.cache.cloud.provider.model.Zone;
 import org.junit.Before;
 import org.junit.Test;
@@ -490,6 +492,23 @@ public class AwsCloudProviderTest {
                             && "SdkClientError".equals(pe.getProviderErrorCode())
                             && !pe.isThrottling();
                 });
+    }
+
+    @Test
+    public void mapsPendingInstanceToStartingWhenFilterCarriesStartAction() {
+        when(ec2Client.describeInstances(any(DescribeInstancesRequest.class)))
+                .thenReturn(DescribeInstancesResponse.builder().reservations(Reservation.builder().instances(
+                        Instance.builder().instanceId("i-pending")
+                                .state(InstanceState.builder().name("pending").build()).build())
+                        .build()).build());
+
+        VmFilter filter = new VmFilter();
+        filter.setInstanceIds(Collections.singletonList("i-pending"));
+        filter.setAction(OperationAction.START_VM);
+
+        List<VmInstance> listed = provider.listInstances(cred, "us-east-1", filter);
+
+        assertThat(listed).extracting(VmInstance::getStatus).containsExactly(VmStatus.STARTING);
     }
 
     @Test

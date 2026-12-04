@@ -17,7 +17,7 @@ GCP（Google Cloud Platform）Compute Engine v1 云厂商后端实现（设计�
   - 请求 ID 只取 `X-Cloud-Trace-Context`（Compute Engine 返回的 trace 头）；`X-GUploader-UploadID` 属于 Cloud Storage 上传头，Compute Engine 从不返回，已移除。
   - 提供 `GcpComputeClient.matchesErrorCode(code, candidates...)`：忽略大小写与下划线差异地比对错误码，兼容 reason 与规范状态码两种写法。
 - `GcpModelMapper` — GCE REST JSON 到归一化模型的无状态转换器：
-  - **关键状态语义**：GCE 中 `TERMINATED` / `SUSPENDED` 表示**已关机**（映射到 `VmStatus.STOPPED`）；真正销毁的实例返回 `404` 并从 `aggregated/instances` 消失，由 `OperationPoller` 识别为 `TERMINATED`。
+  - **关键状态语义**：GCE 中 `TERMINATED` / `SUSPENDED` 表示**已关机**（映射到 `VmStatus.STOPPED`）；真正销毁的实例返回 `404` 并从 `aggregated/instances` 消失，由 `OperationPoller` 识别为 `TERMINATED`。销毁动作进行中时 GCE 报 `STOPPING`，只有 `VmFilter.action=DELETE_VM`（由轮询器下发）才会映射成 `TERMINATING`。
   - 支持 `PROVISIONING`/`STAGING` 消歧（`START_VM` → `STARTING`）、`t2a`/`c4a` ARM64 架构识别、弃用镜像过滤、RFC1035 资源名与 GCP Label（`[a-z0-9_-]`）清洗，以及规范实例 ID `<zone>/<instanceName>`。
   - GCP Label 的**键与值**都必须以小写字母开头：键不合法时加 `k-` 前缀，值不合法时加 `v-` 前缀（否则 `instances.insert` 会返回 HTTP 400 导致整台虚机创建失败）。
   - 机型分类：`m1-standard-*` 为通用型（`general`），`m1-ultramem-*`/`m2-*`/`m3-*`/`n2-highmem-*` 为内存型（`memory`）。
