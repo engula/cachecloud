@@ -33,7 +33,13 @@ public class SecretMaskingConverterKeyNameTest {
                 {"clientSecret=unit-secret-5", "unit-secret-5"},
                 {"password=unit-secret-6", "unit-secret-6"},
                 {"{\"password\":\"unit-secret-7\"}", "unit-secret-7"},
-                {"{\"client_secret\":\"unit-secret-8\"}", "unit-secret-8"}
+                {"{\"client_secret\":\"unit-secret-8\"}", "unit-secret-8"},
+                // 裸 token 键也必须脱敏（GCP Service Account JSON 的 refresh_token 是不透明值）
+                {"{\"token\":\"unit-opaque-token-9\"}", "unit-opaque-token-9"},
+                {"token=unit-opaque-token-10", "unit-opaque-token-10"},
+                {"{\"refresh_token\":\"unit-opaque-token-11\"}", "unit-opaque-token-11"},
+                {"refreshToken=unit-opaque-token-12", "unit-opaque-token-12"},
+                {"{\"access_token\":\"unit-opaque-token-13\"}", "unit-opaque-token-13"}
         });
     }
 

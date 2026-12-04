@@ -74,6 +74,55 @@ public class SecretMaskingConverterTest {
     }
 
     @Test
+    public void redactsOpaqueValueUnderBareTokenKey() {
+        String masked = SecretMaskingConverter.mask("token=unit-opaque-value-01");
+        assertThat(masked)
+                .doesNotContain("unit-opaque-value-01")
+                .contains("token=***REDACTED***");
+    }
+
+    @Test
+    public void redactsOpaqueValueUnderJsonTokenKey() {
+        String masked = SecretMaskingConverter.mask("{\"token\":\"unit-opaque-value-02\"}");
+        assertThat(masked)
+                .doesNotContain("unit-opaque-value-02")
+                .contains("\"token\":\"***REDACTED***\"");
+    }
+
+    @Test
+    public void keepsOAuthMarkerForYa29TokenUnderTokenKey() {
+        String fakeGcpToken = "ya29." + "a0AfH6SMUnitTestOAuth2TokenValue1234-";
+        String masked = SecretMaskingConverter.mask("{\"token\":\"" + fakeGcpToken + "\"}");
+        assertThat(masked)
+                .doesNotContain(fakeGcpToken)
+                .contains("***REDACTED_OAUTH_TOKEN***");
+    }
+
+    @Test
+    public void keepsAlreadyRedactedValueUnchanged() {
+        String once = SecretMaskingConverter.mask(
+                "{\"token\":\"unit-opaque-value-03\",\"secretKey\":\"unit-opaque-value-04\"}");
+        assertThat(once).contains("***REDACTED***");
+        assertThat(SecretMaskingConverter.mask(once)).isEqualTo(once);
+    }
+
+    @Test
+    public void masksLongLogLineWithinLinearTimeBudget() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 16000; i++) {
+            sb.append('a');
+        }
+        String line = sb.toString();
+
+        long start = System.nanoTime();
+        SecretMaskingConverter.mask(line);
+        long costMs = (System.nanoTime() - start) / 1000000L;
+
+        // 旧实现为 O(N²)（同样输入需 8 秒量级），修复后应为毫秒级
+        assertThat(costMs).isLessThan(2000L);
+    }
+
+    @Test
     public void preservesNormalOperationalLogMessagesAndMasksThrowableStacks() {
         String normal = "POST /v1/vms requestId=req-123 instanceId=i-0abc12345 status=RUNNING vpcId=vpc-12345";
         assertThat(SecretMaskingConverter.mask(normal)).isEqualTo(normal);
