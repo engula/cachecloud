@@ -215,7 +215,7 @@ cpa:
     default-instance-type: { aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb }   # YAML fallback when no cloud_launch_setting row exists
     min-disk-gb: 10
     max-disk-gb: 2048
-  price-table-file: classpath:price-table.json   # optional; "aliyun:cn-hangzhou": { "ecs.g7.large": 0.7 } hourly; unknown → null
+  price-table-file: classpath:price-table.json   # optional; { "currency": "USD", "providers": { "aliyun": { "cn-hangzhou": { "ecs.g7.large": 0.7 } } } } hourly; unknown → null
   network:                            # same-VPC rule (design §3.16): cachecloud-web and the adaptor share one VM in the home VPC
     enforce-mode: strict              # online→strict, test→warn, local→off; strict refuses VPC_MISMATCH before any cloud call
     home: { provider-code: aliyun, region-id: cn-hangzhou, vpc-id: vpc-bp1xxxx, private-ip: 172.16.0.10, subnet-id: vsw-bp1yyyy }

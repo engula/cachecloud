@@ -8,11 +8,18 @@
 
 ## 1. 构建开发虚机镜像（首次执行一次）
 
+基础镜像配方对齐 `~/ws/cloud-redis-manager/scripts/dev-hosts/Dockerfile`（精简发行版 + openssh-server + 常用工具，不预装业务组件），通过 `BASE_IMAGE` 构建参数切换发行版：
+
 ```bash
-docker build -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm
+# Debian 12（默认，与 cpa.docker.images 的 cpa-dev-vm:debian-12 对应）
+docker build -t cpa-dev-vm:debian-12 cloud-provider-adaptor/docker/dev-vm
+
+# Ubuntu 22.04（与 cpa-dev-vm:ubuntu-22.04 对应）
+docker build --build-arg BASE_IMAGE=ubuntu:22.04 \
+  -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm
 ```
 
-镜像包含 Ubuntu 22.04、`openssh-server`、`wget`、`tar`、`procps`、`sudo` 等工具，入口脚本 `entrypoint.sh` 通过环境变量完成等同于 cloud-init 的初始化（创建 `cachecloud-open` 用户、设置密码或公钥、准备 `/opt/cachecloud/*` 与 `/data/redis` 并启动 `sshd`）。
+镜像包含 `openssh-server`/`openssh-client`、`sudo`、`wget`、`tar`（`redis-install.sh` 在虚机内下载并解包 Redis 二进制包）、`curl`、`procps`、`ca-certificates`，入口脚本 `entrypoint.sh` 通过环境变量完成等同于 cloud-init 的初始化（创建 `cachecloud-open` 用户、设置密码或公钥、准备 `/opt/cachecloud/*` 与 `/data/redis` 并启动 `sshd`）。
 
 ## 2. 启动基础依赖栈（MySQL + Redis + Redis 二进制仓库）
 

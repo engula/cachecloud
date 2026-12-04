@@ -18,8 +18,8 @@
 
 ```bash
 sudo useradd -r -s /sbin/nologin cachecloud
-sudo mkdir -p /opt/cachecloud/{adaptor,web} /etc/cachecloud /var/log/cachecloud-adaptor /var/log/cachecloud
-sudo chown -R cachecloud:cachecloud /opt/cachecloud /var/log/cachecloud-adaptor /var/log/cachecloud
+sudo mkdir -p /opt/cachecloud/{adaptor,web} /etc/cachecloud /var/log/cachecloud-adaptor /var/log/cachecloud /data/logs
+sudo chown -R cachecloud:cachecloud /opt/cachecloud /var/log/cachecloud-adaptor /var/log/cachecloud /data
 ```
 
 生成随机密钥（切勿复用默认测试密钥）：

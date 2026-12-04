@@ -27,7 +27,9 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/log/cachecloud /opt/cachecloud/web/logs
+# cachecloud-web 的 online profile 日志目录是 /data/logs（见 cachecloud-web/src/main/resources/logback-spring.xml），
+# ProtectSystem=strict 下必须显式放行，否则应用无法写日志
+ReadWritePaths=/var/log/cachecloud /opt/cachecloud/web/logs /data
 LimitNOFILE=65536
 
 [Install]

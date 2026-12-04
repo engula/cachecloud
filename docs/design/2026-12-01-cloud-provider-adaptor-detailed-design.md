@@ -192,10 +192,10 @@ Every package gets a `package-readme.md` (repo convention).
 | Class | Responsibility | Key members |
 |---|---|---|
 | `ApiResponse<T>` | response envelope | `boolean success; String code; String message; T data; String requestId;` factories `ok(data)`, `accepted(data)` |
-| `ErrorCode` | machine-readable codes with HTTP status | `OK(200)` (async endpoints return HTTP 202 with code `OK`), `INVALID_PARAM(400)`, `UNAUTHORIZED(401)`, `FORBIDDEN(403)`, `NOT_FOUND(404)`, `CONFLICT(409)`, `CREDENTIAL_EXPIRED(409)`, `CREDENTIAL_EXPIRING(409)`, `VPC_MISMATCH(409)`, `PROVIDER_ERROR(422)`, `INTERNAL_ERROR(500)` |
+| `ErrorCode` | machine-readable codes with HTTP status | `OK(200)` (async endpoints return HTTP 202 with code `OK`), `INVALID_PARAM(400)`, `UNAUTHORIZED(401)`, `FORBIDDEN(403)`, `NOT_FOUND(404)`, `METHOD_NOT_ALLOWED(405)`, `NOT_ACCEPTABLE(406)`, `UNSUPPORTED_MEDIA_TYPE(415)`, `CONFLICT(409)`, `CREDENTIAL_EXPIRED(409)`, `CREDENTIAL_EXPIRING(409)`, `VPC_MISMATCH(409)`, `PROVIDER_ERROR(422)`, `INTERNAL_ERROR(500)` |
 | `CpaException` | application exception | `ErrorCode code; String message; Object data;` thrown by services, translated by the handler |
 | `PageResult<T>` | `total, page, size, items` | |
-| `GlobalExceptionHandler` | `@RestControllerAdvice` | validation → 400 with the full problem list; malformed JSON → 400; `CpaException` → its code; `ProviderException` → 422 payload; anything else → 500 with `requestId` (message logged, not echoed) |
+| `GlobalExceptionHandler` | `@RestControllerAdvice` | validation → 400 with the full problem list; malformed JSON → 400; `CpaException` → its code; `ProviderException` → 422 payload; Spring 的客户端错误异常（405/406/415 等）保持其 4xx 状态码，不落入兜底 500；`NoHandlerFoundException` → 404 信封（容器级错误经 `ApiErrorAttributes` 统一信封）；anything else → 500 with `requestId` (message logged, not echoed) |
 | `RequestIdFilter` | assigns `X-Request-Id` (UUID) to MDC + response header | runs after `HmacAuthFilter`; puts `cpa.client` into MDC as `cpaClient` |
 
 ### 3.4 `security`
@@ -266,9 +266,10 @@ public interface CloudProvider {
     void startInstance(CloudCredential c, String regionId, String instanceId);
     void stopInstance(CloudCredential c, String regionId, String instanceId, boolean force);
     void rebootInstance(CloudCredential c, String regionId, String instanceId, boolean force);
-    void deleteInstance(CloudCredential c, String regionId, String instanceId);
+    void deleteInstance(CloudCredential c, String regionId, String instanceId, boolean releaseDisks, boolean force);
 }
 ```
+`deleteInstance` 的 `releaseDisks=false` 表示保留系统盘/数据盘（AWS：终止前清除卷的 `deleteOnTermination`；GCP：终止前置 `autoDelete=false`；Aliyun：`DeleteWithDisks=false`；Docker/mock 无盘，忽略该参数）；`force` 仅 Aliyun 有对应语义（`Force`），AWS/GCP 无强制销毁能力，忽略并记录。
 
 **Normalized models** (`provider.model`, all `@Data`)
 
@@ -276,12 +277,12 @@ public interface CloudProvider {
 |---|---|
 | `Region` / `Zone` | `regionId, regionName` / `zoneId, zoneName, regionId` |
 | `InstanceSpec` | see §3.7 |
-| `Image` | `imageId, imageName, osType, osVersion, arch` (`x86_64` / `arm64`) |
+| `Image` | `imageId, imageName, osType, osVersion, arch` (`x86_64` / `arm64`)，`rootDeviceName`（AWS AMI 的 `RootDeviceName`，用于根卷映射，§15） |
 | `Vpc` / `Subnet` | `vpcId, name, cidrBlock, isDefault, status` / `subnetId, vpcId, zoneId, name, cidrBlock, availableIpCount` |
 | `VmInstance` | `instanceId, name, instanceType, imageId, vpcId, subnetId, zoneId, privateIp, publicIp, status: VmStatus, cpu, memoryGb, diskGb, osType, chargeType, placementRole, tags` |
-| `RunVmRequest` | `zoneId` (single zone per provider call — `VmService` splits multi-zone batches by `(zoneId, subnetId, placementRole)`), `instanceType` (**nullable** → `InstanceSpecSelector`), `imageId` (id or name), `vpcId, subnetId` (must belong to `zoneId`), `securityGroupId, count, namePrefix, systemDiskGb, dataDiskGb, assignPublicIp, userData (plain), sshKeyPairName, chargeType, placementRole (PRIMARY\|REPLICA\|SENTINEL\|ANY), Map<String,String> tags, osType` |
-| `VmFilter` | `instanceIds, privateIps, vpcId, subnetId, zoneId, placementRole` — at least one; providers AND them |
-| `SecurityGroupSpec` | `name, sshCidrs, redisCidrs, intraCidr` (§3.17) |
+| `RunVmRequest` | `zoneId` (single zone per provider call — `VmService` splits multi-zone batches by `(zoneId, subnetId, placementRole)`), `instanceType` (**nullable** → `InstanceSpecSelector`), `imageId` (id or name), `vpcId, subnetId` (must belong to `zoneId`), `securityGroupId, count, namePrefix, systemDiskGb, dataDiskGb, assignPublicIp, userData (plain), sshKeyPairName, chargeType, placementRole (PRIMARY\|REPLICA\|SENTINEL\|ANY), Map<String,String> tags, osType, `rootDeviceName`（可选，AWS 根盘设备名；为空时由云厂商从镜像元数据解析，§15） |
+| `VmFilter` | `instanceIds, privateIps, vpcId, subnetId, zoneId, placementRole` — at least one; providers AND them；`action`（可选，`OperationAction`）供状态归一化区分 START/DELETE 语义（§15） |
+| `SecurityGroupSpec` | `name, sshCidrs, redisCidrs, intraCidrs`（子网网段列表，每个网段一条子网内互访规则，§3.17、§15） |
 | `SshKeyPairRef` | `name, fingerprint, imported (bool)` |
 | `VmStatus` | `PENDING, STARTING, RUNNING, REBOOTING, STOPPING, STOPPED, TERMINATING, TERMINATED, UNKNOWN`; `isTerminal()` = RUNNING/STOPPED/TERMINATED/UNKNOWN |
 | `CallerIdentity` | `accountId, userId, arn` |
@@ -314,7 +315,7 @@ public interface CloudProvider {
 | `validateLaunchDefaults` reports **every** problem | `LaunchRequestValidator` (pure) | one 400 `INVALID_PARAM` with the full list |
 | `assignSlotZones` / `assignSlotSubnets` / `ZonePlanInput` (`placement.ts`, `08-redis-create.md` §3) | `ZonePlanner` + `ZonePlan` + `VmPlacementSlot` (pure) | supports both **per-role primary/replica zone-subnet placement** (`primaryZoneId`/`primarySubnetId`, `replicaZoneIds[]`/`replicaSubnetIds[]`, `replicasPerPrimary`, `affinityMode`) and simple `zoneSubnets[]` round-robin; every slot carries `(slotIndex, placementRole, shardIndex, zoneId, subnetId)`; `runInstances` runs once per `(zoneId, subnetId, placementRole)` group so each cloud call uses the zone's matching subnet and attaches `cpa:zone` / `cpa:role` tags |
 | disk sanity 10–1024 GB | `cpa.vm.min-disk-gb` / `max-disk-gb` (10 / 2048) | provider limits surface as `PROVIDER_ERROR` |
-| static price table, unknown → null | `PriceTable` (pure) from `cpa.price-table-file` | `hourlyPrice`, `monthlyCost` (× 730), `projectedMonthlyCost(count)`; `POST /v1/prices/reload`; no live pricing API |
+| static price table, unknown → null | `PriceTable` (pure) from `cpa.price-table-file` | `hourlyPrice`, `monthlyCost` (× 730), `projectedMonthlyCost(count)`; `currency`（价格表声明的币种，随 `POST /v1/prices/reload` 一并返回）; no live pricing API |
 | `onAccepted` / `onCreated` durable identity | already inherent | `cloud_vm` rows exist before `runInstances`; `instance_id` back-filled right after acceptance |
 | UI `<option disabled>` | API exposes `eligible` / `ineligibleReason` | rendered by the future `cachecloud-web` UI (integration design §13) |
 
@@ -376,7 +377,7 @@ Cloud subnets (Alibaba Cloud vSwitch / AWS Subnet) are **single-AZ resources**, 
 |---|---|---|
 | `AwsClientFactory` | SDK v2 clients | `provider(c)` per auth type: `AK_SK` → `StaticCredentialsProvider(AwsBasicCredentials)`; `STS_TOKEN` → `StaticCredentialsProvider(AwsSessionCredentials(ak, sk, token))`; `ASSUME_ROLE` → `StsAssumeRoleCredentialsProvider.builder().stsClient(stsClient(baseProvider)).asyncCredentialUpdateEnabled(true).refreshRequest(AssumeRoleRequest{roleArn, roleSessionName, externalId, durationSeconds, policy})` with `baseProvider` = static ak/sk or `DefaultCredentialsProvider` per `baseSource`; `RUNTIME_IDENTITY` → `DefaultCredentialsProvider.create()`; `ec2Client(c, regionId)` with `UrlConnectionHttpClient` and configured timeouts; `stsClient(c)` in `aws.sts-region`; all cached in `CredentialClientRegistry`, `StsCredentialsProvider` instances registered for `close()` |
 | `AwsModelMapper` | SDK → normalized (pure) | `toVmStatus(stateName, action)`: `pending` → `PENDING` (CREATE/unknown) or `STARTING` (START); `shutting-down` → `TERMINATING`; `stopping` → `STOPPING`; `running/stopped/terminated` direct; `toVmInstance(Instance, az)`: cpu = `cpuOptions.coreCount × threadsPerCore` (fallback `vCpuInfo`), memory from the spec catalog, disk = Σ `blockDeviceMappings.ebs.volumeSize`; `toCallerIdentity` |
-| `AwsCloudProvider` | `@Component("awsCloudProvider")` | `invoke()` catches `Ec2Exception` / `StsException` → `ProviderException`; `runInstances`: `MinCount=MaxCount`, `ClientToken`, `UserData` (Base64), `TagSpecifications` (`Name = namePrefix + index` + request tags), `BlockDeviceMappings`, and when `assignPublicIp` is set `NetworkInterfaces(DeviceIndex 0, SubnetId, Groups, AssociatePublicIpAddress)` **instead of** top-level `SubnetId`/`SecurityGroupIds`; `listInstances` by `instance-id` / `private-ip-address` filters; `ensureSecurityGroup` via `describeSecurityGroups` → `createSecurityGroup` → `authorizeSecurityGroupIngress` for missing `IpPermissions`; `deleteInstance` → `terminateInstances`; `ensureSshKeyPair`: `describeKeyPairs` / `importKeyPair` per §3.17 |
+| `AwsCloudProvider` | `@Component("awsCloudProvider")` | `invoke()` catches `Ec2Exception` / `StsException` → `ProviderException`; `runInstances`: `MinCount=MaxCount`, `ClientToken`, `UserData` (Base64), `TagSpecifications` (请求 tag，**不含** `Name`), `BlockDeviceMappings`（根盘设备名取 AMI 的 `RootDeviceName`，缺失时回落 `/dev/sda1`）, and when `assignPublicIp` is set `NetworkInterfaces(DeviceIndex 0, SubnetId, Groups, AssociatePublicIpAddress)` **instead of** top-level `SubnetId`/`SecurityGroupIds`; 批次内每台实例在 `runInstances` 之后单独 `createTags` 写入唯一 `Name`（`<namePrefix>-<clientToken摘要8位>-<批内序号>`）; `listInstances` by `instance-id` / `private-ip-address` filters（两个维度分别过滤后合并）; `describeVpcs` / `describeSubnets` / `describeImages` 跟随 `nextToken` 分页; `ensureSecurityGroup` via `describeSecurityGroups` → `createSecurityGroup` → `authorizeSecurityGroupIngress` for missing `IpPermissions`（每个 `intraCidrs` 网段一条子网内互访规则）; `deleteInstance` → `releaseDisks=false` 时先 `modifyInstanceAttribute` 清除卷的 `deleteOnTermination`，再 `terminateInstances`; `ensureSshKeyPair`: `describeKeyPairs` / `importKeyPair` per §3.17 |
 
 ### 3.9b `provider.gcp`
 
@@ -385,7 +386,7 @@ Cloud subnets (Alibaba Cloud vSwitch / AWS Subnet) are **single-AZ resources**, 
 | `GcpClientFactory` | Google Auth + REST clients | Official `google-auth-library-oauth2-http` (Java 8, zero gRPC runtime/Netty/Protobuf/`log4j-api`). Reuses the 4 `CredentialAuthType` values (with column-length upgrade in `sql/1.1.sql` for encrypted SA JSON & `<zone>/<name>` IDs; `projectId` from `extra.projectId`, fallback SA JSON `project_id`, target SA email, `quotaProjectId`, env vars, or GCE metadata): `AK_SK` → `ServiceAccountCredentials.fromStream(accessKeySecret)` (`accessKeyId` = SA `client_email`, auto-extracted when omitted); `STS_TOKEN` → static `GoogleCredentials.create(new AccessToken(securityToken, null))` (expiration enforced by `CredentialService` so tokens within 5 min of expiry remain usable without triggering non-refreshable `IllegalStateException`); `ASSUME_ROLE` → `ImpersonatedCredentials.create(sourceCredentials, targetPrincipal=roleArn, ..., lifetime)` with `baseSource=STORED` (base SA JSON) or `baseSource=RUNTIME` (host ADC / GCE metadata); `RUNTIME_IDENTITY` → `GoogleCredentials.getApplicationDefault()`. Scoped to `https://www.googleapis.com/auth/compute`. Cached per `(credentialId, cacheKey)` in `CredentialClientRegistry`. |
 | `GcpComputeClient` | Compute Engine v1 REST client | Lightweight Jackson + `HttpURLConnection` wrapper around `https://compute.googleapis.com/compute/v1/projects/{project}/...` using `GoogleCredentials.getRequestMetadata()` Bearer auth and configured timeouts. Handles `nextPageToken` pagination, `404` resource-not-found, `409` duplicate, and `429`/`503`/`rateLimitExceeded`/`quotaExceeded` → `ProviderException(..., throttling=true)`. |
 | `GcpModelMapper` | REST JSON → normalized (pure) | `toVmStatus(gceStatus, action)`: `PROVISIONING`/`STAGING` → `PENDING` (`STARTING` on `START_VM`); `RUNNING` → `RUNNING`; `STOPPING`/`SUSPENDING` → `STOPPING`; **`TERMINATED`/`SUSPENDED` → `STOPPED`** (GCE calls a stopped VM `TERMINATED`, while a deleted VM disappears with 404); `toInstanceSpec` maps `guestCpus`, `memoryMb`, ARM64 (`t2a`/`c4a`), family & category; normalizes GCP labels (`[a-z0-9_-]`) and canonical instance IDs (`<zone>/<name>`). |
-| `GcpCloudProvider` | `@Component("gcpCloudProvider")` | `code = "gcp"`, `displayName = "GCP (Google Cloud Platform)"`. `verifyCredential` validates token + `GET /projects/{project}`; `listRegions`/`listZones`/`listInstanceSpecs`/`listImages` (`cpa.provider.gcp.image-projects`); `listVpcs`/`createVpc` (custom subnet mode)/`deleteVpc`; `listSubnets`/`createSubnet`/`deleteSubnet`; `ensureSecurityGroup` idempotently creates/updates VPC firewall rules targeting network tag `securityGroupName` (`tcp:22`, `tcp:6379-65535`, intra-subnet `all`); `ensureSshKeyPair` validates and returns key ref (injected via GCE metadata `ssh-keys` at launch); `runInstances` submits per-instance `instances.insert` with deterministic UUID `requestId` from `clientToken`, decodes Base64 `userData` to raw `#cloud-config` UTF-8 for GCE metadata `user-data`, attaches `ONE_TO_ONE_NAT` only when `assignPublicIp=true`, boot/data `pd-balanced` disks (`autoDelete=true`), network tag & labels; `listInstances` via `aggregated/instances`; `start`/`stop`/`reset`/`delete`. |
+| `GcpCloudProvider` | `@Component("gcpCloudProvider")` | `code = "gcp"`, `displayName = "GCP (Google Cloud Platform)"`. `verifyCredential` validates token + `GET /projects/{project}`; `listRegions`/`listZones`/`listInstanceSpecs`/`listImages` (`cpa.provider.gcp.image-projects`); `listVpcs`/`createVpc` (custom subnet mode)/`deleteVpc`; `listSubnets`/`createSubnet`/`deleteSubnet`; `ensureSecurityGroup` idempotently creates/updates VPC firewall rules targeting network tag `securityGroupName` (`tcp:22`, `tcp:6379-65535`, intra-subnet `all`，`sourceRanges` 合并 `intraCidrs` 全部网段); `ensureSshKeyPair` validates and returns key ref (injected via GCE metadata `ssh-keys` at launch); `runInstances` submits per-instance `instances.insert` with deterministic UUID `requestId` from `clientToken`, decodes Base64 `userData` to raw `#cloud-config` UTF-8 for GCE metadata `user-data`, attaches `ONE_TO_ONE_NAT` only when `assignPublicIp=true`, boot/data `pd-balanced` disks (`autoDelete=true`), network tag & labels; `listInstances` via `aggregated/instances`（带服务端 `filter` 过滤，避免全项目扫描）; `start`/`stop`/`reset`/`delete`（`releaseDisks=false` 时先 PATCH 置 `autoDelete=false` 再删除实例）; 错误码以 Google 规范 status 为主，`reason` 作为补充信息。 |
 
 ### 3.10 Provider API mapping and status mapping
 
@@ -739,7 +740,7 @@ Window ±`cpa.security.clock-skew-seconds` (300); nonces single-use per client w
 | GET | `/v1/credentials/{id}/regions/{regionId}/images` | `osType` | `[{imageId, imageName, osType, osVersion, arch}]` |
 | GET | `/v1/launch-settings` | `credentialId, regionId, roleScope?` (`DEFAULT\|DATA\|SENTINEL`) | `{settings[], effective, rules:{minVcpu, allowArm64, allowedFamilies[]}}` |
 | PUT | `/v1/launch-settings` | `{credentialId, regionId, roleScope, instanceType?, imageId?, zoneId?, subnetId?, zonePlan?, systemDiskGb?, dataDiskGb?}` | saved `LaunchSettingVO` (validated on save against live catalog + `VmRules`; 400 with full problem list on invalid value; audited) |
-| POST | `/v1/prices/reload` | — | `{entries}` (re-reads `cpa.price-table-file`) |
+| POST | `/v1/prices/reload` | — | `{entries, currency}` (re-reads `cpa.price-table-file`) |
 
 **Credentials**
 
@@ -1064,7 +1065,7 @@ All properties are under `cpa.*` except `server.*`. Secrets come from environmen
 | `cpa.vm.allowed-families` | `{aliyun: [], aws: [], docker: []}` (empty = allow all) | optional instance family allowlist (e.g. `r7,g7` / `r6i,m6i`) → `FAMILY_NOT_ALLOWED` |
 | `cpa.vm.default-instance-type` | `{aliyun: ecs.g7.large, aws: m6i.large, docker: dev-2vcpu-4gb}` | YAML fallback when no `cloud_launch_setting` row exists |
 | `cpa.vm.min-disk-gb` / `max-disk-gb` | 10 / 2048 | disk sanity bounds |
-| `cpa.price-table-file` | `classpath:price-table.json` | `{ "aliyun:cn-hangzhou": { "ecs.g7.large": 0.7 } }` hourly; unknown → null |
+| `cpa.price-table-file` | `classpath:price-table.json` | `{ "currency": "USD", "providers": { "aliyun": { "cn-hangzhou": { "ecs.g7.large": 0.7 } } } }` hourly; unknown → null；格式非法或条目缺 `providers` 节点时启动即失败 |
 
 **Network reachability**
 
@@ -1134,8 +1135,10 @@ flowchart TB
 **Prerequisites**: Linux host (else run the adaptor and `cachecloud-web` as containers on `cpa-devnet`), Docker ≥ 20 with Compose, JDK 11, Maven. The developer's laptop is never a VM — only containers are.
 
 ```bash
-# 1. build the dev VM image once (ubuntu 22.04 + sshd + wget/tar/procps + CacheCloud dirs; entrypoint = cloud-init equivalent)
-docker build -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm
+# 1. build the dev VM image once (base recipe aligned with ~/ws/cloud-redis-manager/scripts/dev-hosts:
+#    slim distro + openssh-server + sudo/wget/tar/curl/procps; entrypoint = cloud-init equivalent)
+docker build -t cpa-dev-vm:debian-12 cloud-provider-adaptor/docker/dev-vm
+docker build --build-arg BASE_IMAGE=ubuntu:22.04 -t cpa-dev-vm:ubuntu-22.04 cloud-provider-adaptor/docker/dev-vm
 # 2. local stack: MySQL (both schemas), Redis for cachecloud-web, Redis-binary repository container (§12.3)
 docker compose -f cloud-provider-adaptor/docker/docker-compose.yml up -d
 # 3. start the adaptor in local mode (profile local ⇒ cpa.docker.enabled=true; password mode matches cachecloud-web's seeded local config)
@@ -1196,7 +1199,7 @@ env present → DB reachable → schema present (table check in `StartupValidato
 | security | `HmacSignerTest` | fixed vectors (shared with cachecloud-web's copy), expired timestamp, nonce reuse, tampered body/path, empty body |
 | | `NonceCacheTest`, `HmacAuthFilterTest`, `CachedBodyRequestWrapperTest` | per-client nonce keying and expiry; every 401 reason, bypass list, CIDR allow-list, `cpa.client` attribute; body readable twice, size cap |
 | crypto | `CredentialCipherTest`, `SecretFingerprintTest` | round trip, unique IVs, wrong key → `CpaException`, bad prefix; fingerprint stable / non-reversible |
-| provider core | `CloudProviderRegistryTest`, `CredentialClientRegistryTest`, `MetadataServiceTest` | unknown code → 400; cache key changes on secret change, `evict` closes; TTL + `invalidate` |
+| provider core | `CloudProviderRegistryTest`, `CredentialClientRegistryTest`, `MetadataServiceTest` | unknown code → 404; cache key changes on secret change, `evict` closes; TTL + `invalidate` |
 | launch rules (§3.7) | `InstanceSpecSelectorTest` (ported matrix), `LaunchRequestValidatorTest`, `LaunchSettingServiceTest`, `ZonePlannerTest`, `PriceTableTest`, `InstanceCatalogServiceTest` | resolution chain (`request → roleScope → DEFAULT → YAML → cheapest`) and every error message; **all** problems in one call, image by id and name, arch mismatch, `allowedFamilies` (`FAMILY_NOT_ALLOWED`), disk boundaries, per-zone subnet matching (`subnet.zoneId == slot.zoneId`), `STRICT_ROLE_ZONE` primary/replica disjoint-zone check; `LaunchSettingService` save-time live validation rejects unknown/ineligible type without persisting, upserts valid per-role (`DATA`/`SENTINEL`/`DEFAULT`) rows + audit; `ZonePlan` primary/replica slot interleaving & subnet mapping + `zoneSubnets` round-robin; unknown price → null; availability filter, ordering, cache |
 | provider adapters | `AwsModelMapperTest` / `AliyunModelMapperTest` | every status row with and without action context; arch fields, name-prefix fallback |
 | | `AwsClientFactoryTest` / `AliyunClientFactoryTest` | provider type per `authType`, built without network |
@@ -1211,3 +1214,44 @@ env present → DB reachable → schema present (table check in `StartupValidato
 | API | `*ControllerTest` (MockMvc standalone + `GlobalExceptionHandler`) | one test per endpoint: status code, envelope, 202 for async endpoints, validation payloads |
 
 **Manual verification**: `cpa.mock.enabled=true` + `script/cpa-curl.sh` for API shape; the **docker local loop** (§12.2 and integration design §12.1) on every change to `vm`, `operation`, bootstrap or integration code; real-account smoke tests per provider and auth type (plan phases 6–7).
+
+---
+
+## 15. 契约变更（2026-12-03，全量代码审查驱动）
+
+本节记录全量代码审查（`docs/work/cpa-full-code-review/code-review-01.md`）后**对外部契约有影响**的变更。实现细节见各包 `package-readme.md`。
+
+### 15.1 SPI 与模型
+
+| 变更 | 原因 |
+|---|---|
+| `CloudProvider.deleteInstance(credential, regionId, instanceId, releaseDisks, force)` | 旧签名无法表达「保留磁盘」「强制销毁」，`releaseDisks=false` 被静默忽略（磁盘照删）。AWS/GCP 无 `force` 语义，忽略并记录。 |
+| `SecurityGroupSpec.intraCidr` → `intraCidrs: List<String>` | 多子网（多可用区）部署时只放开第一个子网网段，副本无法连主节点。 |
+| `Image.rootDeviceName` / `RunVmRequest.rootDeviceName` | AWS 根盘设备名原先靠客户端传入的 `osType` 猜测，导致 `InvalidBlockDeviceMapping` 或根盘错挂；改为读取 AMI 的 `RootDeviceName`。 |
+| `VmFilter.action: OperationAction`（可选） | 状态归一化需要区分「停止」与「正在删除」，否则删除中的虚机被记成 `STOPPING`，实例消失后被报成 `UNKNOWN`。 |
+| `PriceTable` 价格表格式改为 `{"currency": "...", "providers": {...}}` | 原扁平结构没有币种维度，Aliyun（CNY）与 AWS/GCP（USD）混算成一个数字。`POST /v1/prices/reload` 返回 `{entries, currency}`。 |
+
+### 15.2 HTTP API
+
+| 端点 / 字段 | 变更 |
+|---|---|
+| `POST /v1/vms` | 新增可选 `idempotencyKey`（≤64 字符）。填写时，云厂商侧的幂等 token 由该 key 派生 ⇒ 重试不会重复创建实例；不填写时保持原有语义（调用方不得盲目重试）。 |
+| `PUT /v1/launch-settings` | 语义由「全量覆盖」改为「补丁」：请求中**未出现**的字段保持原值，显式 `null` 表示清空。校验基于合并后的有效值。 |
+| `DELETE /v1/vms/{id}` | `releaseDisks` / `force` 现在真正生效（此前只写进操作 JSON）。 |
+| `POST /v1/vpcs` / `POST /v1/subnets` | 相同参数在短时间内重复提交时**复用原操作**（返回同一个 operation id），不再重复创建云资源；成功结果的复用窗口为 5 分钟。 |
+| `POST /v1/credentials` | GCP OAuth2（`STS_TOKEN`）的指纹判别式改为 `oauth2:<projectId>:<sub>`：同项目下不同主体可各自创建，同一主体仍然 409。 |
+| 错误码 | 新增 `METHOD_NOT_ALLOWED(405)`、`NOT_ACCEPTABLE(406)`、`UNSUPPORTED_MEDIA_TYPE(415)`；未知 provider code 由 400 改为 404 `NOT_FOUND`（属服务端配置缺口，不是参数错误）。 |
+| 兜底异常 | Spring 的客户端错误异常保持 4xx，不再变成 500；未知路径返回统一信封（`ApiErrorAttributes`）。 |
+
+### 15.3 行为与运行期约束
+
+- **凭证写入与审计写入同一事务**（`@Transactional`）：审计失败时凭证变更一并回滚。
+- **`strict` 网络模式要求宿主元数据可验证**：探测不到宿主元数据时**拒绝启动**（`docker`/`mock` 除外），不再降级为「信任声明」。
+- **安全组与密钥对准备移入操作引擎**：`CREATE_VM` 失败会记录在该操作上（此前调用方拿到的错误没有可查询的操作行）。
+- **`sshMode` 不再可由请求覆盖**：始终以运维配置 `cpa.bootstrap.ssh-mode` 为准；多行 `ssh-public-key` 按行拆分为多条 `authorized_keys` 记录。
+- **同步不覆盖在途状态**：处于 `Pending`/`Deleting` 的网络资源不会被同步改写为 `Available`；失败的创建会把资源行标记为 `Failed`。
+- **同步不夺取他凭证的 VPC/子网**：已归属其他凭证的行保持原归属。
+- **`PENDING` 操作会被回收**：超过 `cpa.operation.timeout-minutes` 仍未推进的操作被标记 `FAILED(TIMEOUT)`，不再永久占用资源的操作锁。
+- **删除前的引用检查在完成时复核**：`DELETE_VPC`/`DELETE_SUBNET` 完成时若仍有子网/虚机引用，操作失败且资源行保留，不再产生孤儿行。
+- **启动自检**：management 端口在 local/test profile 下绑定 `127.0.0.1`；local profile 不再内置默认 SSH 口令（缺失即启动失败）。
+- **开发栈**：`docker/docker-compose.yml` 增加一次性 `db-upgrade` 服务应用 `sql/1.1.sql`；compose 容器固定地址（`.2/.3/.4`），避免与适配器的静态 IP 池冲突。
